@@ -16,6 +16,12 @@ path = "src/main.rs"
 name = "toki-battle-snap"
 path = "src/battle_snap.rs"
 
+# Run by hand; see docs/COMBO_SWEEP.md.
+[[bin]]
+name = "toki-combo-sweep"
+path = "src/combo_sweep_main.rs"
+test = false
+
 [dependencies]
 glam.workspace = true
 log.workspace = true

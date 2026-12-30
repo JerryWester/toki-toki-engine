@@ -473,7 +473,7 @@ pub fn power_ups([list, items]: [Result<Vec<u8>, String>; 2]) -> Option<Arc<Powe
 
 /// The Super Souls of the fighters. `items` is the file at [`SUPER_SOUL_PATH`],
 /// and `name` finds the text for a number.
-fn super_souls(
+pub fn super_souls(
     items: Result<Vec<u8>, String>,
     fighters: &[Fighter],
     camera: Option<&CameraFiles>,
@@ -581,7 +581,7 @@ impl SkillList {
 /// UI. Without it, skills show the short names of their files and the HUD is
 /// plain text.
 #[cfg(not(target_arch = "wasm32"))]
-fn open_ui_cpk(cpk_path: &std::path::Path) -> Option<Archive> {
+pub fn open_ui_cpk(cpk_path: &std::path::Path) -> Option<Archive> {
     open_beside(cpk_path, "data1.cpk", "skill names or HUD art")
 }
 
@@ -699,7 +699,7 @@ fn skill_names(cpk: &Archive) -> SkillNames {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn select_names(cpk: &Archive) -> SelectNames {
+pub fn select_names(cpk: &Archive) -> SelectNames {
     SelectNames::new(SelectNames::PATHS.map(|path| {
         cpk.read(path)
             .and_then(|b| Ok(toki_formats::msg::MsgFile::parse(&b)?))

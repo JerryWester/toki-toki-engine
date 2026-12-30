@@ -1,0 +1,881 @@
+//! `toki-combo-sweep`: plays every combo string of every character of the
+//! select screen, and of a fresh created character of each race, on a Goku
+//! that only recovers from being knocked down. It says which strings miss or
+//! let go of him.
+//!
+//! It is a tool to run by hand and not part of the tests: it needs the game's
+//! files. Nothing is drawn, and the ticks run as fast as they can.
+//!
+//! The strings are not a fixed list. After each attack it presses light and
+//! heavy, each in a copy of the battle, and goes on with whatever the
+//! character's commands answer. A string is over when neither does anything.
+
+use std::collections::BTreeMap;
+use std::collections::HashSet;
+use std::io::Write;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use glam::Vec3;
+use toki_formats::avatar::Race;
+use toki_formats::bcm::BcmHoldType;
+use toki_formats::camera::{CHARA_MODEL_PATH, CharaFiles};
+use toki_formats::chara_select::SelectTable;
+use toki_formats::chara_stats::SUPER_SOUL_PATH;
+use toki_formats::costume_item::Wardrobe;
+use toki_formats::power_up;
+use toki_sim::hit::item_flags;
+use toki_sim::input::{PlayerInput, buttons};
+use toki_sim::{
+    BattleWorld, FIGHTER_HALF_HEIGHT, FlickAssist, MobStateId, NodeRef, PadLayout, SpawnTransform,
+    TrainingSettings,
+};
+
+use crate::FighterFiles;
+use crate::archive::Archive;
+use crate::catalog::Catalog;
+use crate::select::Fighter;
+use crate::stage_loader::{self, CameraFiles};
+
+type Error = Box<dyn std::error::Error>;
+
+const USAGE: &str = "usage: toki-combo-sweep <data.cpk> <out.tsv> [--only CODE,...] [--distance M]
+    [--stages CODE,...] [--seeds N,...] [--part N/OF]
+Plays every light and heavy combo string of every character on Goku, and writes a line for each string.
+--only takes the codes of characters, HUM and so on for the created ones. --part 1/4 plays a fourth of them.";
+
+/// The Hyperbolic Time Chamber is flat; the Time Rift has its floor 43 m below
+/// the fighters.
+const STAGES: &str = "BFsei,BFtok";
+const FOE: &str = "GOK";
+const USER: usize = 0;
+const TARGET: usize = 1;
+
+/// Ticks before the first press.
+const SETTLE: u32 = 30;
+/// Ticks after an attack began in which nothing is pressed: light and heavy
+/// that close together are another command.
+const AFTER_START: u32 = 8;
+/// A press, and the pause before the next one.
+const PRESSED: u32 = 2;
+const RELEASED: u32 = 3;
+/// Ticks that an attack can take.
+const LONGEST: u32 = 900;
+/// Attacks in a string, in case one goes around in a circle.
+const MOST_ATTACKS: usize = 24;
+/// How much later than possible a button is pressed when the earliest press
+/// misses.
+const DELAYS: [u32; 9] = [2, 4, 6, 8, 12, 16, 20, 26, 34];
+/// Battles that the search for a timing that works may try.
+const MOST_TRIES: u32 = 200;
+/// How many attacks before the one that misses it may delay as well.
+const ATTACKS_BEFORE: usize = 2;
+
+/// One attack of a string.
+#[derive(Debug, Clone, Default)]
+struct Attack {
+    button: char,
+    /// Its actions, and what each does.
+    actions: Vec<Action>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct Action {
+    id: i32,
+    /// By the frame at which its hitboxes begin.
+    swings: BTreeMap<u16, Swing>,
+    /// Shots that hit.
+    shots_hit: u32,
+    /// Shots that it fired.
+    shots: u32,
+}
+
+#[derive(Debug, Clone, Default)]
+struct Swing {
+    hits: u32,
+    /// Ticks in which the target could be hit.
+    open: u32,
+    /// The target when it could first be hit: ahead, above, and its state.
+    target: Option<(f32, f32, &'static str)>,
+}
+
+impl Attack {
+    fn hits(&self) -> u32 {
+        self.actions
+            .iter()
+            .map(|a| a.shots_hit + a.swings.values().map(|s| s.hits).sum::<u32>())
+            .sum()
+    }
+
+    fn can_hit(&self) -> bool {
+        self.actions
+            .iter()
+            .any(|a| a.shots > 0 || !a.swings.is_empty())
+    }
+}
+
+/// The combo ended before this attack hit.
+#[derive(Debug, Clone)]
+struct Drop {
+    /// The attack that hit again, or missed.
+    attack: usize,
+    /// What the target did, and for how many ticks it had been free.
+    state: &'static str,
+    ticks: u32,
+}
+
+/// A battle in the middle of a string.
+#[derive(Clone)]
+struct Branch {
+    world: BattleWorld,
+    attacks: Vec<Attack>,
+    node: Option<NodeRef>,
+    starts: u32,
+    last_shot: u32,
+    /// The attack and action that fired each shot.
+    fired: BTreeMap<u32, (usize, usize)>,
+    /// Ticks since the last attack began.
+    since: u32,
+    /// Ticks since the target got free after the first hit, and how.
+    free: Option<(u32, &'static str)>,
+    drops: Vec<Drop>,
+    /// The string ended and another one began.
+    restarted: bool,
+}
+
+impl Branch {
+    fn new(world: BattleWorld) -> Self {
+        let f = &world.fighters[USER];
+        Self {
+            node: f.command.current_node(),
+            starts: f.mob_action.starts(),
+            last_shot: world.last_shot_id,
+            fired: BTreeMap::new(),
+            world,
+            attacks: Vec::new(),
+            since: 0,
+            free: None,
+            drops: Vec::new(),
+            restarted: false,
+        }
+    }
+
+    fn is_child(&self, node: NodeRef) -> bool {
+        let Some(from) = self.node else { return false };
+        let f = &self.world.fighters[USER];
+        from.slot == node.slot
+            && f.command
+                .bcm()
+                .file(from.slot)
+                .is_some_and(|file| file.children_of(from.index).any(|e| e.index == node.index))
+    }
+
+    fn tick(&mut self, pressed: u32) {
+        let input = PlayerInput {
+            buttons: pressed,
+            ..Default::default()
+        };
+        self.world.step(&[input]);
+        self.since += 1;
+        let [user, foe] = &self.world.fighters[..] else {
+            unreachable!("a battle of two");
+        };
+
+        let starts = user.mob_action.starts();
+        let is_attacking = is_attacking(user.state.id);
+        if starts != self.starts && is_attacking {
+            let command = user.command.result();
+            let node = user.command.current_node();
+            if command.is_valid() && node != self.node && user.state.id == MobStateId::Skill {
+                let mask = user.command.current_entry().map_or(0, |e| e.button_mask);
+                let button = match mask {
+                    buttons::LIGHT => 'L',
+                    buttons::HEAVY => 'H',
+                    _ => '?',
+                };
+                let is_child = self.is_child(node.unwrap());
+                self.restarted |= !self.attacks.is_empty() && !is_child;
+                // Commands without a button follow by themselves, as the blow
+                // after a rush does.
+                if mask != 0 || self.attacks.is_empty() || !is_child {
+                    self.attacks.push(Attack {
+                        button,
+                        actions: Vec::new(),
+                    });
+                }
+                self.node = node;
+                self.since = 0;
+            }
+            if let Some(attack) = self.attacks.last_mut() {
+                attack.actions.push(Action {
+                    id: user.mob_action.action_id(),
+                    ..Default::default()
+                });
+            }
+        }
+        self.starts = starts;
+
+        // What the attack does this tick.
+        let current = self.attacks.len().saturating_sub(1);
+        let mut landed = None;
+        let mut shot_hits = Vec::new();
+        for shot in &self.world.shots {
+            if shot.owner == USER
+                && shot.id > self.last_shot
+                && let Some(attack) = self.attacks.last_mut()
+                && let Some(action) = attack.actions.last_mut()
+            {
+                action.shots += 1;
+                let place = (current, attack.actions.len() - 1);
+                self.fired.insert(shot.id, place);
+            }
+        }
+        if let Some(action) = self.attacks.last_mut().and_then(|a| a.actions.last_mut()) {
+            let items = user.mob_action.entry().map_or(&[][..], |e| e.hitboxes());
+            // A blow that begins a throw has already changed the action.
+            let is_same = user.mob_action.action_id() == action.id;
+            if is_same {
+                let was_hit = |hit: &&toki_sim::HitResult| hit.attacker == USER;
+                let is_open = !foe.is_invincible() || self.world.hits.iter().any(|h| was_hit(&h));
+                for (_, item) in user.mob_action.active_hitboxes() {
+                    if !is_blow(item.hitbox_flags, user.state.id) || !is_attacking {
+                        continue;
+                    }
+                    let swing = action.swings.entry(item.hdr.start_time as u16).or_default();
+                    if is_open {
+                        swing.open += 1;
+                        let way = foe.position - user.position;
+                        let place = (way.with_y(0.0).length(), way.y, foe.state.id.name());
+                        swing.target.get_or_insert(place);
+                    }
+                }
+            }
+            for hit in &self.world.hits {
+                let result = (self.world.resolved_hits.iter())
+                    .find(|r| r.hit_id == hit.hit_id && r.victim == TARGET);
+                if hit.attacker != USER || hit.victim != TARGET || result.is_none() {
+                    continue;
+                }
+                if let Some(shot) = &hit.shot {
+                    shot_hits.push(shot.id);
+                } else {
+                    landed = Some(current);
+                    let item = items.get(hit.item as usize).filter(|_| is_same);
+                    let start = item.map_or(0, |i| i.hdr.start_time as u16);
+                    let first = action.swings.keys().next().copied();
+                    let start = if item.is_some() {
+                        start
+                    } else {
+                        first.unwrap_or(0)
+                    };
+                    action.swings.entry(start).or_default().hits += 1;
+                }
+            }
+        }
+        for id in shot_hits {
+            // Shots that split into others are not followed: those belong to the
+            // attack of the moment.
+            let last = self.attacks[current].actions.len() - 1;
+            let (attack, action) = self.fired.get(&id).copied().unwrap_or((current, last));
+            self.attacks[attack].actions[action].shots_hit += 1;
+            landed = landed.or(Some(attack));
+        }
+        self.last_shot = self.world.last_shot_id;
+
+        if let Some(attack) = landed {
+            if let Some((ticks, state)) = self.free.take() {
+                self.drops.push(Drop {
+                    attack,
+                    state,
+                    ticks,
+                });
+            }
+        } else if self.attacks.iter().any(|a| a.hits() > 0) {
+            let state = foe.state.id;
+            if let Some((ticks, _)) = &mut self.free {
+                *ticks += 1;
+            } else if !state.is_damage_state() && state != MobStateId::LockSkillDamage {
+                self.free = Some((1, state.name()));
+            }
+        }
+    }
+
+    fn is_over(&self) -> bool {
+        let user = &self.world.fighters[USER];
+        !is_attacking(user.state.id)
+    }
+
+    /// Lets a rush reach its blow. False if it never does.
+    fn arrive(&mut self) -> bool {
+        while self.attacks.len() == 1 && !self.attacks[0].can_hit() {
+            if self.is_over() || self.since > LONGEST {
+                return false;
+            }
+            self.tick(0);
+        }
+        true
+    }
+
+    /// Whether every attack so far hits, and the target cannot get away.
+    fn is_clean(&self) -> bool {
+        let mut end = self.clone();
+        end.finish();
+        end.drops.is_empty() && end.attacks.iter().all(|a| a.hits() > 0 || !a.can_hit())
+    }
+
+    /// Presses a button until the next attack begins. The second is for how many
+    /// ticks since the last one that took.
+    fn go_on(&self, button: u32) -> Option<(Self, u32)> {
+        let mut next = self.clone();
+        let count = self.attacks.len();
+        if count > 0 {
+            while next.since < AFTER_START {
+                next.tick(0);
+                if next.attacks.len() > count {
+                    return None;
+                }
+            }
+        }
+        for tick in 0..LONGEST {
+            let is_pressed = tick % (PRESSED + RELEASED) < PRESSED;
+            let before = next.since;
+            // Once the attack is over, only a new string can begin.
+            if count > 0 && next.is_over() {
+                return None;
+            }
+            next.tick(if is_pressed { button } else { 0 });
+            if next.attacks.len() > count {
+                let is_right = next.attacks.last()?.button == letter(button);
+                return (is_right && !next.restarted).then_some((next, before + 1));
+            }
+        }
+        None
+    }
+
+    /// The same, but the button is pressed only once, after `ticks`.
+    fn go_on_after(&self, button: u32, ticks: u32) -> Option<Self> {
+        let mut next = self.clone();
+        let count = self.attacks.len();
+        for _ in 0..LONGEST {
+            if count > 0 && next.is_over() {
+                return None;
+            }
+            let is_pressed = (ticks..ticks + PRESSED).contains(&(next.since + 1));
+            next.tick(if is_pressed { button } else { 0 });
+            if next.attacks.len() > count {
+                let is_right = next.attacks.last()?.button == letter(button);
+                return (is_right && !next.restarted).then_some(next);
+            }
+        }
+        None
+    }
+
+    /// Lets the last attack play to its end.
+    fn finish(&mut self) {
+        let mut idle = 0;
+        for _ in 0..LONGEST {
+            self.tick(0);
+            let has_shots = self.world.shots.iter().any(|s| s.owner == USER);
+            idle = if self.is_over() && !has_shots {
+                idle + 1
+            } else {
+                0
+            };
+            if idle > 5 {
+                break;
+            }
+        }
+    }
+
+    fn name(&self) -> String {
+        name(&self.attacks.iter().map(|a| a.button).collect::<Vec<_>>())
+    }
+
+    /// What went wrong, if anything did.
+    fn faults(&self) -> Vec<String> {
+        let mut faults = Vec::new();
+        let place = |i: usize| {
+            let attack = &self.attacks[i];
+            let ids: Vec<_> = attack.actions.iter().map(|a| a.id.to_string()).collect();
+            format!(
+                "hit {} ({}, action {})",
+                i + 1,
+                attack.button,
+                ids.join(">")
+            )
+        };
+        for (i, attack) in self.attacks.iter().enumerate() {
+            if attack.hits() == 0 {
+                let swings = attack.actions.iter().flat_map(|a| a.swings.values());
+                let at = swings.filter_map(|s| s.target).next();
+                let at = at.map_or(String::new(), |(ahead, above, state)| {
+                    format!(", target {ahead:.1} m away, {above:+.1} m up, {state}")
+                });
+                let what = match attack.can_hit() {
+                    true => "MISS",
+                    false => "NO-HITBOX",
+                };
+                faults.push(format!("{what} {}{at}", place(i)));
+            }
+        }
+        for drop in &self.drops {
+            faults.push(format!(
+                "DROP before {}, target free for {} ticks, {}",
+                place(drop.attack),
+                drop.ticks,
+                drop.state
+            ));
+        }
+        faults
+    }
+
+    /// Hits per action, to compare the strings with each other.
+    fn counts(&self) -> String {
+        let count = |a: &Action| {
+            let swings = a.swings.values();
+            let swings = swings.map(|s| match (s.hits, s.open) {
+                (0, 0) => "-".to_owned(),
+                (hits, _) => hits.to_string(),
+            });
+            let mut all: Vec<_> = swings.collect();
+            if a.shots > 0 {
+                all.push(format!("{}of{}shots", a.shots_hit, a.shots));
+            }
+            format!("{}:{}", a.id, all.join("+"))
+        };
+        let attack = |a: &Attack| {
+            let actions: Vec<_> = a.actions.iter().map(count).collect();
+            format!("{}[{}]", a.button, actions.join(">"))
+        };
+        let all: Vec<_> = self.attacks.iter().map(attack).collect();
+        all.join(" ")
+    }
+
+    /// Commands that go on from here with this button and nothing else, which
+    /// the game would only take under some condition.
+    fn refused(&self, button: u32) -> Vec<String> {
+        let f = &self.world.fighters[USER];
+        let Some(node) = self.node else {
+            return Vec::new();
+        };
+        let Some(file) = f.command.bcm().file(node.slot) else {
+            return Vec::new();
+        };
+        let entries = file.children_of(node.index).filter(|e| {
+            e.button_mask == button && e.dir_condition == 0 && e.hold_type == BcmHoldType::PressEdge
+        });
+        entries
+            .map(|e| {
+                format!(
+                    "{}:{}(cond {:#x} state {:#x})",
+                    letter(button),
+                    e.bac_id,
+                    e.cancel_flags,
+                    e.bac_entry_id_1c
+                )
+            })
+            .collect()
+    }
+}
+
+fn is_attacking(state: MobStateId) -> bool {
+    matches!(state, MobStateId::Skill | MobStateId::LockSkill)
+}
+
+/// Whether a hitbox is there to hurt the opponent.
+fn is_blow(flags: u16, state: MobStateId) -> bool {
+    use item_flags::*;
+    const OTHER: u16 = SENSOR
+        | OWN_SIDE
+        | SELF_ONLY
+        | ABSORB_SHOT
+        | REFLECT_SHOT
+        | ERASE_SHOT
+        | BOUNCE_SHOT
+        | COUNTER_SHOT;
+    flags & OTHER == 0 && (flags & GRABBED == 0 || state == MobStateId::LockSkill)
+}
+
+fn letter(button: u32) -> char {
+    match button {
+        buttons::LIGHT => 'L',
+        _ => 'H',
+    }
+}
+
+/// `5L3H` for eight presses.
+fn name(presses: &[char]) -> String {
+    let mut out = String::new();
+    for run in presses.chunk_by(|a, b| a == b) {
+        if run.len() > 1 {
+            out += &run.len().to_string();
+        }
+        out.push(run[0]);
+    }
+    out
+}
+
+/// One string that was played to its end.
+struct Played {
+    end: Branch,
+    presses: Vec<u32>,
+    /// How much later than the earliest each press was.
+    delays: Vec<u32>,
+    refused: Vec<String>,
+}
+
+/// Every string that goes on from `at`.
+fn explore(at: &Branch, presses: &mut Vec<u32>, delays: &mut Vec<u32>, out: &mut Vec<Played>) {
+    let mut refused = Vec::new();
+    let mut goes_on = false;
+    // After an attack that misses at any time, no later press can help.
+    let is_broken = !presses.is_empty() && !at.is_clean();
+    for button in [buttons::LIGHT, buttons::HEAVY] {
+        let Some((mut next, earliest)) = at.go_on(button) else {
+            if !presses.is_empty() {
+                refused.extend(at.refused(button));
+            }
+            continue;
+        };
+        if presses.len() >= MOST_ATTACKS {
+            continue;
+        }
+        goes_on = true;
+        let mut delay = 0;
+        next.arrive();
+        // The earliest press can be too early. A player would learn to wait.
+        if !presses.is_empty() && !is_broken && !next.is_clean() {
+            let mut later = DELAYS.into_iter().filter_map(|delay| {
+                let next = at.go_on_after(button, earliest + delay)?;
+                next.is_clean().then_some((next, delay))
+            });
+            if let Some(found) = later.next() {
+                (next, delay) = found;
+            }
+        }
+        presses.push(button);
+        delays.push(delay);
+        explore(&next, presses, delays, out);
+        presses.pop();
+        delays.pop();
+    }
+    if goes_on || presses.is_empty() {
+        return;
+    }
+    let mut end = at.clone();
+    end.finish();
+    out.push(Played {
+        end,
+        presses: presses.clone(),
+        delays: delays.clone(),
+        refused,
+    });
+}
+
+/// Looks for a timing with which every attack of a string hits, also where that
+/// means to delay an attack that hits either way. The presses in `kept` stay as
+/// late as they are.
+fn search(at: &Branch, presses: &[u32], kept: &[u32], tries: &mut u32) -> Option<Vec<u32>> {
+    let Some((&button, rest)) = presses.split_first() else {
+        return Some(Vec::new());
+    };
+    let (_, earliest) = at.go_on(button)?;
+    let is_first = at.attacks.is_empty();
+    let (own, kept) = match kept {
+        [own, kept @ ..] => (Some(*own), kept),
+        [] => (None, kept),
+    };
+    for delay in [0].into_iter().chain(DELAYS) {
+        if own.is_some_and(|own| own != delay) {
+            continue;
+        }
+        if *tries == 0 || is_first && delay > 0 {
+            return None;
+        }
+        *tries -= 1;
+        let next = match delay {
+            0 => at.go_on(button).map(|(next, _)| next),
+            _ => at.go_on_after(button, earliest + delay),
+        };
+        let Some(mut next) = next else { continue };
+        if !next.arrive() || !next.is_clean() {
+            continue;
+        }
+        if let Some(mut found) = search(&next, rest, kept, tries) {
+            found.insert(0, delay);
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// A stage with Goku on it.
+struct Arena {
+    code: String,
+    world: BattleWorld,
+}
+
+/// What every battle needs.
+struct Loader {
+    cpk: Archive,
+    wardrobe: Wardrobe,
+    camera: Option<CameraFiles>,
+    power_ups: Option<Arc<power_up::PowerUps>>,
+    super_souls: Vec<u8>,
+}
+
+impl Loader {
+    fn open(path: &Path) -> Result<Self, String> {
+        let cpk = Archive::open(path).map_err(|e| e.to_string())?;
+        let read = |path: &str| cpk.read(path).map_err(|e| format!("{path}: {e}"));
+        let wardrobe = Wardrobe::load(|path| read(path).ok()).map_err(|e| e.to_string())?;
+        Ok(Self {
+            wardrobe,
+            camera: CameraFiles::new(CameraFiles::PATHS.map(read)),
+            power_ups: stage_loader::power_ups(power_up::PATHS.map(read)),
+            super_souls: read(SUPER_SOUL_PATH)?,
+            cpk,
+        })
+    }
+
+    /// Makes the fighter at `index` this one, as at the start of a battle.
+    fn set_up(
+        &self,
+        worlds: &mut [&mut BattleWorld],
+        index: usize,
+        who: &Fighter,
+    ) -> Result<(), String> {
+        let list = std::slice::from_ref(who);
+        let assets = stage_loader::load_characters(&self.cpk, None, &self.wardrobe, list)?;
+        let (_, asset) = assets
+            .into_iter()
+            .next()
+            .ok_or("its files cannot be read")?;
+        let created = stage_loader::created(list, &self.wardrobe);
+        let created = created.first().map(|(_, created)| created);
+        let files = FighterFiles {
+            camera: self.camera.as_ref(),
+            created,
+            power_ups: self.power_ups.as_ref(),
+        };
+        let items = Ok(self.super_souls.clone());
+        let souls = stage_loader::super_souls(items, list, self.camera.as_ref(), |_| None);
+        for world in worlds {
+            let fighter = &mut world.fighters[index];
+            crate::set_up_fighter(fighter, &asset, files);
+            if let Some((_, souls)) = souls.first() {
+                fighter.set_souls(souls.own.clone(), souls.race.as_ref());
+            }
+        }
+        Ok(())
+    }
+
+    fn arena(&self, code: &str) -> Result<Arena, String> {
+        let stage = stage_loader::load_stage(&self.cpk, code)?;
+        let setup = stage_loader::prepare(&stage);
+        let mut world = BattleWorld::new_training_arena();
+        world.apply_stage(setup.terrain, setup.arena_radius, setup.ceiling, |name| {
+            stage.markers.get(name).map(|m| SpawnTransform {
+                position: Vec3::from(m.position),
+                forward: Vec3::from(m.forward),
+            })
+        });
+        self.set_up(&mut [&mut world], TARGET, &Fighter::new(FOE, 0))?;
+        Ok(Arena {
+            code: code.to_owned(),
+            world,
+        })
+    }
+}
+
+/// Puts the fighters so far apart, around the middle of where they would start.
+fn place(world: &mut BattleWorld, distance: f32) {
+    let [a, b] = [USER, TARGET].map(|i| world.fighters[i].position);
+    let ahead = (b - a).with_y(0.0).normalize_or(Vec3::Z);
+    let middle = (a + b) / 2.0;
+    for (index, side) in [(USER, -0.5), (TARGET, 0.5)] {
+        let feet = middle + ahead * distance * side - Vec3::Y * FIGHTER_HALF_HEIGHT;
+        let spawn = SpawnTransform {
+            position: feet,
+            forward: ahead * -side.signum(),
+        };
+        world.place_fighter(index, spawn);
+    }
+}
+
+/// Everyone on the character screen, once each, and a new character of each
+/// race, with their names.
+fn roster(path: &Path) -> Result<Vec<(Fighter, String)>, String> {
+    let cpk = Archive::open(path).map_err(|e| e.to_string())?;
+    let ui = stage_loader::open_ui_cpk(path).ok_or("data1.cpk is missing")?;
+    let read = |cpk: &Archive, path: &str| cpk.read(path).map_err(|e| format!("{path}: {e}"));
+    let table = read(&cpk, SelectTable::PATH)?;
+    let table = SelectTable::parse(&table).map_err(|e| e.to_string())?;
+    let models = read(&cpk, CHARA_MODEL_PATH)?;
+    let names = stage_loader::select_names(&ui);
+    let mut seen = HashSet::new();
+    let mut all = Vec::new();
+    for c in table.slots.iter().flat_map(|slot| &slot.costumes) {
+        if c.is_created() || !cpk.has(&CharaFiles::find(&models, &c.code).bcs) {
+            continue;
+        }
+        if seen.insert(c.code.clone()) {
+            let mut fighter = Fighter::new(&c.code, c.costume);
+            fighter.preset = c.preset;
+            all.push((fighter, names.character(&c.code, c.costume)));
+        }
+    }
+    let owned = stage_loader::owned_dlc(path);
+    let catalog = Catalog::load(|path| read(&cpk, path), |path| read(&ui, path), owned)?;
+    for race in Race::ALL {
+        let character = catalog.fresh("Created", race);
+        let gender = if race.is_female() { "female" } else { "male" };
+        let name = format!("Created {race:?} ({gender})");
+        all.push((Fighter::created(Arc::new(character), 0), name));
+    }
+    Ok(all)
+}
+
+/// The lines for one character.
+fn sweep(
+    loader: &Loader,
+    arenas: &[Arena],
+    (who, name): &(Fighter, String),
+    distance: f32,
+    seeds: &[u32],
+) -> Result<String, String> {
+    let mut worlds: Vec<_> = arenas.iter().map(|a| a.world.clone()).collect();
+    loader.set_up(&mut worlds.iter_mut().collect::<Vec<_>>(), USER, who)?;
+    let mut lines = String::new();
+    for (arena, mut world) in arenas.iter().zip(worlds) {
+        place(&mut world, distance);
+        for f in &mut world.fighters {
+            f.set_controls(Arc::new(PadLayout::passthrough()), FlickAssist::Original);
+        }
+        // The defaults of training mode: the opponent stands, and always
+        // recovers from being knocked down.
+        world.set_training(TrainingSettings::default());
+        for &seed in seeds {
+            let mut world = world.clone();
+            world.reseed(seed);
+            let mut start = Branch::new(world);
+            for _ in 0..SETTLE {
+                start.tick(0);
+            }
+            let mut played = Vec::new();
+            explore(&start, &mut Vec::new(), &mut Vec::new(), &mut played);
+            for one in &played {
+                let faults = one.end.faults();
+                let mut delays = one.delays.clone();
+                let mut verdict = match (faults.is_empty(), delays.iter().any(|&d| d > 0)) {
+                    (true, false) => "ok",
+                    (true, true) => "timing",
+                    _ => "FAIL",
+                };
+                let missed = one.end.attacks.iter().position(|a| a.hits() == 0);
+                let kept = &one.delays[..missed.unwrap_or(0).saturating_sub(ATTACKS_BEFORE)];
+                if verdict == "FAIL"
+                    && let Some(found) = search(&start, &one.presses, kept, &mut MOST_TRIES.clone())
+                {
+                    delays = found;
+                    verdict = "timing";
+                }
+                let delays: Vec<_> = delays.iter().map(u32::to_string).collect();
+                let row = [
+                    who.code.clone(),
+                    name.clone(),
+                    arena.code.clone(),
+                    seed.to_string(),
+                    one.end.name(),
+                    verdict.to_owned(),
+                    faults.join("; "),
+                    delays.join(","),
+                    one.end.counts(),
+                    one.refused.join(" "),
+                ];
+                lines += &row.join("\t");
+                lines.push('\n');
+            }
+        }
+    }
+    Ok(lines)
+}
+
+pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), Error> {
+    env_logger::init();
+    let (Some(cpk), Some(out)) = (args.next(), args.next()) else {
+        return Err(USAGE.into());
+    };
+    let (mut only, mut distance, mut seeds, mut part) = (Vec::new(), 3.0, vec![1], (1, 1));
+    let mut stages = STAGES.to_owned();
+    while let Some(arg) = args.next() {
+        let value = args.next().ok_or(USAGE)?;
+        match arg.as_str() {
+            "--only" => only = value.split(',').map(str::to_owned).collect(),
+            "--distance" => distance = value.parse()?,
+            "--stages" => stages = value,
+            "--seeds" => seeds = value.split(',').map(str::parse).collect::<Result<_, _>>()?,
+            "--part" => {
+                let (n, of) = value.split_once('/').ok_or(USAGE)?;
+                part = (n.parse::<usize>()?, of.parse::<usize>()?);
+            }
+            _ => return Err(USAGE.into()),
+        }
+    }
+    let path = Path::new(&cpk);
+    let start = std::time::Instant::now();
+    let mut who = roster(path)?;
+    who.retain(|(f, _)| only.is_empty() || only.contains(&f.code));
+    let who: Vec<_> = (0..)
+        .zip(who)
+        .filter(|(i, _)| i % part.1 == part.0 - 1)
+        .map(|(_, f)| f)
+        .collect();
+    let loader = Loader::open(path)?;
+    let arenas = stages.split(',').map(|code| loader.arena(code));
+    let arenas = arenas.collect::<Result<Vec<_>, _>>()?;
+    eprintln!(
+        "{} characters, ready after {:.1?}",
+        who.len(),
+        start.elapsed()
+    );
+
+    let head = "code\tname\tstage\tseed\tstring\tverdict\tfaults\tdelays\thits\tnot_answered\n";
+    let mut file = std::fs::File::create(&out)?;
+    file.write_all(head.as_bytes())?;
+    let file = Mutex::new(file);
+    let next = AtomicUsize::new(0);
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| {
+                while let Some(one) = who.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let lines = sweep(&loader, &arenas, one, distance, &seeds);
+                    let lines = lines.unwrap_or_else(|e| {
+                        format!("{}\t{}\t\t\t\tNOT-PLAYED\t{e}\t\t\t\n", one.0.code, one.1)
+                    });
+                    let mut file = file.lock().expect("no panic");
+                    file.write_all(lines.as_bytes())
+                        .expect("the file can be written");
+                }
+            });
+        }
+    });
+    eprintln!("done after {:.1?}", start.elapsed());
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn strings_have_the_names_that_players_use() {
+        assert_eq!(super::name(&['L'; 9]), "9L");
+        assert_eq!(
+            super::name(&['L', 'L', 'L', 'L', 'L', 'H', 'H', 'H']),
+            "5L3H"
+        );
+        assert_eq!(super::name(&['H', 'L', 'H', 'L', 'H']), "HLHLH");
+    }
+}
