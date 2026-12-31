@@ -191,7 +191,7 @@ impl SelectNames {
     }
 
     /// `number` counts from 1, for costumes without a name.
-    fn costume(&self, costume: &SelectCostume, number: usize) -> String {
+    pub fn costume(&self, costume: &SelectCostume, number: usize) -> String {
         let SelectCostume { code, preset, .. } = costume;
         let name = format!("variation_{code}_{:03}_{preset:03}", costume.costume);
         self.get(1, &name).unwrap_or_else(|| {

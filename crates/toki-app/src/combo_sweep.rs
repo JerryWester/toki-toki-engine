@@ -12,7 +12,7 @@
 
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::Path;
 use std::rc::Rc;
@@ -789,16 +789,33 @@ fn roster(path: &Path) -> Result<Vec<(Fighter, String)>, String> {
     let names = stage_loader::select_names(&ui);
     let mut seen = HashSet::new();
     let mut all = Vec::new();
-    for c in table.slots.iter().flat_map(|slot| &slot.costumes) {
+    let costumes = table
+        .slots
+        .iter()
+        .flat_map(|slot| (1..).zip(&slot.costumes));
+    for (number, c) in costumes {
         if c.is_created() || !cpk.has(&CharaFiles::find(&models, &c.code).bcs) {
             continue;
         }
         if seen.insert(c.code.clone()) {
             let mut fighter = Fighter::new(&c.code, c.costume);
             fighter.preset = c.preset;
-            all.push((fighter, names.character(&c.code, c.costume)));
+            let name = names.character(&c.code, c.costume);
+            all.push((fighter, name, names.costume(c, number)));
         }
     }
+    // Some costumes are characters of their own, with other combos.
+    let mut count: HashMap<String, u32> = HashMap::new();
+    for (_, name, _) in &all {
+        *count.entry(name.clone()).or_default() += 1;
+    }
+    let mut all: Vec<_> = all
+        .into_iter()
+        .map(|(fighter, name, costume)| match count[&name] {
+            1 => (fighter, name),
+            _ => (fighter, format!("{name}, costume {costume}")),
+        })
+        .collect();
     let owned = stage_loader::owned_dlc(path);
     let catalog = Catalog::load(|path| read(&cpk, path), |path| read(&ui, path), owned)?;
     for race in Race::ALL {
