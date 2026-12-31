@@ -46,6 +46,10 @@ cpal = { version = "0.18", features = ["wasm-bindgen"] }
 gilrs = { version = "0.11", optional = true }
 cpal = { version = "0.18", optional = true }
 
+# Steam's virtual pad, see `xinput.rs`.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_UI_Input_XboxController"] }
+
 [build-dependencies]
 winresource = "0.1"
 

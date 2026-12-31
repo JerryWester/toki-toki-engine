@@ -9,7 +9,10 @@ Input goes through two layers:
    Pads go through gilrs, whose mapping table can be wrong for a pad on
    Windows (`misnumbered_right_stick`). It has no names for
    [grip buttons](#grip-buttons), so `GRIPS` has their numbers for each pad.
-   The log names the pad in use.
+   The log names the pad in use. On Windows a game started from Steam reads
+   Steam's virtual Xbox pad through XInput first (`xinput.rs`): Windows Gaming
+   Input, which gilrs uses, can still list the real controller there, and a
+   Steam Controller's buttons mean nothing to it.
 2. **Function to game** (`crates/toki-sim/src/pad.rs`). Each function has a fixed
    *pad* bit (`toki_sim::input::pad`), and only these bits go into `PlayerInput`,
    which is what rollback netcode sends. A `PadLayout`, the same for everyone,
