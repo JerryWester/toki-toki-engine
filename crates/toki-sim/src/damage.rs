@@ -1040,6 +1040,9 @@ impl Fighter {
         if self.damage.vanish_lock > 0.0 {
             self.damage.vanish_lock = (self.damage.vanish_lock - 1.0).max(0.0);
         }
+        if let Some(frames) = &mut self.grab.evasive_lock {
+            *frames = (*frames - 1.0).max(0.0);
+        }
 
         // By the button, whatever the fighter does: a guard that follows a hit
         // while it is held is not a new one.

@@ -300,6 +300,7 @@ pub(crate) struct FighterMobView<'a> {
     cancel_locked: bool,
     shot_just_guarded: bool,
     vanish_lock: f32,
+    evasive_lock: Option<f32>,
     target_air_damage: bool,
     target_health: Option<f32>,
     target_sealed: bool,
@@ -487,6 +488,13 @@ impl CommandMob for FighterMobView<'_> {
         if resolved.receiver_type == 7 && self.vanish_lock > 0.0 {
             return false;
         }
+        // The same for the other commands of someone held by a throw.
+        if self.state == MobStateId::LockSkillDamage as i32
+            && resolved.receiver_type != 7
+            && self.evasive_lock.is_some_and(|frames| frames > 0.0)
+        {
+            return false;
+        }
         let skill_slot = slot.skill_index().map_or(-1, |i| i as i32);
         let skill = self.skill_of(slot);
         if !self.skill_levels.allow(resolved, skill) {
@@ -543,7 +551,12 @@ impl CommandMob for FighterMobView<'_> {
         let open = |mask| self.action.is_active() && self.action.is_in_cancel_window(mask, frame);
         let free = states & 1 != 0
             && (open(0x2) || (open(0x10_0000) && matches!(entry.receiver_type, 1 | 10)));
-        free || activator_state_allows(states, self.state, self.share_action)
+        // Damage (`Mob::IsBusy`, 0x10): being thrown counts once the throw
+        // allows evasive skills.
+        let thrown = states & 0x10 != 0
+            && self.state == MobStateId::LockSkillDamage as i32
+            && self.evasive_lock.is_some();
+        free || thrown || activator_state_allows(states, self.state, self.share_action)
     }
     fn action_state(&self) -> i32 {
         self.state
@@ -750,6 +763,7 @@ impl Fighter {
             cancel_locked: self.damage.cancel_locked,
             shot_just_guarded: self.damage.shot_just_guarded,
             vanish_lock: self.damage.vanish_lock,
+            evasive_lock: self.grab.evasive_lock,
             target_air_damage: self.target_air_damage,
             target_health: self.target_health,
             target_sealed: self.target_sealed,
@@ -878,6 +892,7 @@ impl Fighter {
             cancel_locked: self.damage.cancel_locked,
             shot_just_guarded: self.damage.shot_just_guarded,
             vanish_lock: self.damage.vanish_lock,
+            evasive_lock: self.grab.evasive_lock,
             target_air_damage: self.target_air_damage,
             target_health: self.target_health,
             target_sealed: self.target_sealed,

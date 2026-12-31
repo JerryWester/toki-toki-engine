@@ -553,7 +553,12 @@ impl Fighter {
         /// The transformation of the skill that plays, and the end of it.
         const TRANSFORM: u16 = 0x0d;
         const REVERT: u16 = 0x0e;
+        /// How long the one held by a throw cannot recover: once per throw,
+        /// or again (`0x54`), or with the locks of vanishes and evasive
+        /// skills as well (`0x50`).
         const SET_GRAB_STUN: u16 = 0x0b;
+        const SET_GRAB_LOCKS: u16 = 0x50;
+        const SET_GRAB_STUN_AGAIN: u16 = 0x54;
         /// Stamina for every frame: taken, or given if negative.
         const STAMINA: u16 = 0x16;
         /// For the frames in the first parameter, all enemies have to target
@@ -614,6 +619,16 @@ impl Fighter {
             }
             SET_GRAB_STUN if starting => {
                 self.grab.apply_stun = false;
+                self.grab.stun_frames = item.params[0];
+            }
+            SET_GRAB_LOCKS if starting => {
+                self.grab.apply_stun = false;
+                self.grab.stun_frames = item.params[0];
+                self.damage.vanish_lock = item.params[1];
+                self.grab.allow_evasive_after(item.params[2]);
+            }
+            SET_GRAB_STUN_AGAIN if starting => {
+                self.grab.apply_stun = true;
                 self.grab.stun_frames = item.params[0];
             }
             STAMINA if !self.stats.is_stamina_broken() => {

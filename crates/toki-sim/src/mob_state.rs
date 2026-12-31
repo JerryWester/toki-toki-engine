@@ -1559,6 +1559,9 @@ impl Fighter {
             }
             self.state.skill_grab_actions = None;
         }
+        if next != MobStateId::LockSkillDamage {
+            self.grab.evasive_lock = None;
+        }
         // Exit cleanup for lock-skill states (`MobShareStateLockSkill*::OnExit`).
         match self.state.id {
             MobStateId::LockSkill => {
