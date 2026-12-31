@@ -163,10 +163,15 @@ pub struct GrabState {
     pub blend_from: Vec3,
     /// Grounded attachment blend progress `0.0..=1.0` (`m_blendd0`).
     pub blend: f32,
-    /// Ukemi / recovery lock duration set by BAC Function `0x0B` (`m_stunFramesd4`).
+    /// Ukemi / recovery lock duration set by BAC Functions `0x0B`, `0x50` and
+    /// `0x54` (`m_stunFramesd4`).
     pub stun_frames: f32,
     /// Pending application flag for `stun_frames` (`m_applyStund8`).
     pub apply_stun: bool,
+    /// Frames until an evasive skill can end this throw for the one held
+    /// (`Mob +0x1f3c`), once BAC Function `0x50` allows it (`+0x1f40`).
+    /// Without the function it never can.
+    pub evasive_lock: Option<f32>,
     /// Attacker started the basic throw facing a wall within 1.5 m (`m_byWalldc`).
     pub by_wall: bool,
     /// Victim's facing before entering `LockSkillDamage` (`m_startDir40`).
@@ -207,6 +212,7 @@ impl Default for GrabState {
             blend: 0.0,
             stun_frames: -1.0,
             apply_stun: false,
+            evasive_lock: None,
             by_wall: false,
             start_dir: Vec3::NEG_Z,
             released: false,
@@ -230,6 +236,12 @@ impl GrabState {
         self.step_flags = 0;
         self.blend_from = Vec3::ZERO;
         self.blend = 0.0;
+    }
+
+    /// BAC Function `0x50`: evasive skills are locked for this many frames,
+    /// or for the whole throw if it is 0 (`Mob::vf57`).
+    pub fn allow_evasive_after(&mut self, frames: f32) {
+        self.evasive_lock = Some(if frames > 0.0 { frames } else { f32::INFINITY });
     }
 
     /// `MobGrab::ClearHolds` (`MobGrab.cpp:27`).
@@ -284,6 +296,7 @@ impl Checksum for GrabState {
             blend,
             stun_frames,
             apply_stun,
+            evasive_lock,
             by_wall,
             start_dir,
             released,
@@ -309,6 +322,7 @@ impl Checksum for GrabState {
         blend.checksum(h);
         stun_frames.checksum(h);
         apply_stun.checksum(h);
+        evasive_lock.checksum(h);
         by_wall.checksum(h);
         start_dir.checksum(h);
         released.checksum(h);
@@ -1009,7 +1023,10 @@ mod tests {
         }))
     }
 
-    fn grab_bac(hand_pos: [f32; 3], foot_pos: [f32; 3], stun_frames: f32) -> Arc<BacSet> {
+    /// Function 0x0b, 60 frames.
+    const LOCK_60: (u16, [f32; 5]) = (0x0b, [60.0, 0.0, 0.0, 0.0, 0.0]);
+
+    fn grab_bac(hand_pos: [f32; 3], foot_pos: [f32; 3], lock: (u16, [f32; 5])) -> Arc<BacSet> {
         let mut entries: Vec<BacEntry> = (0..610)
             .map(|index| BacEntry {
                 index,
@@ -1093,9 +1110,9 @@ mod tests {
             }]),
             BacTypeItems::Function(vec![BacFunction {
                 hdr: hdr(0, 1),
-                func_type: 0x0b,
+                func_type: lock.0,
                 unk0a: 0,
-                params: [stun_frames, 0.0, 0.0, 0.0, 0.0],
+                params: lock.1,
             }]),
             BacTypeItems::ThrowHandler(vec![BacThrowHandler {
                 hdr: hdr(0, 100),
@@ -1132,10 +1149,15 @@ mod tests {
     }
 
     fn setup_grab_world(stun_frames: f32) -> BattleWorld {
+        setup_grab_world_with((0x0b, [stun_frames, 0.0, 0.0, 0.0, 0.0]))
+    }
+
+    /// `lock` is the function (type, parameters) that locks the thrown one.
+    fn setup_grab_world_with(lock: (u16, [f32; 5])) -> BattleWorld {
         let mut w = BattleWorld::new_training_arena();
         let bcm = grab_bcm();
-        let bac_a = grab_bac([0.0, 1.5, -0.6], [0.0, 0.1, 0.0], stun_frames);
-        let bac_b = grab_bac([0.0, 1.5, -0.6], [0.0, 0.2, 0.0], stun_frames);
+        let bac_a = grab_bac([0.0, 1.5, -0.6], [0.0, 0.1, 0.0], lock);
+        let bac_b = grab_bac([0.0, 1.5, -0.6], [0.0, 0.2, 0.0], lock);
         for (i, bac) in [(0usize, bac_a), (1, bac_b)] {
             w.fighters[i].set_bcm(Arc::clone(&bcm));
             w.fighters[i].set_bac(bac);
@@ -1278,7 +1300,7 @@ mod tests {
         file.entries.push(next);
         w.fighters[0].set_bcm(Arc::new(BcmSet::with_base(file)));
 
-        let mut bac = grab_bac([0.0, 1.5, -0.6], [0.0, 0.1, 0.0], 60.0);
+        let mut bac = grab_bac([0.0, 1.5, -0.6], [0.0, 0.1, 0.0], LOCK_60);
         let set = Arc::get_mut(&mut bac).unwrap();
         let entries = &mut set.slots.iter_mut().flatten().next().unwrap().entries;
         entries[605].types = vec![anim(20)];
@@ -1398,7 +1420,7 @@ mod tests {
         use toki_formats::bac::{BacFunction, BacTypeItems};
         for is_broken in [false, true] {
             let mut w = setup_grab_world(60.0);
-            let mut bac = (*grab_bac([0.0, 1.5, -0.6], [0.0, 0.2, 0.0], 60.0)).clone();
+            let mut bac = (*grab_bac([0.0, 1.5, -0.6], [0.0, 0.2, 0.0], LOCK_60)).clone();
             for entry in bac.slots.iter_mut().flatten().flat_map(|b| &mut b.entries) {
                 entry.types.push(BacTypeItems::Function(vec![BacFunction {
                     hdr: hdr(0, 1000),
@@ -1433,7 +1455,7 @@ mod tests {
         // Kind 2 is armour against blows alone.
         for (kind, holds) in [(2, false), (3, true), (6, true), (7, true)] {
             let mut w = setup_grab_world(60.0);
-            let mut bac = (*grab_bac([0.0, 1.5, -0.6], [0.0, 0.2, 0.0], 60.0)).clone();
+            let mut bac = (*grab_bac([0.0, 1.5, -0.6], [0.0, 0.2, 0.0], LOCK_60)).clone();
             let own = bac.slots[slot::CHARA].as_mut().unwrap();
             own.entries[10].types = vec![
                 anim(40),
@@ -1468,7 +1490,7 @@ mod tests {
 
     #[test]
     fn grabbed_flag_hitbox_fires_only_during_lock_skill() {
-        let mut bac = (*grab_bac([0.0, 1.5, -0.6], [0.0, 0.1, 0.0], 60.0)).clone();
+        let mut bac = (*grab_bac([0.0, 1.5, -0.6], [0.0, 0.1, 0.0], LOCK_60)).clone();
         // Add a GRABBED-flagged strike hitbox to action 605 (normal Skill) and 601 (LockSkill).
         let grabbed_hb = BacHitbox {
             hdr: hdr(1, 5),
@@ -1518,6 +1540,74 @@ mod tests {
             }
         }
         assert!(hit_seen, "GRABBED hitbox should fire during LockSkill");
+    }
+
+    /// How many ticks into 603 someone who keeps pressing `button` gets out,
+    /// and into which state. An evasive skill (action 12) is on heavy.
+    fn gets_out(lock: (u16, [f32; 5]), button: u32) -> Option<(usize, MobStateId)> {
+        let mut w = setup_grab_world_with(lock);
+        let mut file = grab_bcm().base.clone().unwrap();
+        let mut evasive = file.entries[1];
+        evasive.index = 2;
+        evasive.button_mask = buttons::HEAVY;
+        evasive.bac_entry_id_1c = 0x10;
+        evasive.bac_id = 0x10a;
+        evasive.receiver_type = 5;
+        file.entries[1].sibling = Some(2);
+        file.entries.push(evasive);
+        w.fighters[1].set_bcm(Arc::new(BcmSet::with_base(file)));
+        for f in &mut w.fighters {
+            f.position.y = FIGHTER_HALF_HEIGHT + 30.0;
+            f.airborne = true;
+        }
+        let mut entered = None;
+        for tick in 0..120 {
+            let mut inputs = [PlayerInput::default(); 2];
+            if tick == 2 {
+                inputs[0].buttons = buttons::GUARD | buttons::KIBLAST;
+            }
+            if entered.is_some() && tick % 2 == 0 {
+                inputs[1].buttons = button;
+            }
+            w.step(&inputs);
+            let f = &w.fighters[1];
+            if f.state.id == MobStateId::LockSkillDamage {
+                if entered.is_none() && f.mob_action.action_id() == 603 {
+                    entered = Some(tick);
+                }
+            } else if let Some(entered) = entered {
+                return Some((tick - entered, f.state.id));
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn throws_set_how_long_the_held_one_cannot_recover() {
+        // Function 0x0b, and 0x50 and 0x54, which Steel Mirage and Raid Blast use.
+        for function in [0x0b, 0x50, 0x54] {
+            for frames in [10.0, 40.0] {
+                let lock = (function, [frames, 0.0, 0.0, 0.0, 0.0]);
+                let (ticks, state) = gets_out(lock, buttons::ASCEND).unwrap();
+                assert_eq!(state, MobStateId::DownRecovery, "{function:#x}");
+                let late = ticks as f32 - frames;
+                assert!((0.0..=3.0).contains(&late), "{function:#x}: {ticks}");
+            }
+        }
+    }
+
+    #[test]
+    fn evasive_skills_end_a_throw_only_where_it_allows_them() {
+        // Locked against recoveries for longer than the test runs.
+        let lock = |function, evasive| {
+            let lock = (function, [200.0, 200.0, evasive, 0.0, 0.0]);
+            // Otherwise the throw ends on the ground.
+            gets_out(lock, buttons::HEAVY).filter(|(_, state)| *state == MobStateId::Skill)
+        };
+        let (ticks, _) = lock(0x50, 30.0).unwrap();
+        assert!((30..=33).contains(&ticks), "{ticks}");
+        assert_eq!(lock(0x50, 0.0), None);
+        assert_eq!(lock(0x0b, 30.0), None);
     }
 
     #[test]
@@ -1617,8 +1707,8 @@ mod tests {
         // Hand reaches 2.5 m forward (-Z) — well past the z = -4.0 wall when
         // grabbing from z = -2.2.
         let bcm = grab_bcm();
-        let bac_a = grab_bac([0.0, 1.5, -2.5], [0.0, 0.1, 0.0], 60.0);
-        let bac_b = grab_bac([0.0, 1.5, -2.5], [0.0, 0.2, 0.0], 60.0);
+        let bac_a = grab_bac([0.0, 1.5, -2.5], [0.0, 0.1, 0.0], LOCK_60);
+        let bac_b = grab_bac([0.0, 1.5, -2.5], [0.0, 0.2, 0.0], LOCK_60);
 
         for (label, atk_z, vic_z) in [
             ("facing_wall_close_by_wall", -2.8f32, -3.3f32),
