@@ -37,6 +37,7 @@
 //! toki-cpk effects <path.eepk> [effect_id]...
 //! toki-cpk texts <path.msg> [name_part]
 //! toki-cpk craters [path_prefix]
+//! toki-cpk scd [path_prefix | path.scd]
 //! toki-cpk ai <mode | path.bai | path.bas> [section]
 //! toki-cpk ai uses <section>...
 //! toki-cpk quest [NAME]        (such as TMQ_0101; all parallel quests without)
@@ -72,9 +73,11 @@ use toki_formats::eepk::{EepkEffect, EepkFile, PoolKind, SpawnEntry};
 use toki_formats::emb::{Emb, Emm};
 use toki_formats::emo::EmoFile;
 use toki_formats::ems::{Ems, Pose};
+use toki_formats::esk::Esk;
 use toki_formats::game_files;
 use toki_formats::msg::MsgFile;
 use toki_formats::power_up::PowerUps;
+use toki_formats::scd::{Motion, Scd, Shape};
 use toki_formats::skill::{
     AWOKEN_SLOT, CUSTOM_SKILL_PATH, CustomSkillFile, FormSkillSet, OtherSkills, SLOT_COUNT,
     SkillAsset, SkillChanges, SkillDef, SkillNames, SkillOwner, skill_changes,
@@ -467,7 +470,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             use toki_formats::chara::{CharaDef, build_character};
             use toki_formats::ean::evaluate_skin_matrices;
             use toki_formats::emd::Emd;
-            use toki_formats::esk::Esk;
             let code = args.get(1).map(String::as_str).unwrap_or("GOK");
             let costume: u32 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(0);
             let start = std::time::Instant::now();
@@ -816,6 +818,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
+        Some("scd") => match args.get(1) {
+            Some(path) if path.ends_with(".scd") => print_scd(&Scd::parse(&cpk.read(path)?)?),
+            prefix => check_scd_files(&mut cpk, prefix.map_or("data/", String::as_str))?,
+        },
         Some("ers") => {
             use toki_formats::ers::ErsFile;
             let ers = ErsFile::parse(&cpk.read("data/vfx/vfx_spec.ers")?)?;
@@ -3827,6 +3833,133 @@ fn print_emo(emo: &EmoFile) {
 }
 
 /// What an AI mode does, or the rules of a file.
+fn print_scd(scd: &Scd) {
+    println!(
+        "drag up to {} units a second, inertia {}",
+        scd.max_drag_speed, scd.inertia
+    );
+    for b in &scd.bodies {
+        println!("body {}: {:?}, {:?}", b.bone, b.motion, b.shape);
+        println!(
+            "  at {} turned {}, {:?}, center {}{}",
+            b.shape_offset,
+            b.shape_rotation,
+            b.turn,
+            b.center,
+            if b.keeps_center { " kept" } else { "" }
+        );
+        println!(
+            "  filter {}, mass {}, gravity {}, damping {} {}, drag {} {}, friction {} {}, restitution {}",
+            b.filter,
+            b.mass,
+            b.gravity,
+            b.damping,
+            b.turn_damping,
+            b.model_drag,
+            b.own_drag,
+            b.friction,
+            b.resting_friction,
+            b.restitution
+        );
+        println!(
+            "  center of mass moved by {}, inertia times {}",
+            b.center_offset, b.inertia_factor
+        );
+    }
+    for j in &scd.joints {
+        let [a, b] = &j.ends;
+        println!("joint {} - {}: {:?}", a.bone, b.bone, j.swing);
+        println!(
+            "  {} to {} degrees, friction {}, limits {}, stabilization {}, breaks at {}",
+            j.min_angle, j.max_angle, j.friction, j.limit_strength, j.stabilization, j.break_limit
+        );
+        for end in &j.ends {
+            println!(
+                "  {}: pivot {}, axes {} {}",
+                end.bone, end.pivot, end.axis, end.second_axis
+            );
+        }
+    }
+    for s in &scd.springs {
+        println!("{s:?}");
+    }
+}
+
+/// Reads every `.scd` file, and looks for its bones in the skeleton beside it.
+fn check_scd_files(
+    cpk: &mut CpkReader<BufReader<File>>,
+    prefix: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let paths: Vec<String> = (cpk.toc.with_prefix(prefix))
+        .filter(|e| e.path.ends_with(".scd"))
+        .map(|e| e.path.clone())
+        .collect();
+    let (mut read, mut hinges, mut ragdolls, mut springs) = (0, 0, 0, 0);
+    let mut kinds: BTreeMap<String, usize> = BTreeMap::new();
+    for path in &paths {
+        let scd = match Scd::parse(&cpk.read(path)?) {
+            Ok(scd) => scd,
+            Err(e) => {
+                println!("{path}: {e}");
+                continue;
+            }
+        };
+        read += 1;
+        springs += scd.springs.len();
+        for b in &scd.bodies {
+            let shape = match b.shape {
+                Shape::Box { .. } => "box",
+                Shape::Sphere { .. } => "sphere",
+                Shape::Convex { .. } => "convex",
+                Shape::Capsule { .. } => "capsule",
+            };
+            let kind = format!("{:?} {shape}, filter {}", b.motion, b.filter);
+            *kinds.entry(kind).or_default() += 1;
+        }
+
+        let bodies: BTreeSet<&str> = scd.bodies.iter().map(|b| b.bone.as_str()).collect();
+        if bodies.len() != scd.bodies.len() {
+            println!("{path}: two bodies with the same bone");
+        }
+        if !scd.bodies.iter().any(|b| b.motion != Motion::Free) {
+            println!("{path}: nothing holds the bodies");
+        }
+        for j in &scd.joints {
+            if j.swing.is_some() {
+                ragdolls += 1;
+            } else {
+                hinges += 1;
+            }
+        }
+        let joined = scd.joints.iter().flat_map(|j| &j.ends).map(|e| &e.bone);
+        for bone in joined.chain(scd.springs.iter().flat_map(|s| &s.bones)) {
+            if !bodies.contains(bone.as_str()) {
+                println!("{path}: no body {bone}");
+            }
+        }
+
+        let stem = path.trim_end_matches(".scd");
+        let esk =
+            (cpk.read(&format!("{stem}_scd.esk"))).or_else(|_| cpk.read(&format!("{stem}.esk")));
+        let Ok(esk) = esk else {
+            println!("{path}: no skeleton beside it");
+            continue;
+        };
+        let esk = Esk::parse(&esk)?;
+        for bone in bodies {
+            if !esk.bones.iter().any(|b| b.name == bone) {
+                println!("{path}: no bone {bone}");
+            }
+        }
+    }
+    println!("{read} of {} files read", paths.len());
+    println!("{hinges} hinges, {ragdolls} ragdoll joints, {springs} springs");
+    for (kind, count) in kinds {
+        println!("{count:>5} {kind}");
+    }
+    Ok(())
+}
+
 fn print_ai(
     cpk: &mut CpkReader<BufReader<File>>,
     args: &[String],
