@@ -71,18 +71,19 @@ const MOST_ATTACKS: usize = 24;
 /// How much later than possible a button is pressed when the earliest press
 /// misses.
 const DELAYS: [u32; 9] = [2, 4, 6, 8, 12, 16, 20, 26, 34];
-/// Battles that the search for a timing that works may try.
-const MOST_TRIES: u32 = 200;
+/// The searches for a timing that works: how many attacks before the one that
+/// misses may come later as well, and how many battles may be tried. Vegeta's
+/// HLH4L needs the second one: its last light attack reaches only if the one
+/// three attacks earlier came later.
+const SEARCHES: [(usize, u32); 2] = [(2, 200), (3, 800)];
 /// The same for each other roll of the dice.
-const MOST_REROLL_TRIES: u32 = 40;
+const REROLL_SEARCH: (usize, u32) = (2, 40);
 const BUTTONS: [u32; 2] = [buttons::LIGHT, buttons::HEAVY];
 /// Where the fighters start instead when the first attack does not reach.
 const NEARER: [f32; 2] = [2.0, 1.0];
 /// Added to the seed for other rolls of the dice, for strings that fail: how the target
 /// staggers is a matter of chance, and so is how far it goes.
 const REROLLS: [u32; 5] = [101, 102, 103, 104, 105];
-/// How many attacks before the one that misses it may delay as well.
-const ATTACKS_BEFORE: usize = 2;
 
 /// One attack of a string.
 #[derive(Debug, Clone, Default)]
@@ -901,16 +902,16 @@ fn sweep(
                     _ => "FAIL",
                 };
                 let missed = one.end.attacks.iter().position(|a| a.hits() == 0);
-                let kept = &one.delays[..missed.unwrap_or(0).saturating_sub(ATTACKS_BEFORE)];
-                let retry =
-                    |start: &Branch, mut tries: u32| search(start, &one.presses, kept, &mut tries);
+                let retry = |start: &Branch, (before, mut tries): (usize, u32)| {
+                    let kept = &one.delays[..missed.unwrap_or(0).saturating_sub(before)];
+                    search(start, &one.presses, kept, &mut tries)
+                };
                 let beginning = &one.presses[..missed.map_or(one.presses.len(), |at| at + 1)];
                 if verdict == "FAIL" && !hopeless.contains(beginning) {
                     let mut rolls = REROLLS.iter().map(|&more| begin(from, seed + more));
-                    if let Some(found) = retry(&start, MOST_TRIES) {
+                    if let Some(found) = SEARCHES.iter().find_map(|&how| retry(&start, how)) {
                         (delays, verdict) = (found, "timing");
-                    } else if let Some(found) =
-                        rolls.find_map(|start| retry(&start, MOST_REROLL_TRIES))
+                    } else if let Some(found) = rolls.find_map(|start| retry(&start, REROLL_SEARCH))
                     {
                         (delays, verdict) = (found, "chance");
                     } else {

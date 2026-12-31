@@ -57,6 +57,6 @@ and does not count them.
 - Strings with directions, held or charged buttons, jumps, steps and skills.
 - The strings of awoken forms that are not characters of their own.
 - Whether the game itself fails in the same way.
-- `FAIL` tries delays only for the attack that misses and the two before it.
+- `FAIL` tries delays only for the attack that misses and the three before it.
 - A string that works with the first seed is not tried with others, though it may
   fail by chance (`--seeds` plays more of them).
