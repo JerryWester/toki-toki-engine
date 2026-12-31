@@ -76,8 +76,8 @@ fn sync_test_with_teams() {
 fn walled_stage_holds_the_fighters() {
     let mut touched_wall = false;
     let mut stood_on_platform = false;
-    // Seed 26 ends up on the platform; most fights stay on the floor.
-    for seed in [1, 2, 3, 26] {
+    // Seed 50 ends up on the platform; most fights stay on the floor.
+    for seed in [1, 2, 3, 50] {
         let mut w = demo_world(true);
         let mut inputs = ScriptedInputs::new(seed, 2);
         for frame in 0..3600 {

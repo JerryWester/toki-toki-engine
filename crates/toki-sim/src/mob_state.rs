@@ -3731,7 +3731,7 @@ mod tests {
     fn step(f: &mut Fighter, input: &PlayerInput, target: Option<LockTarget>) {
         f.update_command(input, target);
         let from = f.position;
-        f.apply_input(input, FIXED_DT);
+        f.apply_input(FIXED_DT);
         f.constrain(from, &Terrain::flat(0.0), 1000.0, 100.0);
     }
 
@@ -3778,7 +3778,7 @@ mod tests {
                     };
                     f.update_command(&input, None);
                     let from = f.position;
-                    f.apply_input(&input, FIXED_DT);
+                    f.apply_input(FIXED_DT);
                     f.constrain(from, floor, 1000.0, 100.0);
                 }
             }
@@ -3843,7 +3843,7 @@ mod tests {
                     };
                     f.update_command(&input, None);
                     let from = f.position;
-                    f.apply_input(&input, FIXED_DT);
+                    f.apply_input(FIXED_DT);
                     f.constrain(from, stage, 1000.0, 100.0);
                 }
             }
@@ -3864,13 +3864,13 @@ mod tests {
                     ..Default::default()
                 };
                 f.update_command(&input, None);
-                f.apply_input(&input, FIXED_DT);
+                f.apply_input(FIXED_DT);
                 f.constrain(from, stage, 1000.0, 100.0);
             }
             for _ in 0..60 {
                 let from = f.position;
                 f.update_command(&PlayerInput::default(), None);
-                f.apply_input(&PlayerInput::default(), FIXED_DT);
+                f.apply_input(FIXED_DT);
                 f.constrain(from, stage, 1000.0, 100.0);
             }
             f
@@ -4496,7 +4496,7 @@ mod tests {
         }
         // Tracking reads a clip that has turned right around as not turned.
         assert!(yaw.abs() > 2.9 && folded.abs() < 0.25, "{yaw} {folded}");
-        assert_eq!(frames, 28);
+        assert_eq!(frames, 29);
         assert!(f.root_turn().abs() > 3.0);
         assert!(f.facing.z > 0.99, "facing {}", f.facing);
         ticks_at(&mut f, 3, 127, target);

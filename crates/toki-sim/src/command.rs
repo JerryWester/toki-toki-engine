@@ -525,6 +525,35 @@ impl Edge {
     }
 }
 
+/// The commands of each list that do not need a button to go down, for one tick.
+#[derive(Default)]
+struct WithoutPress(Vec<(NodeRef, Vec<NodeRef>)>);
+
+impl WithoutPress {
+    /// Those in the list that starts at `first`.
+    fn of(&mut self, bcm: &BcmSet, first: NodeRef, override_mask: u32) -> &[NodeRef] {
+        const ACTIVE: u32 = btn::ACTIVE_FACE | btn::ACTIVE_SUPER | btn::ACTIVE_ULT;
+        let known = self.0.iter().position(|(at, _)| *at == first);
+        let known = known.unwrap_or_else(|| {
+            let next = |node: &NodeRef| NodeRef::link(node.slot, bcm.entry(*node)?.sibling);
+            let list = std::iter::successors(Some(first), next).filter(|node| {
+                bcm.entry(*node).is_some_and(|e| {
+                    let mask = if override_mask != 0 {
+                        override_mask
+                    } else {
+                        e.button_mask
+                    };
+                    // Without an active skill, its button is none, which always counts as pressed.
+                    e.hold_type != BcmHoldType::PressEdge || mask == 0 || mask & ACTIVE != 0
+                })
+            });
+            self.0.push((first, list.collect()));
+            self.0.len() - 1
+        });
+        &self.0[known].1
+    }
+}
+
 const NEVER: i64 = i64::MIN / 2;
 
 fn is_multi_bit(mask: u32) -> bool {
@@ -1701,6 +1730,7 @@ impl Command {
             return;
         }
         let bcm = Arc::clone(&self.bcm);
+        let mut without_press = WithoutPress::default();
 
         for (i, &b) in HOLD_TRACK_BUTTONS.iter().enumerate() {
             if self.stand_edge(self.ring_head, b, false) {
@@ -1746,8 +1776,17 @@ impl Command {
                 let first = bcm
                     .entry(loop_ref)
                     .and_then(|l| NodeRef::link(cur_slot, l.child));
-                if self.search_bcm_branch(&bcm, cur_slot, first, self.ring_head, pass, true, 0, mob)
-                {
+                if self.search_bcm_branch(
+                    &bcm,
+                    &mut without_press,
+                    cur_slot,
+                    first,
+                    self.ring_head,
+                    pass,
+                    true,
+                    0,
+                    mob,
+                ) {
                     return;
                 }
             }
@@ -1755,8 +1794,17 @@ impl Command {
                 // The game resolves the base root's child offset inside the
                 // *current* file; kept as is.
                 let first = NodeRef::link(cur_slot, root.child);
-                if self.search_bcm_branch(&bcm, cur_slot, first, self.ring_head, pass, true, 0, mob)
-                {
+                if self.search_bcm_branch(
+                    &bcm,
+                    &mut without_press,
+                    cur_slot,
+                    first,
+                    self.ring_head,
+                    pass,
+                    true,
+                    0,
+                    mob,
+                ) {
                     return;
                 }
             }
@@ -1781,9 +1829,17 @@ impl Command {
                 for pass in 0..2 {
                     if !at_root {
                         let child = NodeRef::link(cur_slot, cur_entry.child);
-                        if self
-                            .search_bcm_branch(&bcm, cur_slot, child, ring_idx, pass, false, 0, mob)
-                        {
+                        if self.search_bcm_branch(
+                            &bcm,
+                            &mut without_press,
+                            cur_slot,
+                            child,
+                            ring_idx,
+                            pass,
+                            false,
+                            0,
+                            mob,
+                        ) {
                             return;
                         }
                     }
@@ -1798,8 +1854,17 @@ impl Command {
                 // 1) Current combo node's children.
                 if !at_root {
                     let child = NodeRef::link(cur_slot, cur_entry.child);
-                    if self.search_bcm_branch(&bcm, cur_slot, child, ring_idx, pass, false, 0, mob)
-                    {
+                    if self.search_bcm_branch(
+                        &bcm,
+                        &mut without_press,
+                        cur_slot,
+                        child,
+                        ring_idx,
+                        pass,
+                        false,
+                        0,
+                        mob,
+                    ) {
                         return;
                     }
                 }
@@ -1813,9 +1878,17 @@ impl Command {
                     let sslot = BcmSlot::Skill(slot as u8);
                     if let Some(sroot) = bcm.root(sslot).and_then(|r| bcm.entry(r)) {
                         let child = NodeRef::link(sslot, sroot.child);
-                        if self
-                            .search_bcm_branch(&bcm, sslot, child, ring_idx, pass, false, mask, mob)
-                        {
+                        if self.search_bcm_branch(
+                            &bcm,
+                            &mut without_press,
+                            sslot,
+                            child,
+                            ring_idx,
+                            pass,
+                            false,
+                            mask,
+                            mob,
+                        ) {
                             return;
                         }
                     }
@@ -1829,6 +1902,7 @@ impl Command {
                     let child = NodeRef::link(BcmSlot::Base, broot.child);
                     if self.search_bcm_branch(
                         &bcm,
+                        &mut without_press,
                         BcmSlot::Base,
                         child,
                         ring_idx,
@@ -1849,6 +1923,7 @@ impl Command {
                     let child = NodeRef::link(BcmSlot::Skill(7), broot.child);
                     if self.search_bcm_branch(
                         &bcm,
+                        &mut without_press,
                         BcmSlot::Skill(7),
                         child,
                         ring_idx,
@@ -1886,6 +1961,7 @@ impl Command {
     fn search_bcm_branch(
         &mut self,
         bcm: &BcmSet,
+        without_press: &mut WithoutPress,
         slot: BcmSlot,
         first: Option<NodeRef>,
         ring_idx: usize,
@@ -1894,67 +1970,64 @@ impl Command {
         override_mask: u32,
         mob: &dyn CommandMob,
     ) -> bool {
-        let Some(mut node) = first else {
-            return false;
-        };
-        let Some(mut entry) = bcm.entry(node).copied() else {
-            return false;
-        };
         let (bac_base, skill_slot) = self.bac_base_for(bcm, slot);
-        let mut mask = if override_mask != 0 {
-            override_mask
-        } else {
-            entry.button_mask
+        // Nearly every command wants a button that goes down in this very frame, and in most
+        // frames none does. The game asks about each one all the same.
+        let others = match first {
+            Some(first) if !is_chain && !self.is_any_pressed(ring_idx) => {
+                Some(without_press.of(bcm, first, override_mask))
+            }
+            _ => None,
         };
-        let mut resolved = if slot == BcmSlot::Base {
-            entry
-        } else {
-            Self::resolve(&entry, mask, bac_base)
-        };
-
-        if !self.can_execute_bcm_entry(
-            bcm,
-            slot,
-            node,
-            &entry,
-            &resolved,
-            Some(ring_idx),
-            pass,
-            is_chain,
-            mask,
-            mob,
-        ) {
-            loop {
-                let Some(next) = NodeRef::link(slot, entry.sibling) else {
-                    return false;
+        let mut others = others.map(|o| o.iter());
+        // The answer for the last button that was asked about: neighbours often share one.
+        let mut pressed = None;
+        let mut next = first;
+        let (node, entry, mask) = loop {
+            let node = match &mut others {
+                Some(others) => others.next().copied(),
+                None => next,
+            };
+            let Some(node) = node else { return false };
+            let Some(entry) = bcm.entry(node) else {
+                return false;
+            };
+            next = NodeRef::link(slot, entry.sibling);
+            if pass >= 0 && entry.activator_state as i32 != pass {
+                continue;
+            }
+            let mask = if override_mask != 0 {
+                override_mask
+            } else {
+                entry.button_mask
+            };
+            if !is_chain && entry.hold_type == BcmHoldType::PressEdge {
+                let button = Self::rise_button(mask);
+                let is_pressed = match pressed {
+                    Some((last, answer)) if last == button => answer,
+                    _ => self.stand_edge(ring_idx, button, false),
                 };
-                let Some(next_entry) = bcm.entry(next).copied() else {
-                    return false;
-                };
-                node = next;
-                entry = next_entry;
-                mask = if override_mask != 0 {
-                    override_mask
-                } else {
-                    entry.button_mask
-                };
-                resolved = Self::resolve(&entry, mask, bac_base);
-                if self.can_execute_bcm_entry(
-                    bcm,
-                    slot,
-                    node,
-                    &entry,
-                    &resolved,
-                    Some(ring_idx),
-                    pass,
-                    is_chain,
-                    mask,
-                    mob,
-                ) {
-                    break;
+                pressed = Some((button, is_pressed));
+                if !is_pressed {
+                    continue;
                 }
             }
-        }
+            if self.can_execute_bcm_entry(
+                bcm,
+                slot,
+                node,
+                entry,
+                bac_base,
+                Some(ring_idx),
+                pass,
+                is_chain,
+                mask,
+                mob,
+            ) {
+                break (node, entry, mask);
+            }
+        };
+        let resolved = Self::resolve(entry, mask, bac_base);
 
         let mut out = CommandResult::default();
         let ok = self.commit_result(
@@ -1962,7 +2035,7 @@ impl Command {
             bcm,
             slot,
             node,
-            &entry,
+            entry,
             &resolved,
             Some(ring_idx),
             mask,
@@ -1974,6 +2047,24 @@ impl Command {
         ok
     }
 
+    /// Whether [`Self::stand_edge`] can hold in this frame for a command that
+    /// [`WithoutPress`] leaves out.
+    fn is_any_pressed(&self, idx: usize) -> bool {
+        let cur = self.ring[idx].buttons;
+        let prev = self.ring[prev_idx(idx)].buttons;
+        let rise = if cur & btn::ASCEND != 0 { btn::JUMP } else { 0 };
+        (cur | prev) & CONSUMED_FRAME == 0 && (cur | rise) & !prev != 0
+    }
+
+    /// Commands for the jump button are for the rise that it starts.
+    fn rise_button(mask: u32) -> u32 {
+        if mask & btn::JUMP != 0 {
+            (mask & !btn::JUMP) | btn::ASCEND
+        } else {
+            mask
+        }
+    }
+
     /// `CanExecuteBcmEntry` (0x1401f9230).
     #[allow(clippy::too_many_arguments)]
     fn can_execute_bcm_entry(
@@ -1982,7 +2073,7 @@ impl Command {
         slot: BcmSlot,
         node: NodeRef,
         entry: &BcmEntry,
-        resolved: &BcmEntry,
+        bac_base: i32,
         ring_idx: Option<usize>,
         pass: i32,
         is_chain: bool,
@@ -1992,9 +2083,8 @@ impl Command {
         if pass >= 0 && entry.activator_state as i32 != pass {
             return false;
         }
-        if mask & btn::JUMP != 0 {
-            mask = (mask & !btn::JUMP) | btn::ASCEND;
-        }
+        let resolved_mask = mask;
+        mask = Self::rise_button(mask);
         let has_loop = entry.loop_node.is_some();
         if is_chain {
             if self.cur_node == Some(node) {
@@ -2093,7 +2183,8 @@ impl Command {
         }
 
         let hold_flag = self.hold_allowed && self.hold_lock_active;
-        mob.check_bcm_resources(slot, resolved, hold_flag)
+        let resolved = Self::resolve(entry, resolved_mask, bac_base);
+        mob.check_bcm_resources(slot, &resolved, hold_flag)
             && mob.check_bcm_bac_entry(entry.bac_entry_id_1c, entry)
     }
 

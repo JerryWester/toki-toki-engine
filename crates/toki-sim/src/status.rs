@@ -1128,7 +1128,7 @@ mod tests {
                 },
             ]);
         }
-        w.fighters[0].position = w.fighters[1].position + Vec3::Z * 1.1;
+        w.fighters[0].position = w.fighters[1].position + Vec3::Z * 1.31;
         hit(&mut w, HIT);
         let still = |w: &BattleWorld| {
             let f = victim(w);

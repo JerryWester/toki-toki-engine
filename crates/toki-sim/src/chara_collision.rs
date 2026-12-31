@@ -20,6 +20,11 @@
 //! evasives, Drain Field, etc.) cannot be shoved aside; `Mob::StartAction`
 //! restores `70.0`.
 //!
+//! Havok keeps moving bodies from entering each other, but an overlap that is there at the
+//! start of a step is only taken back by a share ([`OVERLAP_RECOVERY`]). A fighter on a homing
+//! path is not moved but placed (`Mob::Teleport` -> `PhysChar::SetPos`), so it does get into
+//! its target, and is shoved out of it over the next few steps.
+//!
 //! Everything here uses only `+ - * /` and `sqrt` in fixed slot order so
 //! native and WASM builds produce bit-identical results.
 
@@ -41,15 +46,75 @@ pub const HEAVY_PHYS_MASS: f32 = 99_999.0;
 /// is pinned against a stage wall or sandwiched in a multi-fighter pile-up.
 const MAX_SOLVER_ITERS: usize = 12;
 
+/// The share of an overlap that one step takes back (`hknpWorldCinfo` solver tau, set by the
+/// solver type 5 that the game picks at `0x1403036bf`).
+const OVERLAP_RECOVERY: f32 = 0.6;
+
 const EPSILON: f32 = 1e-4;
+/// Two axes this close to each other count as one: what is left is rounding, and says nothing
+/// about the way from one to the other.
+const SAME_SPOT: f32 = 0.02;
+
+/// The way from the axis of `a`'s capsule to that of `b`, with each at the position given.
+fn axis_gap(a: &Fighter, b: &Fighter, at_a: Vec3, at_b: Vec3) -> Vec3 {
+    let to_feet = Vec3::Y * FIGHTER_HALF_HEIGHT;
+    let (a_bot, a_top) = a.body.axis(at_a - to_feet);
+    let (b_bot, b_top) = b.body.axis(at_b - to_feet);
+    // Both axes are vertical, so the closest points decouple into the level part and the gap
+    // between the two heights.
+    let dy = if a_top.y < b_bot.y {
+        b_bot.y - a_top.y
+    } else if b_top.y < a_bot.y {
+        b_top.y - a_bot.y
+    } else {
+        0.0
+    };
+    Vec3::new(b_bot.x - a_bot.x, dy, b_bot.z - a_bot.z)
+}
+
+/// How far apart the axes of two capsules have to be after a step that began at `from_a` and
+/// `from_b`. Movement never takes one into the other, but an overlap that is already there,
+/// because a path or a warp put one of them inside the other, only goes away bit by bit.
+fn wanted_distance(a: &Fighter, b: &Fighter, from_a: Vec3, from_b: Vec3) -> f32 {
+    let clear = a.body.radius + b.body.radius;
+    let overlap = (clear - axis_gap(a, b, from_a, from_b).length()).max(0.0);
+    clear - overlap * (1.0 - OVERLAP_RECOVERY)
+}
+
+/// The way from `a` to `b` where the two met, if this step took one past the other's middle.
+/// Havok stops a body where it meets the other, so however fast a rush is, it does not come out
+/// on the far side.
+fn passed_through(a: &Fighter, b: &Fighter, from_a: Vec3, from_b: Vec3) -> Option<Vec3> {
+    const SAMPLES: usize = 16;
+    let clear = a.body.radius + b.body.radius;
+    let (move_a, move_b) = (a.position - from_a, b.position - from_b);
+    // It takes at least their clearance to get from one side to the other.
+    if (move_b - move_a).length_squared() <= clear * clear {
+        return None;
+    }
+    let met = (0..SAMPLES).find_map(|i| {
+        let share = i as f32 / SAMPLES as f32;
+        let gap = axis_gap(a, b, from_a + move_a * share, from_b + move_b * share);
+        (gap.length_squared() <= clear * clear).then_some(gap)
+    })?;
+    let distance = met.length();
+    if distance <= EPSILON || axis_gap(a, b, a.position, b.position).dot(met) >= 0.0 {
+        return None;
+    }
+    Some(met / distance)
+}
 
 /// Pairwise capsule push-out `(push_a, push_b)` for two fighters, or `None` if
 /// either has Part 0 disabled or their capsules do not overlap.
+///
+/// `came` is the way from `a` to `b` before the step. It decides where they go when a path ends
+/// in the very middle of its target: the attacker stays on the side that it came from.
 fn capsule_separation(
     a: &Fighter,
     b: &Fighter,
     from_a: Vec3,
     from_b: Vec3,
+    came: Vec3,
 ) -> Option<(Vec3, Vec3)> {
     if !a.chara_collision || !b.chara_collision || a.is_away() || b.is_away() {
         return None;
@@ -72,23 +137,20 @@ fn capsule_separation(
     let w_a = inv_a / inv_sum;
     let w_b = inv_b / inv_sum;
 
-    let to_feet = Vec3::Y * FIGHTER_HALF_HEIGHT;
-    let (a_bot, a_top) = a.body.axis(a.position - to_feet);
-    let (b_bot, b_top) = b.body.axis(b.position - to_feet);
-    let min_dist = a.body.radius + b.body.radius;
-
-    // Both capsules have vertical axes, so the closest vector from A's segment
-    // to B's segment decouples cleanly into XZ plus the vertical interval gap.
-    let dx = b_bot.x - a_bot.x;
-    let dz = b_bot.z - a_bot.z;
-    let dy = if a_top.y < b_bot.y {
-        b_bot.y - a_top.y
-    } else if b_top.y < a_bot.y {
-        b_top.y - a_bot.y
-    } else {
-        0.0
-    };
-    let diff = Vec3::new(dx, dy, dz);
+    let min_dist = wanted_distance(a, b, from_a, from_b);
+    let mut diff = axis_gap(a, b, a.position, b.position);
+    if diff.length_squared() < SAME_SPOT * SAME_SPOT {
+        diff = Vec3::ZERO;
+    }
+    if let Some(normal) = passed_through(a, b, from_a, from_b) {
+        let sep = normal * (min_dist - normal.dot(diff));
+        return Some((-sep * w_a, sep * w_b));
+    }
+    let Vec3 {
+        x: dx,
+        y: dy,
+        z: dz,
+    } = diff;
     let dist_sq = diff.length_squared();
     if dist_sq >= min_dist * min_dist {
         return None;
@@ -110,7 +172,7 @@ fn capsule_separation(
         let dir = if flat_dist > EPSILON {
             flat / flat_dist
         } else {
-            fallback_horizontal(from_b - from_a, a.facing, b.facing)
+            fallback_horizontal(came, a.facing, b.facing)
         };
         let sep = dir * depth;
         return Some((-sep * w_a, sep * w_b));
@@ -124,11 +186,10 @@ fn capsule_separation(
     let normal = if dist > EPSILON {
         diff / dist
     } else {
-        let prev = from_b - from_a;
-        if a_air && b_air && prev.length_squared() > EPSILON * EPSILON {
-            prev / prev.length()
+        if a_air && b_air && came.length_squared() > EPSILON * EPSILON {
+            came / came.length()
         } else {
-            fallback_horizontal(prev, a.facing, b.facing)
+            fallback_horizontal(came, a.facing, b.facing)
         }
     };
 
@@ -165,12 +226,17 @@ fn fallback_horizontal(prev_diff: Vec3, facing_a: Vec3, facing_b: Vec3) -> Vec3 
 impl BattleWorld {
     /// Separates overlapping fighter capsules (team-agnostic, matching `#FMP`
     /// layer `Chara`) and re-projects any displaced fighter against the stage.
+    ///
+    /// `from_positions` are where the fighters began to move. One that was placed this tick
+    /// ([`Fighter::placed`]) did not move there, so nothing stopped it on the way.
     pub(crate) fn resolve_chara_collisions(&mut self, from_positions: &[Vec3], terrain: &Terrain) {
         let n = self.fighters.len();
         // In a scene both stand on one spot, and their poses take them apart.
         if n < 2 || self.is_in_scene() {
             return;
         }
+        let placed: Vec<bool> = self.fighters.iter().map(|f| f.placed).collect();
+        let placed_at: Vec<Vec3> = self.fighters.iter().map(|f| f.position).collect();
         let mut deltas = vec![Vec3::ZERO; n];
         let mut counts = vec![0u32; n];
         for _ in 0..MAX_SOLVER_ITERS {
@@ -179,11 +245,18 @@ impl BattleWorld {
             let mut any_overlap = false;
             for i in 0..n {
                 for j in (i + 1)..n {
+                    // Where one was placed says how the two meet, not the way there.
+                    let starts = if placed[i] || placed[j] {
+                        &placed_at
+                    } else {
+                        from_positions
+                    };
                     if let Some((pa, pb)) = capsule_separation(
                         &self.fighters[i],
                         &self.fighters[j],
-                        from_positions[i],
-                        from_positions[j],
+                        starts[i],
+                        starts[j],
+                        from_positions[j] - from_positions[i],
                     ) {
                         deltas[i] += pa;
                         deltas[j] += pb;
@@ -285,6 +358,15 @@ mod tests {
         }
     }
 
+    /// Lets the fighters stand where they are until they are clear of each other.
+    fn settle(w: &mut BattleWorld) {
+        let terrain = Arc::clone(&w.terrain);
+        for _ in 0..12 {
+            let from: Vec<Vec3> = w.fighters.iter().map(|f| f.position).collect();
+            w.resolve_chara_collisions(&from, &terrain);
+        }
+    }
+
     fn two_fighters(pos_a: Vec3, pos_b: Vec3, airborne: bool) -> BattleWorld {
         let mut w = BattleWorld::new_training_arena();
         w.fighters[0].position = pos_a;
@@ -325,9 +407,7 @@ mod tests {
     #[test]
     fn glancing_contact_slides_around_side() {
         let mut w = two_fighters(Vec3::new(0.0, 4.0, 0.0), Vec3::new(1.0, 4.0, 0.6), true);
-        let from = [w.fighters[0].position, w.fighters[1].position];
-        let terrain = Arc::clone(&w.terrain);
-        w.resolve_chara_collisions(&from, &terrain);
+        settle(&mut w);
 
         let diff = w.fighters[1].position - w.fighters[0].position;
         assert!(
@@ -347,6 +427,48 @@ mod tests {
     }
 
     #[test]
+    fn a_fighter_put_inside_another_is_pushed_out_bit_by_bit() {
+        let mut w = two_fighters(Vec3::Y * 4.0, Vec3::new(2.0, 4.0, 0.0), true);
+        let from = [w.fighters[0].position, w.fighters[1].position];
+        let terrain = Arc::clone(&w.terrain);
+        w.fighters[0].position.x = 1.7;
+        w.fighters[0].placed = true;
+        w.resolve_chara_collisions(&from, &terrain);
+        // An overlap of 1.0, of which 0.6 goes in the first step.
+        let gap = w.fighters[1].position.x - w.fighters[0].position.x;
+        assert!((gap - 0.9).abs() < 1e-3, "gap={gap}");
+        w.fighters[0].placed = false;
+        settle(&mut w);
+        let gap = w.fighters[1].position.x - w.fighters[0].position.x;
+        assert!((gap - 1.3).abs() < 1e-3, "gap={gap}");
+    }
+
+    #[test]
+    fn a_rush_does_not_come_out_on_the_far_side() {
+        for airborne in [false, true] {
+            let y = if airborne { 4.0 } else { FIGHTER_HALF_HEIGHT };
+            let mut w = two_fighters(Vec3::Y * y, Vec3::new(1.5, y, 0.1), airborne);
+            let from = [w.fighters[0].position, w.fighters[1].position];
+            let terrain = Arc::clone(&w.terrain);
+            w.fighters[0].position.x = 4.0;
+            w.resolve_chara_collisions(&from, &terrain);
+            let way = w.fighters[1].position - w.fighters[0].position;
+            assert!(way.x > 1.2 && way.length() > 1.3 - 1e-3, "{way}");
+        }
+    }
+
+    #[test]
+    fn a_path_into_the_middle_of_the_target_ends_on_the_near_side() {
+        let mut w = two_fighters(Vec3::new(3.0, 5.0, 0.0), Vec3::new(3.0, 5.0, 0.001), true);
+        w.fighters[0].placed = true;
+        let from = [Vec3::new(1.0, 5.0, 0.0), Vec3::new(2.6, 5.0, 0.0)];
+        let terrain = Arc::clone(&w.terrain);
+        w.resolve_chara_collisions(&from, &terrain);
+        let way = w.fighters[1].position - w.fighters[0].position;
+        assert!(way.x > 0.7, "{way}");
+    }
+
+    #[test]
     fn airborne_above_grounded_does_not_sink_into_floor() {
         let mut w = two_fighters(
             Vec3::new(0.0, FIGHTER_HALF_HEIGHT, 0.0),
@@ -354,9 +476,7 @@ mod tests {
             false,
         );
         w.fighters[1].airborne = true;
-        let from = [w.fighters[0].position, w.fighters[1].position];
-        let terrain = Arc::clone(&w.terrain);
-        w.resolve_chara_collisions(&from, &terrain);
+        settle(&mut w);
 
         // Grounded fighter stays at floor height; airborne fighter sits on top of the capsule.
         assert!((w.fighters[0].position.y - FIGHTER_HALF_HEIGHT).abs() < 1e-4);
@@ -462,9 +582,7 @@ mod tests {
             false,
         );
         w.fighters[1].team = Team::Alpha;
-        let from = [w.fighters[0].position, w.fighters[1].position];
-        let terrain = Arc::clone(&w.terrain);
-        w.resolve_chara_collisions(&from, &terrain);
+        settle(&mut w);
 
         let dist = (w.fighters[1].position.x - w.fighters[0].position.x).abs();
         assert!((dist - 1.3).abs() < 1e-3, "dist={dist}");
@@ -512,9 +630,7 @@ mod tests {
         for f in &mut w.fighters {
             f.airborne = true;
         }
-        let from: Vec<Vec3> = w.fighters.iter().map(|f| f.position).collect();
-        let terrain = Arc::clone(&w.terrain);
-        w.resolve_chara_collisions(&from, &terrain);
+        settle(&mut w);
 
         assert!(
             w.fighters[1].position.x.abs() < 1e-4,
@@ -530,9 +646,7 @@ mod tests {
 
         // Coincident spawn separates deterministically without NaN.
         let mut stacked = two_fighters(Vec3::new(2.0, 3.0, 2.0), Vec3::new(2.0, 3.0, 2.0), true);
-        let from = [stacked.fighters[0].position, stacked.fighters[1].position];
-        let terrain = Arc::clone(&stacked.terrain);
-        stacked.resolve_chara_collisions(&from, &terrain);
+        settle(&mut stacked);
         let sep = stacked.fighters[1]
             .position
             .distance(stacked.fighters[0].position);

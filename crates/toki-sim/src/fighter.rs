@@ -176,6 +176,9 @@ pub struct Fighter {
     pub path: Option<HomingPath>,
     /// Where a warp this tick leaves the body, from the target.
     pub(crate) warp_offset: Option<Vec3>,
+    /// A warp or a path put the body where it is this tick (`Mob::Teleport`), instead of
+    /// moving it there.
+    pub(crate) placed: bool,
     /// The action that just started moves the body one frame at once.
     pub(crate) preview_move: bool,
     /// The index of the fighter this one is locked on to (`Mob +0x2020`).
@@ -659,6 +662,7 @@ impl Fighter {
             stick_raw: (0, 0),
             path: None,
             warp_offset: None,
+            placed: false,
             preview_move: false,
             lock_on: None,
             target_watch: TargetWatch::default(),
@@ -1049,31 +1053,63 @@ impl Fighter {
         self.ease_facing();
     }
 
-    /// Moves the body by this tick's action (BAC movement items, homing and
-    /// animation root motion) plus the velocity the state set.
-    pub fn apply_input(&mut self, _input: &PlayerInput, dt: f32) {
-        if self.damage.in_hitstop || self.state.id == MobStateId::Dead {
+    /// Moves the body for this tick, if nobody else moves.
+    #[cfg(test)]
+    pub(crate) fn apply_input(&mut self, dt: f32) {
+        let step = self.move_by_state();
+        self.move_by_action(step, dt);
+    }
+
+    /// Moves the body by what its state set: a push, a throw, a jump. `Mob::vf37` does that for
+    /// every fighter before any action moves one (`vf39`). Returns the step.
+    pub(crate) fn move_by_state(&mut self) -> Vec3 {
+        if self.stands_still() {
+            return Vec3::ZERO;
+        }
+        let damage = &self.damage;
+        let step = if damage.pull_active || damage.launch_active || damage.push_active {
+            self.damage_physics_step()
+        } else if self.state.id == MobStateId::WallDown {
+            let act = self.mob_action.action_id() - self.mob_action.bac().share_base;
+            if matches!(act, 0xac | 0xae) {
+                self.wall_fall_step(self.state.timer)
+            } else {
+                Vec3::ZERO
+            }
+        } else {
+            (self.move_velocity + self.jump_move()) * self.assisted.speed
+        };
+        self.position += step;
+        step
+    }
+
+    /// Moves the body by this tick's action (BAC movement items, homing and animation root
+    /// motion), after [`Self::move_by_state`] moved it by `step`.
+    pub(crate) fn move_by_action(&mut self, step: Vec3, dt: f32) {
+        self.placed = false;
+        if self.stands_still() {
             self.velocity = Vec3::ZERO;
             return;
         }
         let warped = self.warp_offset.is_some();
-        let delta =
-            if self.damage.pull_active || self.damage.launch_active || self.damage.push_active {
-                self.action_move() + self.damage_physics_step()
-            } else if self.state.id == MobStateId::WallDown {
-                let act = self.mob_action.action_id() - self.mob_action.bac().share_base;
-                let fall = if matches!(act, 0xac | 0xae) {
-                    self.wall_fall_step(self.state.timer)
-                } else {
-                    Vec3::ZERO
-                };
-                self.action_move() + fall
-            } else {
-                (self.action_move() + self.move_velocity + self.jump_move()) * self.assisted.speed
-            };
+        let is_thrown =
+            self.damage.pull_active || self.damage.launch_active || self.damage.push_active;
+        let mut delta = self.action_move();
+        if !is_thrown && self.state.id != MobStateId::WallDown {
+            delta *= self.assisted.speed;
+        }
         // A warp is no speed: nothing should lead the target by it.
-        self.velocity = if warped { Vec3::ZERO } else { delta / dt };
+        self.velocity = if warped {
+            Vec3::ZERO
+        } else {
+            (step + delta) / dt
+        };
         self.position += delta;
+    }
+
+    /// Whether nothing moves the body in this tick.
+    fn stands_still(&self) -> bool {
+        self.damage.in_hitstop || self.state.id == MobStateId::Dead
     }
 
     /// Character space to world, with XV2's character axes: `-Z` forward,
@@ -1283,6 +1319,7 @@ impl Checksum for Fighter {
             stick_raw,
             path,
             warp_offset,
+            placed,
             preview_move,
             lock_on,
             target_watch,
@@ -1377,6 +1414,7 @@ impl Checksum for Fighter {
         stick_raw.1.checksum(h);
         path.checksum(h);
         warp_offset.checksum(h);
+        placed.checksum(h);
         preview_move.checksum(h);
         lock_on.checksum(h);
         if *target_watch != TargetWatch::default() {

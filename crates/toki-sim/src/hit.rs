@@ -50,7 +50,7 @@ use crate::fighter::{Fighter, Team};
 use crate::forms::kind;
 use crate::mob_state::MobStateId;
 use crate::mob_stats::MobStats;
-use crate::pose::SLOT_BASE;
+use crate::pose::{SLOT_BASE, SLOT_PELVIS};
 use crate::shot::{ShotBank, ShotVolume, VolumeKind};
 use crate::stage_mesh::closest_between_segments;
 use crate::{BattleWorld, FIGHTER_HALF_HEIGHT, math};
@@ -745,14 +745,20 @@ impl BattleWorld {
             }
             let f = &self.fighters[owner];
             let (origin, bone, lift) = if item.bone_index == SLOT_BASE {
-                let (base, _) = self.fighters[body].slot_world(SLOT_BASE);
+                let turn = self.fighters[stands].orientation();
+                let (feet, _) = self.fighters[body].slot_world(SLOT_BASE);
+                let (pelvis, _) = self.fighters[body].slot_world(SLOT_PELVIS);
+                // A pitched body swings about its pelvis, and the hitbox with it. The game
+                // turns a way that is already in world space, so where a clip has the pelvis
+                // ahead of the feet, the yaw counts twice.
+                let base = pelvis + turn * (feet - pelvis);
                 // Undoes the clip's own vertical motion of the base bone, but
                 // not for created characters and TG4.
                 let bac = f.mob_action.bac();
                 let lift = (f.mob_action.slot_transform(SLOT_BASE))
                     .filter(|_| bac.created.is_none() && bac.chara_code != "TG4")
                     .map_or(0.0, |t| -(t.pos_vec3().y + f.raise()));
-                (base, self.fighters[stands].orientation(), lift)
+                (base, turn, lift)
             } else {
                 let (at, axes) = self.fighters[body].slot_world(item.bone_index);
                 (at, axes, 0.0)
@@ -1526,6 +1532,51 @@ pub(crate) mod tests {
         w.fighters[0].pitch = std::f32::consts::FRAC_PI_4;
         w.update_hits(&[]);
         assert_eq!(w.hits.len(), 1, "pitched hitbox must connect overhead");
+    }
+
+    #[test]
+    fn a_hitbox_at_the_feet_swings_about_the_pelvis() {
+        use toki_formats::esk::{Bone, BoneTransform, Esk};
+        let bone = |name: &str, parent, y| Bone {
+            name: name.to_owned(),
+            parent,
+            child: None,
+            sibling: None,
+            relative: BoneTransform {
+                position: [0.0, y, 0.0, 1.0],
+                ..Default::default()
+            },
+            inv_bind: None,
+        };
+        let mut set = set_with(|bac| {
+            let hb = hitbox(bac, 20);
+            (hb.hdr.start_time, hb.hdr.duration) = (0, 10);
+            (hb.shape_flags, hb.bone_index) = (0, SLOT_BASE);
+            hb.params = [0.0; 10];
+            hb.params[3] = 0.5;
+        });
+        let bones = vec![
+            bone("b_C_Base", None, 0.0),
+            bone("b_C_Pelvis", Some(0), 1.0),
+        ];
+        set.rig = Some(crate::pose::Rig::from_esk(&Esk {
+            bones,
+            ..Default::default()
+        }));
+        let mut w = duel(3.0, set);
+        let f = &mut w.fighters[0];
+        f.airborne = true;
+        f.mob_action.start_action(20);
+        f.mob_action.advance();
+        f.pitch = std::f32::consts::FRAC_PI_2;
+        let feet = f.feet();
+        let volumes = w.attack_volumes(0);
+        let HitShape::Capsule { center, .. } = volumes[0].shape else {
+            panic!("not a sphere");
+        };
+        // The body lies on its back at the height of its pelvis, feet first toward -Z.
+        let expected = feet + Vec3::new(0.0, 1.0, -1.0);
+        assert!(center.distance(expected) < 1e-4, "{center} {expected}");
     }
 
     #[test]

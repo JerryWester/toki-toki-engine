@@ -2296,21 +2296,19 @@ impl MobAction {
     /// sequencer, which never finishes a looping clip; here a last item
     /// with a loop frame and a loaded clip never finishes, and otherwise the
     /// action's end frame stands in for the clip's end.
+    ///
+    /// The sequencer finishes when `Mob::vf38` moves the clip on, after the
+    /// states have looked. So they see it a tick after the clip got to its
+    /// end, as with [`Self::command_frame`].
     pub fn is_current_anim_finished(&self) -> bool {
         if !self.is_active() {
             return true;
         }
-        match self.anim_at(self.frame()) {
-            Some((i, a)) => {
-                if Some(i as u16) != self.last_anim {
-                    return false;
-                }
-                if a.frame_loop >= 0 {
-                    return false;
-                }
-                self.is_finished()
-            }
-            None => self.is_finished(),
+        let frame = self.command_frame();
+        match self.anim_at(frame) {
+            Some((i, _)) if Some(i as u16) != self.last_anim => false,
+            Some((_, a)) if a.frame_loop >= 0 => false,
+            _ => frame >= self.end_frame,
         }
     }
 
@@ -2916,6 +2914,17 @@ mod tests {
             total += d;
         }
         assert!((total.z + 0.1 * len as f32).abs() < 1e-3, "total {total}");
+    }
+
+    #[test]
+    fn a_state_sees_the_end_of_a_clip_a_tick_after_it() {
+        let mut a = MobAction::new(Arc::new(crate::scenario::demo_bac_set()));
+        assert!(a.start_action(20));
+        while !a.is_current_anim_finished() {
+            a.end_commands();
+            a.advance();
+        }
+        assert_eq!(a.frame(), a.end_frame + 0x1_0000);
     }
 
     #[test]

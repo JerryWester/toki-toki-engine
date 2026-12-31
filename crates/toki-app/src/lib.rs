@@ -9,6 +9,8 @@ mod archive;
 mod catalog;
 #[cfg(not(target_arch = "wasm32"))]
 mod characters;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod combo_sweep;
 mod controls;
 #[cfg(not(target_arch = "wasm32"))]
 mod creator;

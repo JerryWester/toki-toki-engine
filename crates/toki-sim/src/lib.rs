@@ -479,10 +479,8 @@ impl BattleWorld {
             .collect();
         let was_ko: Vec<bool> = self.fighters.iter().map(|f| f.stats.ko).collect();
         let stances = self.begin_clashes();
-        let mut from_positions = Vec::with_capacity(self.fighters.len());
         for (i, fighter) in self.fighters.iter_mut().enumerate() {
             if fighter.is_away() {
-                from_positions.push(fighter.position);
                 continue;
             }
             let input = inputs.get(i).copied().unwrap_or_default();
@@ -499,9 +497,28 @@ impl BattleWorld {
             fighter.target_sealed = target_seals[i];
             fighter.mob_action.chest_bend = Quat::IDENTITY;
             fighter.update_command_in(&input, targets[i], Some(&ground_terrain));
-            let from = fighter.position;
-            from_positions.push(from);
-            fighter.apply_input(&input, FIXED_DT);
+        }
+        let from_positions: Vec<Vec3> = self.fighters.iter().map(|f| f.position).collect();
+        // All thrown bodies fly on before any action moves one, so a path or a warp leads to
+        // where the target is now.
+        let steps: Vec<Vec3> = (self.fighters.iter_mut())
+            .map(|f| {
+                if f.is_away() {
+                    Vec3::ZERO
+                } else {
+                    f.move_by_state()
+                }
+            })
+            .collect();
+        for i in 0..self.fighters.len() {
+            if self.fighters[i].is_away() {
+                continue;
+            }
+            self.see_target_move(i);
+            self.meet_bones(i);
+            let fighter = &mut self.fighters[i];
+            fighter.move_by_action(steps[i], FIXED_DT);
+            let from = from_positions[i];
             fighter.constrain(from, &ground_terrain, self.arena_radius, self.ceiling);
         }
         self.lift_seals();

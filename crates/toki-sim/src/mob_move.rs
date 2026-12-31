@@ -6,8 +6,8 @@
 //! ([`crate::mob_action`]) decide what to do; this module carries it out.
 //!
 //! Differences from the game:
-//! - Bone-to-bone paths (flag 0x8), quest goals (0x40) and warps to
-//!   partners or fixed places are not ported.
+//! - Paths to quest goals (flag 0x40) and warps to partners or fixed places
+//!   are not ported.
 //! - `StartPath` sweeps the body's own shape to where the target will be;
 //!   this sweeps a sphere of the body's radius.
 
@@ -26,12 +26,12 @@ use crate::math;
 use crate::mob_action::{MovementStep, Trigger};
 use crate::mob_state::{MobStateId, ROOT_TURN_MIN};
 use crate::mob_stats::MobStats;
-use crate::shot::{ActionAfterShots, ShotTime};
+use crate::shot::{ActionAfterShots, LAST_SLOT, ShotTime};
 use crate::skill_level::LevelChange;
 use crate::stage_mesh::GROUND_CONTACT;
 use crate::taunt::Taunt;
 use crate::terrain::Terrain;
-use crate::{FIGHTER_HALF_HEIGHT, FIXED_DT};
+use crate::{BattleWorld, FIGHTER_HALF_HEIGHT, FIXED_DT};
 
 /// `BacType02Movement` flags.
 mod move_flags {
@@ -59,6 +59,8 @@ mod path_flags {
     pub const FACE: u16 = 0x1;
     pub const CONSTANT_SPEED: u16 = 0x2;
     pub const PITCH: u16 = 0x4;
+    /// A bone of the fighter meets one of the target ([`super::HomingPath::bones`]).
+    pub const MEET_BONES: u16 = 0x8;
     /// `StartPath` (`0x10`): orient the initial offset along `dest - center`
     /// instead of the target's velocity.
     pub const OFFSET_FROM_LINE: u16 = 0x10;
@@ -206,6 +208,8 @@ enum PathKind {
     Follow,
     /// The target, in a bow that starts out along the body.
     Curve,
+    /// Where the target was when the path began, in a straight line.
+    Fixed,
 }
 
 /// `Mob +0x1bf0`: a path to the lock-on target that a homing item started.
@@ -236,6 +240,10 @@ pub struct HomingPath {
     time: f32,
     /// How many of the path's hundredths are behind.
     step: u32,
+    /// The body slots, one's own and the target's, that meet on it.
+    bones: Option<(i32, i32)>,
+    /// What that adds to every point of the path (`BattleWorld::meet_bones`).
+    shift: Vec3,
 }
 
 impl Checksum for HomingPath {
@@ -255,6 +263,8 @@ impl Checksum for HomingPath {
             target_changes,
             time,
             step,
+            bones,
+            shift,
         } = self;
         (*kind as u8).checksum(h);
         flags.checksum(h);
@@ -270,6 +280,9 @@ impl Checksum for HomingPath {
         target_changes.checksum(h);
         time.checksum(h);
         step.checksum(h);
+        bones.map(|(own, _)| own).checksum(h);
+        bones.map(|(_, target)| target).checksum(h);
+        shift.checksum(h);
     }
 }
 
@@ -302,6 +315,50 @@ fn along_way(offset: Vec3, way: Vec3) -> Vec3 {
 fn bezier(start: Vec3, control: Vec3, end: Vec3, t: f32) -> Vec3 {
     let u = 1.0 - t;
     start * (u * u) + control * (2.0 * u * t) + end * (t * t)
+}
+
+impl BattleWorld {
+    /// `Mob::Func0E8EC0` with flag 8: a path that leads a bone of the fighter to one of the
+    /// target, such as a hand to the chest, instead of its feet to the target's centre.
+    pub(crate) fn meet_bones(&mut self, index: usize) {
+        let f = &self.fighters[index];
+        let Some((own, other)) = f.path.as_ref().and_then(|p| p.bones) else {
+            return;
+        };
+        let slot = |bone: i32| {
+            u8::try_from(bone)
+                .ok()
+                .filter(|&b| b <= LAST_SLOT)
+                .map(u16::from)
+        };
+        let own = slot(own).map_or(f.feet(), |bone| f.slot_world(bone).0);
+        let from_feet = f.feet() - own;
+        let to_bone = (self.lock_target_of(index).map(|t| &self.fighters[t]))
+            .zip(slot(other))
+            .map_or(Vec3::ZERO, |(t, bone)| t.slot_world(bone).0 - t.position);
+        if let Some(path) = &mut self.fighters[index].path {
+            if path.time == 0.0 {
+                path.start_at(own, to_bone);
+            }
+            path.shift = from_feet + to_bone;
+        }
+    }
+
+    /// Tells a fighter where its target is by the time that its action moves it.
+    pub(crate) fn see_target_move(&mut self, index: usize) {
+        let Some(t) = self.lock_target_of(index) else {
+            return;
+        };
+        let (position, velocity) = (self.fighters[t].position, self.fighters[t].move_velocity);
+        let f = &mut self.fighters[index];
+        let Some(seen) = &mut f.target else { return };
+        let moved = position - seen.position;
+        (seen.position, seen.move_velocity) = (position, velocity);
+        seen.center += moved;
+        if f.warp_offset.is_some() {
+            f.position += moved;
+        }
+    }
 }
 
 impl Fighter {
@@ -827,9 +884,10 @@ impl Fighter {
             0 => PathKind::Intercept,
             1 => PathKind::Follow,
             2 => PathKind::Curve,
+            3 => PathKind::Fixed,
             _ => return,
         };
-        let start = if item.flags & path_flags::FROM_FEET != 0 {
+        let start = if kind == PathKind::Fixed || item.flags & path_flags::FROM_FEET != 0 {
             self.position - Vec3::Y * FIGHTER_HALF_HEIGHT
         } else {
             self.position
@@ -862,7 +920,7 @@ impl Fighter {
                     None => end,
                 }
             }
-            PathKind::Follow | PathKind::Curve => t.position,
+            PathKind::Follow | PathKind::Curve | PathKind::Fixed => t.position,
         };
         if offset != Vec3::ZERO {
             let raw_way = if item.flags & path_flags::OFFSET_FROM_LINE != 0 {
@@ -885,7 +943,7 @@ impl Fighter {
                     control
                 }
             }
-            PathKind::Follow => start + way * 0.5,
+            PathKind::Follow | PathKind::Fixed => start + way * 0.5,
             PathKind::Curve => {
                 // 15 degrees up and to the side of where the body points. The
                 // game tests this for walls too, but then takes it anyway.
@@ -909,6 +967,8 @@ impl Fighter {
             target_changes: t.state_changes,
             time: 0.0,
             step: 0,
+            bones: (item.flags & path_flags::MEET_BONES != 0).then_some((item.unk20, item.unk24)),
+            shift: Vec3::ZERO,
         });
     }
 
@@ -929,14 +989,16 @@ impl Fighter {
             path.velocity = t.move_velocity;
         }
         // `Func0E8EC0` reads `end = path.m_end40` before the per-kind update;
-        // only `curved` (`Follow`) refreshes `end` immediately for this tick.
+        // only `curved` (`Follow`, `Fixed`) refreshes `end` for this tick.
         let mut end = path.end;
         match path.kind {
-            PathKind::Follow => {
+            PathKind::Follow | PathKind::Fixed => {
                 if !constant && path.time >= path.lead + path.frames {
                     return None;
                 }
-                path.end = path.follow_end(&t);
+                if path.kind == PathKind::Follow {
+                    path.end = path.follow_end(&t);
+                }
                 end = path.end;
                 end.y -= FIGHTER_HALF_HEIGHT;
                 path.control = (path.start + end) * 0.5;
@@ -974,7 +1036,7 @@ impl Fighter {
             point
         } else {
             at((path.time / path.frames).min(1.0))
-        };
+        } + path.shift;
         let delta = point + Vec3::Y * FIGHTER_HALF_HEIGHT - self.position;
         let to_goal = t.position - (self.position + delta);
         if path.flags & path_flags::FACE != 0 {
@@ -994,9 +1056,11 @@ impl Fighter {
     /// This tick's movement from the action, in world space.
     pub(crate) fn action_move(&mut self) -> Vec3 {
         if let Some(offset) = self.warp_offset.take() {
+            self.placed = true;
             return offset;
         }
         if let Some(step) = self.follow_path() {
+            self.placed = true;
             return step;
         }
         let preview = std::mem::take(&mut self.preview_move);
@@ -1089,6 +1153,19 @@ impl Fighter {
 }
 
 impl HomingPath {
+    /// `StartPath` with flag 8: the path begins at a bone, and leads to one that is `to_bone`
+    /// from the middle of the target.
+    fn start_at(&mut self, bone: Vec3, to_bone: Vec3) {
+        let (old, bend) = (self.end - self.start, self.control - self.start);
+        self.start = bone;
+        self.end += to_bone;
+        let way = self.end - bone;
+        // The bend stays on the side that the stage left free.
+        let turn = yaw_between(old, way);
+        let stretch = way.length() / old.length().max(1e-6);
+        self.control = bone + rotate_y(bend, turn) * stretch;
+    }
+
     /// `Func0E8EC0` `case 1` (`Follow`): `goal + offset` in body-center space.
     fn follow_end(&self, t: &LockTarget) -> Vec3 {
         let mut end = t.position;
@@ -1184,7 +1261,7 @@ mod tests {
         let input = PlayerInput::default();
         f.update_command(&input, Some(target));
         let from = f.position;
-        f.apply_input(&input, FIXED_DT);
+        f.apply_input(FIXED_DT);
         f.constrain(from, &Terrain::flat(0.0), 1000.0, 100.0);
     }
 
@@ -1591,7 +1668,7 @@ mod tests {
                 assert!(f.path.is_some(), "Intercept path should start on tick 0");
             }
             let from = f.position;
-            f.apply_input(&input, FIXED_DT);
+            f.apply_input(FIXED_DT);
             f.constrain(from, &terrain, 1000.0, ceiling);
             target.position.z += target.move_velocity.z;
             target.position.y = (target.position.y + target.move_velocity.y).min(ceiling - 1.15);
@@ -1614,7 +1691,7 @@ mod tests {
             let input = PlayerInput::default();
             f.update_command_in(&input, Some(target), Some(&terrain));
             let from = f.position;
-            f.apply_input(&input, FIXED_DT);
+            f.apply_input(FIXED_DT);
             f.constrain(from, &terrain, 1000.0, ceiling);
             target.position += target.move_velocity;
             target.position.y = target.position.y.clamp(FIGHTER_HALF_HEIGHT, ceiling - 1.15);
@@ -1635,6 +1712,84 @@ mod tests {
             f.position,
             target.position
         );
+    }
+
+    /// Teen Gohan's "5H" and other dashes, with their target thrown away meanwhile.
+    #[test]
+    fn a_fixed_path_leads_to_where_the_target_was() {
+        let BacTypeItems::HomingMovement(mut items) = homing(f32::from_bits(10)) else {
+            unreachable!()
+        };
+        items[0].hdr = hdr(1, 1);
+        items[0].homing_type = 3;
+        items[0].flags = 0;
+        items[0].offset = [0.0; 3];
+        let mut f = attacker(vec![BacTypeItems::HomingMovement(items)]);
+        let mut target = LockTarget::from(Vec3::new(0.0, FIGHTER_HALF_HEIGHT, 5.0));
+        let there = target.position;
+        for tick in 0..15 {
+            step(&mut f, target);
+            target.position.x += 0.3;
+            if tick == 0 {
+                assert!(f.placed && f.position.z > 0.0, "{}", f.position);
+            }
+        }
+        assert!(!f.placed);
+        assert!(f.position.distance(there) < 0.4, "{} {there}", f.position);
+    }
+
+    #[test]
+    fn a_path_leads_to_where_a_thrown_target_is_now() {
+        let BacTypeItems::HomingMovement(mut items) = homing(f32::from_bits(10)) else {
+            unreachable!()
+        };
+        items[0].hdr = hdr(1, 1);
+        (items[0].homing_type, items[0].flags) = (1, 0);
+        (items[0].unk10, items[0].offset) = (0, [0.0; 3]);
+        let mut w = BattleWorld::new_training_arena();
+        w.fighters[0] = attacker(vec![BacTypeItems::HomingMovement(items)]);
+        w.fighters[0].lock_on = Some(1);
+        let thrown = &mut w.fighters[1];
+        thrown.position = Vec3::new(0.0, 5.0, 8.0);
+        thrown.airborne = true;
+        thrown.damage.launch_active = true;
+        thrown.move_velocity = Vec3::Z * 0.5;
+        let mut last = Vec3::ZERO;
+        for _ in 0..10 {
+            let target = LockTarget::from(&w.fighters[1]);
+            w.fighters[0].update_command(&PlayerInput::default(), Some(target));
+            let steps = [0, 1].map(|i| w.fighters[i].move_by_state());
+            w.see_target_move(0);
+            w.fighters[0].move_by_action(steps[0], FIXED_DT);
+            last = w.fighters[1].position - w.fighters[0].position;
+        }
+        assert!(last.length() < 0.05, "{last}");
+    }
+
+    #[test]
+    fn a_path_can_lead_one_bone_to_another() {
+        let BacTypeItems::HomingMovement(mut items) = homing(f32::from_bits(10)) else {
+            unreachable!()
+        };
+        items[0].hdr = hdr(1, 1);
+        (items[0].homing_type, items[0].flags) = (0, path_flags::MEET_BONES);
+        items[0].offset = [0.0; 3];
+        // Bones that the bodies lack count as their feet.
+        (items[0].unk20, items[0].unk24) = (14, 1);
+        let mut w = BattleWorld::new_training_arena();
+        w.fighters[0] = attacker(vec![BacTypeItems::HomingMovement(items)]);
+        w.fighters[0].lock_on = Some(1);
+        w.fighters[1].position = Vec3::new(0.0, 5.0, 8.0);
+        w.fighters[1].airborne = true;
+        let target = LockTarget::from(&w.fighters[1]);
+        for _ in 0..11 {
+            w.fighters[0].update_command(&PlayerInput::default(), Some(target));
+            w.meet_bones(0);
+            w.fighters[0].apply_input(FIXED_DT);
+        }
+        // Without the flag, the feet would come to the target's centre.
+        let gap = w.fighters[0].feet() - w.fighters[1].feet();
+        assert!(gap.length() < 0.05, "{gap}");
     }
 
     /// An `Intercept` path to 60 frames ahead of the target, over 60 frames.
