@@ -47,6 +47,9 @@ mod cue {
 const STAGE_WIND: u32 = 0;
 /// Milliseconds the sounds of the last battle take to fade out.
 const LEAVE: f32 = 300.0;
+/// The same for the music of the online menus, as for that of the character
+/// select.
+const LOBBY_FADE: f32 = 500.0;
 /// How many ticks back a rollback can change what happened.
 const ROLLBACK_TICKS: u64 = 16;
 /// Actions kept in mind, for a rollback that goes back to one of them.
@@ -156,6 +159,8 @@ pub struct BattleSound {
     fighters: HashMap<u32, Watched>,
     lock_sound: Option<Handle>,
     voice_sample: Option<Handle>,
+    /// The music of the online menus, while it is wanted.
+    lobby_music: Option<Handle>,
     /// As of the last tick, if there was one.
     locks: Option<Locks>,
     last_tick: Option<u64>,
@@ -175,6 +180,7 @@ impl BattleSound {
             fighters: HashMap::new(),
             lock_sound: None,
             voice_sample: None,
+            lobby_music: None,
             locks: None,
             last_tick: None,
             hits: VecDeque::new(),
@@ -194,6 +200,7 @@ impl BattleSound {
         self.player.stop_all(LEAVE);
         self.player.setup(banks.acf.clone());
         self.banks = banks;
+        self.lobby_music = None;
         self.forget();
         if let Some((bank, cue)) = &self.banks.music {
             self.player.play(bank, *cue, None, NOBODY);
@@ -201,6 +208,21 @@ impl BattleSound {
         // Stand-in: the game's own way to start this cue is not known.
         if let Some(bank) = &self.banks.stage {
             self.player.play(bank, STAGE_WIND, None, NOBODY);
+        }
+    }
+
+    /// Starts the music of the online menus or fades it out. If it is that way
+    /// already, nothing changes, so it goes on from one of them to the next.
+    pub fn set_lobby_music(&mut self, wanted: bool) {
+        match (&self.lobby_music, &self.banks.lobby_music) {
+            (Some(music), _) if !wanted => {
+                music.stop(LOBBY_FADE);
+                self.lobby_music = None;
+            }
+            (None, Some((bank, cue))) if wanted => {
+                self.lobby_music = Some(self.player.play(bank, *cue, None, NOBODY));
+            }
+            _ => {}
         }
     }
 
@@ -905,6 +927,34 @@ mod tests {
     fn playing(mixer: &mut Mixer) -> usize {
         mixer.render(&mut [0.0; 2]);
         mixer.playing()
+    }
+
+    #[test]
+    fn the_lobby_music_goes_on_until_the_online_menus_are_left() {
+        let (player, mut mixer) = mixer(48_000);
+        let mut sound = BattleSound::new(player);
+        let music = bank("MUSIC", vec![cue(23, vec![TrackStep::Play(0)])]);
+        let banks = BattleBanks {
+            lobby_music: Some((music, 23)),
+            ..Default::default()
+        };
+        sound.begin(banks.clone());
+        sound.set_lobby_music(false);
+        assert_eq!(playing(&mut mixer), 0);
+        for _ in 0..3 {
+            sound.set_lobby_music(true);
+            assert_eq!(playing(&mut mixer), 1);
+        }
+        sound.set_lobby_music(false);
+        mixer.render(&mut vec![0.0; 48_000 * 2]);
+        assert_eq!(playing(&mut mixer), 0);
+        // After a battle it starts again.
+        sound.set_lobby_music(true);
+        sound.begin(banks);
+        mixer.render(&mut vec![0.0; 48_000 * 2]);
+        assert_eq!(playing(&mut mixer), 0);
+        sound.set_lobby_music(true);
+        assert_eq!(playing(&mut mixer), 1);
     }
 
     #[test]
