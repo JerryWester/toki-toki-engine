@@ -85,7 +85,8 @@ Quests, Online has **Create Room** and **Search Rooms** too. There is no other w
 into an online quest, and no quick match for one. The rooms work like those for
 battles, with these differences:
 
-- The host chooses the **Parallel Quest** and for how many **Players** it is, two or three.
+- The host chooses the **Parallel Quest** and for how many **Players** it is: three at first,
+  as in the game, and two to six.
   Everybody is on the same side, so there are no teams to choose.
 - It begins once two players are in the room and all are ready. Places that nobody took stay
   empty in the quest.

@@ -30,8 +30,11 @@ pub const QUESTS: [(u16, &str, &str); 10] = [
     (181, "TMQ_4402", "The Greatest Training Ever"),
     (184, "TMQ_4502", "The Invincible Duo"),
 ];
-/// Players that each of these has places for.
+/// Players that each of these is made for, and has places for.
 pub const SEATS: usize = 3;
+/// As many as Jerry wants to be able to play together. The game stops at
+/// [`SEATS`].
+pub const MOST_PLAYERS: usize = 6;
 
 /// The name of the files of the quest with this number.
 pub fn file_name(number: u16) -> Option<&'static str> {
