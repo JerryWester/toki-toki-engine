@@ -5,3 +5,4 @@ G17	340	flat	2HL	the target bounces, and the attack goes under it
 GHF	340	high	3HL	misses in the game
 RSB	343	flat,high	H2L	the attack before launches the target, and this one does not follow
 CLJ	343	flat,high	5LHL	it hits, but the target was free before: the game's hit counter starts again at 1
+TM0	342	flat	4H3L	he slides under the target
