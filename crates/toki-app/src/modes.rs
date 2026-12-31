@@ -20,7 +20,7 @@ use winit::keyboard::KeyCode;
 use crate::address::{self, Of};
 use crate::online::OnlineSettings;
 use crate::pause::{PadInput, Press};
-use crate::quest_list::{self, BestRanks, SEATS};
+use crate::quest_list::{self, BestRanks, MOST_PLAYERS, SEATS};
 use crate::rooms::{self, Conditions, POLICIES, Plan, RULES, UNINTERRUPTED, read_code, teams_text};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -355,7 +355,7 @@ const QUESTS: [Line; 2] = [
 const QUESTS_ONLINE: [Line; 2] = [
     line(
         "Create Room",
-        "Choose a parallel quest, and create a room for up to three players.",
+        "Choose a parallel quest, and create a room for up to six players.",
         Action::Open(Page::RoomQuest),
     ),
     line(
@@ -369,7 +369,7 @@ const CREATE_QUEST_ROOM: [Line; 10] = [
     line("Quest", "What you take on together.", Action::RoomQuest),
     line(
         "Players",
-        "How many can take part, with you. Places that nobody takes stay empty.",
+        "How many can take part, with you. The quests are made for three. Empty places stay empty.",
         Action::Players,
     ),
     line(
@@ -601,7 +601,7 @@ fn next_of<T: Copy + PartialEq>(all: &[T], now: T, by: i32) -> T {
     all[(at as i32 + by).rem_euclid(all.len() as i32) as usize]
 }
 
-/// A room for a quest, with all the places that there are.
+/// A room for a quest, with as many places as in the game.
 fn quest_plan() -> Plan {
     Plan {
         settings: RoomSettings {
@@ -1135,7 +1135,7 @@ impl ModeMenu {
             }
             Action::Players => {
                 // Nobody opens a room to stay alone.
-                let all: Vec<_> = (2..=SEATS as u8).collect();
+                let all: Vec<_> = (2..=MOST_PLAYERS as u8).collect();
                 let settings = &mut self.plan_mut().settings;
                 settings.teams[0] = next_of(&all, settings.teams[0], by);
                 true
@@ -1733,6 +1733,12 @@ mod tests {
             assert_eq!(value(&menu, row), Value::Choice(values[0].into()));
             tap(&mut menu, KeyCode::KeyD);
             assert_eq!(value(&menu, row), Value::Choice(values[1].into()));
+        }
+        // As many as in the game at first, and up to six.
+        menu.selected = 1;
+        for places in ["4", "5", "6", "2", "3"] {
+            tap(&mut menu, KeyCode::KeyD);
+            assert_eq!(value(&menu, 1), Value::Choice(places.into()));
         }
         // Two places are kept at first, but a room for two has only one.
         menu.selected = 7;

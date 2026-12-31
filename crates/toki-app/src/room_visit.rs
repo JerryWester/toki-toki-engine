@@ -14,7 +14,7 @@ use crate::controls::ControlSettings;
 use crate::online::Online;
 use crate::pause::Press;
 use crate::quest::{ChosenQuest, QuestOptions};
-use crate::quest_list::{self, SEATS};
+use crate::quest_list::{self, MOST_PLAYERS};
 use crate::quick_match::{
     Event, NOT_LOADED, NOT_OPENED, THEIRS_NOT_ALLOWED, build, chosen, fighters, not_allowed,
     notice, waiting, waiting_text,
@@ -289,7 +289,7 @@ impl RoomVisit {
     fn begin(&mut self, selected: Box<Selected>) -> Event {
         let rules = self.rules.as_deref();
         let all = fighters(&selected.chosen, rules, self.is_unrestricted());
-        if self.settings.quest.is_some() && (self.quest().is_none() || all.len() > SEATS) {
+        if self.settings.quest.is_some() && (self.quest().is_none() || all.len() > MOST_PLAYERS) {
             return self.leave_because_not_loaded();
         }
         let is_out = |fighter: &Option<_>| fighter.is_none();
@@ -517,9 +517,9 @@ mod tests {
                 picked.push(game.visit.picks_stage());
                 assert!(game.visit.window().is_none());
                 game.visit.choose(Match {
-                    fighters: vec![Fighter::new(["GOK", "VGT", "PIC"][i], 0)],
+                    fighters: vec![Fighter::new(["GOK", "VGT", "PIC"][i % 3], 0)],
                     teams: vec![1],
-                    stage: ["BFten", "BFkoh", "BFcel"][i].to_owned(),
+                    stage: ["BFten", "BFkoh", "BFcel"][i % 3].to_owned(),
                     music: None,
                 });
                 assert!(game.visit.window().is_some());
@@ -547,6 +547,10 @@ mod tests {
 
     /// A room that two others have come into with its invite code.
     fn three(settings: RoomSettings) -> Games {
+        with_guests(settings, &["Goten", "Pan"])
+    }
+
+    fn with_guests(settings: RoomSettings, guests: &[&str]) -> Games {
         let server = server();
         let plan = Plan {
             settings,
@@ -567,7 +571,7 @@ mod tests {
             ..Filter::default()
         };
         let mut games = Games(vec![Some(Game::new(host))], ScriptedInputs::new(1, 1), 0);
-        for (i, name) in ["Goten", "Pan"].into_iter().enumerate() {
+        for (i, &name) in guests.iter().enumerate() {
             let mut search = RoomSearch::new(&server, build(1), filter).unwrap();
             let start = Instant::now();
             let found = loop {
@@ -690,6 +694,23 @@ mod tests {
     }
 
     #[test]
+    fn six_take_on_a_quest_together() {
+        let settings = RoomSettings {
+            quest: Some(3),
+            teams: [6, 0, 0, 0, 0, 0],
+            ..RoomSettings::default()
+        };
+        let mut games = with_guests(settings, &["Goten", "Pan", "Bra", "Marron", "Uub"]);
+        assert_eq!(games.fight(), [false; 6]);
+        for i in 0..6 {
+            let battle = games.battle(i);
+            assert_eq!((&battle.teams[..], battle.fighters.len()), (&[6][..], 6));
+        }
+        games.2 = 60;
+        games.run(|games| games.iter().all(|g| g.ticks == 60));
+    }
+
+    #[test]
     fn with_a_random_stage_everybody_picks_one() {
         let mut games = three(RoomSettings {
             teams: [1, 1, 1, 0, 0, 0],
@@ -782,6 +803,7 @@ mod tests {
     /// `TOKI_TICKS` say how long it goes, and `TOKI_HEALTH` which share of
     /// their health the enemies begin with. With `TOKI_SYNC` they are at the
     /// players' level, and with `TOKI_ON` nothing interrupts the quest.
+    /// `TOKI_PLAYERS` says how many play, three if it is not there.
     #[test]
     #[ignore = "needs the game files"]
     fn a_quest_is_the_same_for_all_with_the_real_files() {
@@ -789,7 +811,6 @@ mod tests {
         use toki_net::{Event, Progress, RoomLobby, RoomMatch, SessionConfig};
         use toki_sim::Departure;
 
-        const PLAYERS: usize = 3;
         let env = |name: &str| std::env::var(name).ok();
         let cpk = env("TOKI_CPK").expect("TOKI_CPK names data.cpk");
         let quest = ChosenQuest {
@@ -801,12 +822,16 @@ mod tests {
         };
         let ticks: usize = env("TOKI_TICKS").map_or(2400, |t| t.parse().unwrap());
         let health: f32 = env("TOKI_HEALTH").map_or(1.0, |h| h.parse().unwrap());
-        let fighters = ["GOK", "VGT", "PIC"].map(|code| Fighter::new(code, 0));
+        let count: usize = env("TOKI_PLAYERS").map_or(3, |p| p.parse().unwrap());
+        let codes = ["GOK", "VGT", "PIC", "KLL", "TSH", "GHS"];
+        let fighters: Vec<_> = (codes[..count].iter())
+            .map(|code| Fighter::new(code, 0))
+            .collect();
         let bundle = stage_loader::load_battle_from_cpk(
             cpk.as_ref(),
             "BFten",
             &fighters,
-            vec![PLAYERS],
+            vec![count],
             None,
             Some(&quest),
         )
@@ -840,28 +865,28 @@ mod tests {
                 seed_share: 5 + player as u32,
             };
             let room = RoomMatch {
-                players: PLAYERS,
+                players: count,
                 host: 0,
                 departure: Departure::Cpu,
             };
             RoomLobby::new(transport, setup, room)
         };
-        let mut lobbies: Vec<_> = (0..PLAYERS).map(|p| Some(lobby(p))).collect();
+        let mut lobbies: Vec<_> = (0..count).map(|p| Some(lobby(p))).collect();
         let mut sides: Vec<Option<_>> = lobbies.iter().map(|_| None).collect();
-        let mut finals = vec![Vec::new(); PLAYERS];
-        let mut used = [0; PLAYERS];
-        let mut script = ScriptedInputs::new(3, PLAYERS);
+        let mut finals = vec![Vec::new(); count];
+        let mut used = vec![0; count];
+        let mut script = ScriptedInputs::new(3, count);
         let script: Vec<_> = (0..ticks).map(|_| script.next_tick()).collect();
         // Before they meet, as they don't wait long for an answer.
-        let mut worlds: Vec<_> = (0..PLAYERS).map(|p| Some(load(p))).collect();
+        let mut worlds: Vec<_> = (0..count).map(|p| Some(load(p))).collect();
         let start = Instant::now();
         loop {
-            // The third one leaves in the middle of it.
+            // The last one leaves in the middle of it.
             let players = match used[0] < ticks / 2 {
-                true => PLAYERS,
-                false => PLAYERS - 1,
+                true => count,
+                false => count - 1,
             };
-            if players < PLAYERS {
+            if players < count {
                 sides[players] = None;
             }
             for p in 0..players {
@@ -883,20 +908,23 @@ mod tests {
                     println!("player {p}, tick {}: {event:?}", used[p]);
                 }
             }
-            if used[..2].iter().all(|&used| used >= ticks) {
+            if used[..count - 1].iter().all(|&used| used >= ticks) {
                 break;
             }
             assert!(start.elapsed() < Duration::from_secs(160), "{used:?}");
         }
-        let count = finals[0].len().min(finals[1].len());
-        assert!(count + 60 > ticks);
-        assert_eq!(finals[0][..count], finals[1][..count]);
-        let of_third = finals[2].len();
-        assert_eq!(finals[0][..of_third], finals[2][..]);
+        let (of_last, others) = finals.split_last().unwrap();
+        let same = others.iter().map(Vec::len).min().unwrap();
+        assert!(same + 60 > ticks);
+        for other in others {
+            assert_eq!(finals[0][..same], other[..same]);
+        }
+        assert_eq!(finals[0][..of_last.len()], of_last[..]);
         let (session, world) = sides[0].as_ref().unwrap();
         let state = world.quest.as_ref().unwrap();
         println!(
-            "{count} ticks are the same, {of_third} for the third; {:?}, {} s left, {:?}",
+            "{same} ticks are the same, {} for the last; {:?}, {} s left, {:?}",
+            of_last.len(),
             session.stats(),
             state.seconds_left(),
             state.outcome(),
