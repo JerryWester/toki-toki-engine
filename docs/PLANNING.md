@@ -212,7 +212,8 @@ Jerry wants these eventually. Don't start them unasked.
 
 ### 3G. In-engine menu system
 - The desktop version starts with the mode select (`toki-app/src/modes.rs`), in
-  the panels of the options and over the loading screen, without music (Jerry).
+  the panels of the options and over the loading screen, without music (Jerry),
+  except for the lobby music of the online menus.
   It only has what works: training, battles against the computer in teams of any size, quick matches
   and rooms online ([MATCHMAKING.md](MATCHMAKING.md)), a direct connection to another player,
   options and close.
