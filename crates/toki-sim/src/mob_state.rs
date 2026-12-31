@@ -4444,13 +4444,13 @@ mod tests {
         let anims = set.cmn_anims.as_mut().unwrap();
         let mut clip = anims.clips[0x38].clone().unwrap();
         clip.frame_count = 28;
-        clip.base_node = Some(EanNode {
+        clip.base_node = Some(Arc::new(EanNode {
             rotation: Some(KeyframeTrack {
                 frames: vec![0, 27],
                 values: vec![[0.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 0.0]],
             }),
             ..Default::default()
-        });
+        }));
         anims.clips.push(Some(clip));
         let index = anims.clips.len() as i16 - 1;
         let bac = set.slots[crate::mob_action::slot::CMN].as_mut().unwrap();

@@ -9,6 +9,7 @@
 //!    `File.slice()`) and passes them to [`build_character`].
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use glam::Mat4;
 
@@ -20,7 +21,7 @@ use crate::bcs::{
 use crate::camera::{CharaFiles, chara_model_spec};
 use crate::cpk::CpkToc;
 use crate::dds::{self, DdsImage};
-use crate::ean::{Ean, EanClip};
+use crate::ean::{Ean, EanClip, SharedEans};
 use crate::emb::{Emb, Emm};
 use crate::emd::{Emd, TextureAddress};
 use crate::esk::Esk;
@@ -33,6 +34,14 @@ use crate::{FormatError, Result};
 /// The shots that every character has, and their damage.
 pub const CMN_BSA_PATH: &str = "data/skill/CMN/CMN.bsa";
 pub const CMN_SHOT_BDM_PATH: &str = "data/skill/CMN/CMN_PLAYER.shot.bdm";
+
+/// The animations that every character uses, how tails move meanwhile, and the
+/// cameras of these moves.
+const CMN_EAN: &str = "data/chara/CMN/CMN.ean";
+const CMN_TAIL_EAN: &str = "data/chara/CMN/CMN.tal.ean";
+const CMN_CAM_EAN: &str = "data/chara/CMN/CMN.cam.ean";
+/// Files that whoever loads several characters needs to read only once.
+pub const COMMON_EANS: [&str; 3] = [CMN_EAN, CMN_TAIL_EAN, CMN_CAM_EAN];
 
 const CHARA_ROOT: &str = "data/chara";
 /// The root every character and part skeleton has.
@@ -224,10 +233,10 @@ impl CharaDef {
             return None;
         }
         let cmn_bac = format!("{CHARA_ROOT}/CMN/CMN.bac");
-        let cmn_ean = format!("{CHARA_ROOT}/CMN/CMN.ean");
-        let tail_ean = format!("{CHARA_ROOT}/CMN/CMN.tal.ean");
+        let cmn_ean = CMN_EAN.to_owned();
+        let tail_ean = CMN_TAIL_EAN.to_owned();
         let cmn_bdm = format!("{CHARA_ROOT}/CMN/CMN.bdm");
-        let cmn_cam_ean = format!("{CHARA_ROOT}/CMN/CMN.cam.ean");
+        let cmn_cam_ean = CMN_CAM_EAN.to_owned();
 
         let parts = resolve_part_set(&set, bcs, &exists);
         let usual_face_eans = [Some(face_ean), forehead_ean].map(|p| p.filter(|p| exists(p)));
@@ -849,7 +858,7 @@ pub struct CharaAsset {
     /// How much larger or smaller than usual its bones are, by their index.
     pub bone_scales: Vec<(usize, [f32; 3])>,
     /// Full character `#EAN` animation bank (all clips indexed by BAC `ean_index`).
-    pub ean: Option<Ean>,
+    pub ean: Option<Arc<Ean>>,
     /// Parsed `{code}_PLAYER.bcm` command tree.
     pub bcm: Option<crate::bcm::BcmFile>,
     /// Parsed `{code}_PLAYER.bac`.
@@ -857,11 +866,11 @@ pub struct CharaAsset {
     /// Parsed `CMN.bac`.
     pub cmn_bac: Option<crate::bac::BacFile>,
     /// Parsed `CMN.ean`.
-    pub cmn_ean: Option<Ean>,
+    pub cmn_ean: Option<Arc<Ean>>,
     /// Parsed `CMN.tal.ean`.
-    pub tail_ean: Option<Ean>,
+    pub tail_ean: Option<Arc<Ean>>,
     /// Parsed [`CharaDef::face_eans`].
-    pub face_eans: [Option<Ean>; 2],
+    pub face_eans: [Option<Arc<Ean>>; 2],
     /// [`CharaDef::eye_scale`].
     pub eye_scale: [f32; 2],
     /// Parsed `{code}_PLAYER.bdm`.
@@ -872,10 +881,10 @@ pub struct CharaAsset {
     pub cmn_bsa: Option<crate::bsa::BsaFile>,
     pub cmn_shot_bdm: Option<crate::bdm::BdmFile>,
     /// Parsed `{code}.cam.ean` and `CMN.cam.ean` (cameras of moves).
-    pub cam_ean: Option<Ean>,
-    pub cmn_cam_ean: Option<Ean>,
+    pub cam_ean: Option<Arc<Ean>>,
+    pub cmn_cam_ean: Option<Arc<Ean>>,
     /// What it does in the scenes of a quest.
-    pub event_motions: Option<std::sync::Arc<crate::event_motions::EventMotions>>,
+    pub event_motions: Option<Arc<crate::event_motions::EventMotions>>,
     /// The parsed `.bai`.
     pub bai: Option<crate::ai::AiRules>,
     /// The skills of the costume, by slot.
@@ -952,6 +961,16 @@ impl CharaAsset {
         def: &CharaDef,
         files: &'a dyn Fn(&str) -> Option<&'a [u8]>,
     ) -> Result<()> {
+        self.set_skills_sharing(def, files, &SharedEans::default())
+    }
+
+    /// [`Self::set_skills`] with the animations of [`build_character_sharing`].
+    fn set_skills_sharing<'a>(
+        &mut self,
+        def: &CharaDef,
+        files: &'a dyn Fn(&str) -> Option<&'a [u8]>,
+        eans: &SharedEans,
+    ) -> Result<()> {
         self.skills = std::array::from_fn(|slot| {
             let skill = def.skills[slot].as_ref()?;
             Some(skill.load(files, &mut self.warnings))
@@ -965,11 +984,11 @@ impl CharaAsset {
             .collect();
         let forms = def.forms.iter();
         self.forms = forms
-            .map(|(set, form)| Ok((*set, build_character(form, files)?)))
+            .map(|(set, form)| Ok((*set, build_character_sharing(form, files, eans)?)))
             .collect::<Result<_>>()?;
         let form_charas = def.form_charas.iter();
         self.form_charas = form_charas
-            .map(|(stage, chara)| Ok((*stage, build_character(chara, files)?)))
+            .map(|(stage, chara)| Ok((*stage, build_character_sharing(chara, files, eans)?)))
             .collect::<Result<_>>()?;
         Ok(())
     }
@@ -1009,6 +1028,16 @@ impl CharaAsset {
 pub fn build_character<'a>(
     def: &CharaDef,
     files: &'a dyn Fn(&str) -> Option<&'a [u8]>,
+) -> Result<CharaAsset> {
+    build_character_sharing(def, files, &SharedEans::default())
+}
+
+/// [`build_character`] for one of several characters, which have the
+/// animations in common that `eans` already holds.
+pub fn build_character_sharing<'a>(
+    def: &CharaDef,
+    files: &'a dyn Fn(&str) -> Option<&'a [u8]>,
+    eans: &SharedEans,
 ) -> Result<CharaAsset> {
     let mut warnings = Vec::new();
     let esk_bytes = files(&def.esk).ok_or(FormatError::Unsupported("missing character .esk"))?;
@@ -1072,7 +1101,7 @@ pub fn build_character<'a>(
     // Parse full `{code}.ean` animation bank (all clips + mirror table + embedded skeleton).
     let ean = def.ean.as_deref().and_then(|ean_path| {
         let bytes = files(ean_path)?;
-        match Ean::parse(bytes) {
+        match eans.parse(ean_path, bytes) {
             Ok(bank) => Some(bank),
             Err(err) => {
                 warnings.push(format!("{ean_path}: {err}"));
@@ -1366,7 +1395,7 @@ pub fn build_character<'a>(
     let mut parse_ean = |path: Option<&str>| {
         let path = path?;
         let bytes = files(path)?;
-        match Ean::parse(bytes) {
+        match eans.parse(path, bytes) {
             Ok(bank) => Some(bank),
             Err(err) => {
                 warnings.push(format!("{path}: {err}"));
@@ -1427,7 +1456,7 @@ pub fn build_character<'a>(
         textures,
         warnings,
     };
-    asset.set_skills(def, files)?;
+    asset.set_skills_sharing(def, files, eans)?;
     Ok(asset)
 }
 

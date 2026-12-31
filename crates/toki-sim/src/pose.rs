@@ -9,6 +9,8 @@
 //! clip), layered face or upper-body clips, and the helper-bone solvers,
 //! which only move twist bones.
 
+use std::sync::Arc;
+
 use glam::Quat;
 use toki_formats::ean::EanNode;
 use toki_formats::esk::{BoneTransform, Esk};
@@ -142,7 +144,7 @@ impl Rig {
     pub fn global(
         &self,
         bone: usize,
-        tracks: &[(usize, EanNode)],
+        tracks: &[(usize, Arc<EanNode>)],
         frame: f32,
         pinned: u32,
         bend: Quat,
@@ -156,7 +158,7 @@ impl Rig {
     pub fn global_by_name(
         &self,
         bone: usize,
-        tracks: &[(usize, EanNode)],
+        tracks: &[(usize, Arc<EanNode>)],
         frame: f32,
         pinned: u32,
         bend: Quat,
@@ -220,7 +222,7 @@ impl Rig {
     pub(crate) fn local(
         &self,
         bone: usize,
-        tracks: &[(usize, EanNode)],
+        tracks: &[(usize, Arc<EanNode>)],
         frame: f32,
         pinned: u32,
         by_name: bool,
@@ -299,7 +301,7 @@ mod tests {
         }
     }
 
-    fn spin(rig: &Rig) -> Vec<(usize, EanNode)> {
+    fn spin(rig: &Rig) -> Vec<(usize, Arc<EanNode>)> {
         // The arm turns a quarter about Y over 10 frames; the base walks.
         let q = Quat::from_rotation_y(core::f32::consts::FRAC_PI_2);
         let arm = EanNode {
@@ -317,8 +319,8 @@ mod tests {
             ..Default::default()
         };
         vec![
-            (rig.bone("b_R_Arm1").unwrap(), arm),
-            (rig.bone("b_c_base").unwrap(), base),
+            (rig.bone("b_R_Arm1").unwrap(), Arc::new(arm)),
+            (rig.bone("b_c_base").unwrap(), Arc::new(base)),
         ]
     }
 

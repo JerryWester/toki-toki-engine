@@ -311,12 +311,12 @@ struct ToonRamp {
 /// Animations of the tail or the face, which are laid over the body's, and
 /// their player.
 struct LayerBank {
-    ean: Ean,
+    ean: Arc<Ean>,
     sequencer: AnimationSequencer,
 }
 
 impl LayerBank {
-    fn new(ean: &Ean) -> Self {
+    fn new(ean: &Arc<Ean>) -> Self {
         Self {
             sequencer: AnimationSequencer::new(ean),
             ean: ean.clone(),
@@ -367,7 +367,7 @@ struct AnimBanks {
     borrowed_ean: Option<(u32, i16, Arc<Ean>)>,
     borrowed_sequencer: Option<AnimationSequencer>,
     /// `CMN.ean` (BAC EAN type 0) and its own player.
-    cmn_ean: Option<Ean>,
+    cmn_ean: Option<Arc<Ean>>,
     cmn_sequencer: Option<AnimationSequencer>,
     /// The poses of a quest's scenes (BAC EAN type 2) and their player.
     event: Option<SkillBank>,
@@ -392,7 +392,7 @@ impl AnimBanks {
         let bank = |skill: &Option<SkillAsset>| {
             let ean = skill.as_ref()?.ean.clone()?;
             let sequencer = AnimationSequencer::new(&ean);
-            Some((Arc::new(ean), sequencer))
+            Some((ean, sequencer))
         };
         let form = asset.form_skills.iter();
         (
@@ -413,7 +413,7 @@ impl AnimBanks {
     /// An animation bank and its player.
     fn bank(&mut self, ean_type: i16, borrowed: bool) -> Option<(&Ean, &mut AnimationSequencer)> {
         match ean_type {
-            0 => Some((self.cmn_ean.as_ref()?, self.cmn_sequencer.as_mut()?)),
+            0 => Some((self.cmn_ean.as_deref()?, self.cmn_sequencer.as_mut()?)),
             _ if borrowed => {
                 let (_, _, ean) = self.borrowed_ean.as_ref()?;
                 Some((ean.as_ref(), self.borrowed_sequencer.as_mut()?))
@@ -810,7 +810,7 @@ impl CharaGpu {
             usage: wgpu::BufferUsages::INDEX,
         });
 
-        let ean = asset.ean.clone().map(Arc::new);
+        let ean = asset.ean.clone();
         let sequencer = ean.as_deref().map(|bank| {
             let mut seq = AnimationSequencer::new(bank);
             seq.looped = true;
@@ -818,10 +818,10 @@ impl CharaGpu {
             seq
         });
         let cmn_ean = asset.cmn_ean.clone();
-        let cmn_sequencer = cmn_ean.as_ref().map(AnimationSequencer::new);
+        let cmn_sequencer = cmn_ean.as_deref().map(AnimationSequencer::new);
         let event = asset.event_motions.as_ref().map(|event| {
             let sequencer = AnimationSequencer::new(&event.poses);
-            (Arc::new(event.poses.clone()), sequencer)
+            (event.poses.clone(), sequencer)
         });
         let (skills, other_skills) = AnimBanks::of_skills(asset);
         let blender = AnimLayerBlender::new(&asset.skeleton);

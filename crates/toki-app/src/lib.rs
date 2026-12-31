@@ -2647,7 +2647,7 @@ fn bac_set(chara: &CharaAsset, files: FighterFiles) -> BacSet {
     bac.slots[toki_sim::mob_action::slot::CMN] = chara.cmn_bac.clone();
     bac.slots[toki_sim::mob_action::slot::CHARA] = chara.bac.clone();
     let rig = toki_sim::Rig::with_scales(&chara.skeleton, &chara.bone_scales);
-    let bank = |ean: &Option<toki_formats::ean::Ean>| {
+    let bank = |ean: &Option<Arc<toki_formats::ean::Ean>>| {
         ean.as_ref()
             .map(|ean| toki_sim::mob_action::AnimBank::from_ean(ean, Some(&rig)))
     };
@@ -2663,8 +2663,9 @@ fn bac_set(chara: &CharaAsset, files: FighterFiles) -> BacSet {
     }
     bac.power_ups = power_ups.cloned();
     bac.rig = Some(rig);
-    let cameras =
-        |ean: &Option<toki_formats::ean::Ean>| ean.as_ref().map(toki_sim::CameraBank::from_ean);
+    let cameras = |ean: &Option<Arc<toki_formats::ean::Ean>>| {
+        ean.as_deref().map(toki_sim::CameraBank::from_ean)
+    };
     bac.cmn_cameras = cameras(&chara.cmn_cam_ean);
     bac.chara_cameras = cameras(&chara.cam_ean);
     if let Some(event) = &chara.event_motions {

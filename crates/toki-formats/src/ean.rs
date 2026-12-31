@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 use std::f32::consts::PI;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use glam::{Mat4, Quat, Vec3, Vec4};
 
@@ -151,7 +152,8 @@ pub struct EanClip {
     pub name: String,
     pub param: u16,
     pub frame_count: u32,
-    pub nodes: Vec<EanNode>,
+    /// Shared, because the simulation keeps the same tracks as the renderer.
+    pub nodes: Vec<Arc<EanNode>>,
     by_bone_upper: HashMap<String, usize>,
     by_bone_index: HashMap<usize, usize>,
 }
@@ -177,16 +179,45 @@ impl EanClip {
     pub fn node(&self, bone_name: &str) -> Option<&EanNode> {
         self.by_bone_upper
             .get(&bone_name.to_ascii_uppercase())
-            .map(|&i| &self.nodes[i])
+            .map(|&i| &*self.nodes[i])
+    }
+
+    /// [`Self::node`] to keep, without a copy of its tracks.
+    pub fn shared_node(&self, bone_name: &str) -> Option<Arc<EanNode>> {
+        let index = self.by_bone_upper.get(&bone_name.to_ascii_uppercase())?;
+        Some(self.nodes[*index].clone())
     }
 
     pub fn node_by_index(&self, bone_index: usize) -> Option<&EanNode> {
-        self.by_bone_index.get(&bone_index).map(|&i| &self.nodes[i])
+        self.by_bone_index
+            .get(&bone_index)
+            .map(|&i| &*self.nodes[i])
     }
 
     /// Last valid frame index (`frame_count.saturating_sub(1)`).
     pub fn end_frame(&self) -> f32 {
         self.frame_count.saturating_sub(1) as f32
+    }
+}
+
+/// Animation banks that several characters use, so that a battle has each only
+/// once however many fight in it.
+#[derive(Debug, Default)]
+pub struct SharedEans(Mutex<HashMap<String, SharedEan>>);
+
+/// Empty until the first character that needs it has parsed it.
+type SharedEan = Arc<OnceLock<std::result::Result<Arc<Ean>, String>>>;
+
+impl SharedEans {
+    /// The bank of a file, which is parsed the first time it is asked for. The
+    /// error is for people.
+    pub fn parse(&self, path: &str, bytes: &[u8]) -> std::result::Result<Arc<Ean>, String> {
+        let mut banks = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let bank = banks.entry(path.to_owned()).or_default().clone();
+        // Others can be parsed meanwhile.
+        drop(banks);
+        let parse = || Ean::parse(bytes).map(Arc::new).map_err(|e| e.to_string());
+        bank.get_or_init(parse).clone()
     }
 }
 
@@ -379,7 +410,7 @@ fn parse_clip_at(
             }
         }
 
-        nodes.push(node);
+        nodes.push(Arc::new(node));
     }
 
     let by_bone_upper = nodes
@@ -1409,6 +1440,19 @@ impl EmFunctionCurve {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_shared_file_is_parsed_once() {
+        let mut file = b"#EAN".to_vec();
+        file.resize(0x20, 0);
+        let eans = SharedEans::default();
+        let first = eans.parse("CMN.ean", &file).unwrap();
+        let again = eans.parse("CMN.ean", &file).unwrap();
+        assert!(Arc::ptr_eq(&first, &again));
+        let other = eans.parse("GOK.ean", &file).unwrap();
+        assert!(!Arc::ptr_eq(&first, &other));
+        assert!(eans.parse("broken.ean", b"no").is_err());
+    }
 
     #[test]
     fn euler_roundtrip_matches_xgcore() {
