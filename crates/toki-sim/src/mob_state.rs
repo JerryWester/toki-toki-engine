@@ -951,6 +951,7 @@ impl Fighter {
         self.path = None;
         self.preview_move = false;
         self.strafing = false;
+        self.level = false;
         if self.air_lock {
             self.air_lock = false;
             self.airborne = true;
@@ -1233,7 +1234,7 @@ impl Fighter {
     }
 
     pub(crate) fn to_target(&self) -> Option<Vec3> {
-        self.target.map(|t| t.position - self.position)
+        self.target.map(|t| t.middle() - self.middle())
     }
 
     /// `IsTargetWithinDistSq(-1)`: close enough to move around the target.

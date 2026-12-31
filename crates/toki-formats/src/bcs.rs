@@ -215,6 +215,8 @@ pub struct Bcs {
     /// Size that the battle camera follows the character by (`Chara::vf98`);
     /// 1 for Goku.
     pub view_height: f32,
+    /// How high above the feet the point is that attacks lead to (`Mob::vf16`).
+    pub center_height: f32,
     /// The size beside it, `Chara::vf97`: 1 for Goku, and compared in some grabs.
     pub reach: f32,
     /// Height and radius of the collision capsule, in metres; 0 when unset.
@@ -274,6 +276,7 @@ impl Bcs {
             race: u8_at(d, 0x2C)?,
             gender: u8_at(d, 0x2D)?,
             view_height: f32_at(d, 0x34)?,
+            center_height: f32_at(d, 0x38)?,
             reach: f32_at(d, 0x30)?,
             body_height: f32_at(d, 0x3C)?,
             body_radius: f32_at(d, 0x40)?,

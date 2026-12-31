@@ -659,6 +659,17 @@ impl Fighter {
         self.position - Vec3::Y * FIGHTER_HALF_HEIGHT
     }
 
+    /// `Mob::GetCenterPos` (0x1400c8550): the point that attacks lead to and turn from. How high
+    /// it is differs from character to character.
+    pub fn middle(&self) -> Vec3 {
+        self.position + Vec3::Y * (self.center_height - FIGHTER_HALF_HEIGHT)
+    }
+
+    /// How far the body is tilted, which is not always where it points.
+    pub fn body_pitch(&self) -> f32 {
+        if self.level { 0.0 } else { self.pitch }
+    }
+
     /// How much higher than its feet the body is drawn, with all its bones
     /// (`Chara::CalcBodyHeight`, 0x140287300). Shared clips place the pelvis
     /// for a body of the usual size, so a taller one would sink into the ground
@@ -680,7 +691,10 @@ impl Fighter {
     /// there is no such bone. The body stands on its feet, turned and leaning,
     /// and tilts about its pelvis, as it is drawn.
     pub(crate) fn slot_world(&self, slot: u16) -> (Vec3, Mat3) {
-        match self.mob_action.tilted_slot_transform(slot, self.pitch) {
+        match self
+            .mob_action
+            .tilted_slot_transform(slot, self.body_pitch())
+        {
             Some(t) => {
                 let right = self.facing.cross(Vec3::Y);
                 let stand = Mat3::from_cols(right, Vec3::Y, -self.facing)

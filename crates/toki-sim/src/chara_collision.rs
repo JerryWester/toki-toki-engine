@@ -186,11 +186,8 @@ fn capsule_separation(
     let normal = if dist > EPSILON {
         diff / dist
     } else {
-        if a_air && b_air && came.length_squared() > EPSILON * EPSILON {
-            came / came.length()
-        } else {
-            fallback_horizontal(came, a.facing, b.facing)
-        }
+        // Both axes are vertical, so the shortest way out is a level one.
+        fallback_horizontal(came, a.facing, b.facing)
     };
 
     let mut push_a = -normal * (depth * w_a);

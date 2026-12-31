@@ -2789,6 +2789,7 @@ fn load_fighter(
             },
             shape,
             view_height: bcs.view_height,
+            center_height: bcs.center_height,
             reach: bcs.reach,
             size_class: model.size,
             build: model.build,

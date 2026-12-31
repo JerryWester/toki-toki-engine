@@ -45,6 +45,8 @@ mod move_flags {
     pub const TURN: u32 = 0x20;
     /// Level the body out.
     pub const LEVEL: u32 = 0x80;
+    /// Leans into the movement, also a level body (`Mob +0x1ce8`).
+    pub const LEAN: u32 = 0x8000;
     /// Warps: offset along the line from the target to here.
     pub const WARP_LINE: u32 = 0x100;
     /// Warps: offset along the way the target moves.
@@ -103,6 +105,9 @@ pub(crate) const MAX_PITCH: f32 = 1.396_263_4;
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LockTarget {
     pub position: Vec3,
+    /// See [`Fighter::center_height`] and [`Fighter::view_height`].
+    pub center_height: f32,
+    pub view_height: f32,
     /// Its chest ([`Fighter::center`]).
     pub center: Vec3,
     /// Movement over the last tick.
@@ -126,11 +131,20 @@ pub struct LockTarget {
     pub is_fallen_ally: bool,
 }
 
+impl LockTarget {
+    /// See [`Fighter::middle`].
+    pub fn middle(&self) -> Vec3 {
+        self.position + Vec3::Y * (self.center_height - FIGHTER_HALF_HEIGHT)
+    }
+}
+
 impl From<Vec3> for LockTarget {
     /// A target standing still on the ground.
     fn from(position: Vec3) -> Self {
         Self {
             position,
+            center_height: FIGHTER_HALF_HEIGHT,
+            view_height: 1.0,
             center: position,
             velocity: Vec3::ZERO,
             move_velocity: Vec3::ZERO,
@@ -150,6 +164,8 @@ impl From<&Fighter> for LockTarget {
     fn from(f: &Fighter) -> Self {
         Self {
             position: f.position,
+            center_height: f.center_height,
+            view_height: f.view_height,
             center: f.center(),
             velocity: f.velocity * FIXED_DT,
             move_velocity: f.move_velocity,
@@ -169,6 +185,8 @@ impl Checksum for LockTarget {
     fn checksum(&self, h: &mut StateHasher) {
         let Self {
             position,
+            center_height,
+            view_height,
             center,
             velocity,
             move_velocity,
@@ -182,6 +200,8 @@ impl Checksum for LockTarget {
             is_fallen_ally,
         } = self;
         position.checksum(h);
+        center_height.checksum(h);
+        view_height.checksum(h);
         center.checksum(h);
         velocity.checksum(h);
         move_velocity.checksum(h);
@@ -335,7 +355,7 @@ impl BattleWorld {
         let from_feet = f.feet() - own;
         let to_bone = (self.lock_target_of(index).map(|t| &self.fighters[t]))
             .zip(slot(other))
-            .map_or(Vec3::ZERO, |(t, bone)| t.slot_world(bone).0 - t.position);
+            .map_or(Vec3::ZERO, |(t, bone)| t.slot_world(bone).0 - t.middle());
         if let Some(path) = &mut self.fighters[index].path {
             if path.time == 0.0 {
                 path.start_at(own, to_bone);
@@ -502,6 +522,14 @@ impl Fighter {
                             )
                         {
                             self.warp(item.flags, Vec3::from(item.vel));
+                        }
+                        if active(self, &item.hdr).is_some() && self.item_moves(item.flags) {
+                            let level = item.flags & move_flags::LEVEL != 0;
+                            self.level = level && item.flags & move_flags::LEAN == 0;
+                            // A path drops the item's movement, but not this.
+                            if level && self.path.is_some() {
+                                (self.pitch, self.pitch_to) = (0.0, 0.0);
+                            }
                         }
                     }
                 }
@@ -804,6 +832,19 @@ impl Fighter {
         }
     }
 
+    /// The way that an attack turns: from its own middle to the target's, or for a target of
+    /// another size to as high above its feet as the fighter is tall, 0.9 at most
+    /// (`MobTarget::GetFootPos`, 0x14010ea70).
+    fn to_tracked(&self) -> Option<Vec3> {
+        let t = self.target?;
+        let is_melee = (0x12c..=0x199).contains(&self.mob_action.action_id());
+        if !is_melee || t.view_height == self.view_height {
+            return self.to_target();
+        }
+        let up = self.view_height.clamp(0.0, 0.9) - FIGHTER_HALF_HEIGHT;
+        Some(t.position + Vec3::Y * up - self.middle())
+    }
+
     /// Type 0x05 (0x1400f6c80): turns an attack toward the lock-on target,
     /// or its back for a backhit. What the clip has turned already counts.
     fn run_tracking(&mut self, item: &BacTracking) {
@@ -813,7 +854,7 @@ impl Fighter {
         if self.target.is_some_and(|t| t.untracked) {
             return;
         }
-        let Some(d) = self.to_target() else { return };
+        let Some(d) = self.to_tracked() else { return };
         let has = |flag| item.flags & flag != 0;
         let blocked = if self.target_behind {
             !has(track_flags::FROM_BEHIND) && !self.began_from_jump()
@@ -823,14 +864,22 @@ impl Fighter {
         if blocked {
             return;
         }
-        // Right above or below the target (`MobAction::UpdateTracking`):
-        // avoid spinning yaw around the vertical gimbal axis.
-        let directly_vertical = d.y.abs() > 1.0 && flat(d).length_squared() < 1.0;
-        if item.flags & track_flags::NO_YAW == 0 && !directly_vertical {
+        // Right above or below the target (`MobAction::UpdateTracking`) it
+        // turns as if it were still where it last was not.
+        let (mut to_yaw, mut to_pitch) = (d, d);
+        if d.y.abs() > 1.0 && flat(d).length_squared() < 1.0 {
+            let goal = self.middle() + d;
+            let from = self.tracked_from.unwrap_or(self.position);
+            to_yaw = goal - from;
+            to_pitch = to_yaw - (self.middle() - self.position);
+        } else {
+            self.tracked_from = Some(self.position);
+        }
+        if item.flags & track_flags::NO_YAW == 0 {
             let to = if item.flags & track_flags::REVERSE_YAW != 0 {
-                -d
+                -to_yaw
             } else {
-                d
+                to_yaw
             };
             if flat(to).length_squared() > 1e-6 {
                 let mut turn = yaw_between(self.facing, to);
@@ -845,7 +894,7 @@ impl Fighter {
             }
         }
         if self.in_air() {
-            let mut to = pitch_of(d);
+            let mut to = pitch_of(to_pitch);
             if item.flags & track_flags::REVERSE_PITCH != 0 {
                 to = -to;
             }
@@ -894,7 +943,7 @@ impl Fighter {
         let start = if kind == PathKind::Fixed || item.flags & path_flags::FROM_FEET != 0 {
             self.position - Vec3::Y * FIGHTER_HALF_HEIGHT
         } else {
-            self.position
+            self.middle()
         } + self.warp_offset.unwrap_or_default();
         // One field: a speed, or a frame count kept as an integer.
         let (speed, frames) = if item.flags & path_flags::CONSTANT_SPEED != 0 {
@@ -918,17 +967,17 @@ impl Fighter {
             PathKind::Intercept => {
                 // Short of whatever is in the way. The target's ceiling only
                 // counts from the next tick on.
-                let end = t.position + velocity * lead.max(0.0);
+                let end = t.middle() + velocity * lead.max(0.0);
                 match terrain.and_then(|s| s.cast_body(start, end, self.body)) {
                     Some(share) => start + (end - start) * (share * 0.9),
                     None => end,
                 }
             }
-            PathKind::Follow | PathKind::Curve | PathKind::Fixed => t.position,
+            PathKind::Follow | PathKind::Curve | PathKind::Fixed => t.middle(),
         };
         if offset != Vec3::ZERO {
             let raw_way = if item.flags & path_flags::OFFSET_FROM_LINE != 0 {
-                t.position - self.position
+                t.middle() - self.middle()
             } else {
                 velocity
             };
@@ -966,7 +1015,7 @@ impl Fighter {
             start,
             end,
             control,
-            way: (t.position - start).normalize_or(self.facing),
+            way: (t.middle() - start).normalize_or(self.facing),
             velocity,
             target_changes: t.state_changes,
             time: 0.0,
@@ -1004,7 +1053,7 @@ impl Fighter {
                     path.end = path.follow_end(&t);
                 }
                 end = path.end;
-                end.y -= FIGHTER_HALF_HEIGHT;
+                end.y -= self.center_height;
                 path.control = (path.start + end) * 0.5;
             }
             PathKind::Intercept => {
@@ -1042,7 +1091,7 @@ impl Fighter {
             at((path.time / path.frames).min(1.0))
         } + path.shift;
         let delta = point + Vec3::Y * FIGHTER_HALF_HEIGHT - self.position;
-        let to_goal = t.position - (self.position + delta);
+        let to_goal = t.middle() - (self.middle() + delta);
         if path.flags & path_flags::FACE != 0 {
             self.face_dir(to_goal, false);
         }
@@ -1108,12 +1157,16 @@ impl Fighter {
         (now + speed(&self.base_stats()) * rate).max(0.0)
     }
 
+    /// Whether a movement item counts at all: some are only for the way up or down.
+    fn item_moves(&self, flags: u32) -> bool {
+        (flags & move_flags::ASCENDING == 0 || self.state.is_ascending())
+            && (flags & move_flags::DESCENDING == 0 || self.state.is_descending())
+    }
+
     /// `Mob::Move` for one item.
     fn movement_item(&mut self, step: &MovementStep) -> Vec3 {
         let flags = step.flags;
-        if (flags & move_flags::ASCENDING != 0 && !self.state.is_ascending())
-            || (flags & move_flags::DESCENDING != 0 && !self.state.is_descending())
-        {
+        if !self.item_moves(flags) {
             return Vec3::ZERO;
         }
         if flags & move_flags::LEVEL != 0 {
@@ -1172,7 +1225,7 @@ impl HomingPath {
 
     /// `Func0E8EC0` `case 1` (`Follow`): `goal + offset` in body-center space.
     fn follow_end(&self, t: &LockTarget) -> Vec3 {
-        let mut end = t.position;
+        let mut end = t.middle();
         if self.offset != Vec3::ZERO {
             let way = self.velocity.normalize_or_zero();
             end += if way == Vec3::ZERO {
@@ -1189,10 +1242,11 @@ impl HomingPath {
     /// Past the lead time the projection points back, as in the game.
     fn intercept_end(&self, t: &LockTarget) -> Vec3 {
         let mut step = self.velocity * (self.lead - self.time);
-        if t.position.y + step.y > t.ceiling && step.y != 0.0 {
-            step *= (t.ceiling - t.position.y) / step.y;
+        let goal = t.middle();
+        if goal.y + step.y > t.ceiling && step.y != 0.0 {
+            step *= (t.ceiling - goal.y) / step.y;
         }
-        let mut end = t.position + step;
+        let mut end = goal + step;
         if self.offset != Vec3::ZERO {
             let way = self.velocity.normalize_or_zero();
             let dir = if way == Vec3::ZERO || way.y.abs() > 0.95 {
@@ -1207,7 +1261,7 @@ impl HomingPath {
 
     /// `Func0E8EC0` `case 2` (`Curve`): `goal + offset` along `self.way`.
     fn curve_end(&self, t: &LockTarget) -> Vec3 {
-        let mut end = t.position;
+        let mut end = t.middle();
         if self.offset != Vec3::ZERO {
             let way = self.way.normalize_or_zero();
             let dir = if way == Vec3::ZERO || way.y.abs() > 0.95 {
@@ -1378,6 +1432,51 @@ mod tests {
             })
             .collect();
         assert_eq!(seen.iter().filter(|s| **s).count(), 3, "{seen:?}");
+    }
+
+    #[test]
+    fn a_level_item_keeps_the_body_upright_until_the_next_action() {
+        let level = |flags: u32| {
+            let mut f = attacker(vec![BacTypeItems::Movement(vec![BacMovement {
+                hdr: hdr(0, 3),
+                flags,
+                vel: [0.0; 3],
+                accel: [0.0; 3],
+            }])]);
+            let target = LockTarget::from(Vec3::new(0.0, FIGHTER_HALF_HEIGHT, 10.0));
+            for _ in 0..6 {
+                step(&mut f, target);
+            }
+            // As a path does.
+            f.set_pitch(-1.0, true);
+            f
+        };
+        assert_eq!(level(0).body_pitch(), -1.0);
+        assert_eq!(
+            level(move_flags::LEVEL | move_flags::LEAN).body_pitch(),
+            -1.0
+        );
+        let mut f = level(move_flags::LEVEL);
+        assert_eq!((f.pitch, f.body_pitch()), (-1.0, 0.0));
+        f.start_action(ACTION as i32);
+        assert!(!f.level);
+    }
+
+    #[test]
+    fn a_path_leads_the_middle_of_a_small_fighter_to_that_of_its_target() {
+        let mut f = attacker(vec![homing(0.5)]);
+        f.center_height = 0.5;
+        let mut target = LockTarget::from(Vec3::new(0.0, FIGHTER_HALF_HEIGHT + 3.0, 5.0));
+        target.center_height = 0.7;
+        for _ in 0..40 {
+            step(&mut f, target);
+        }
+        assert!(
+            (f.middle().y - target.middle().y).abs() < 0.01,
+            "{}",
+            f.middle()
+        );
+        assert!((f.feet().y - 3.2).abs() < 0.01, "{}", f.feet());
     }
 
     #[test]

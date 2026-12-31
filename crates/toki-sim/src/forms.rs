@@ -85,6 +85,7 @@ pub struct FormChara {
     pub shape: BodyShape,
     /// See the same fields of [`Fighter`].
     pub view_height: f32,
+    pub center_height: f32,
     pub reach: f32,
     pub size_class: usize,
     pub build: u8,
@@ -99,6 +100,7 @@ struct OwnBody {
     body: Body,
     shape: BodyShape,
     view_height: f32,
+    center_height: f32,
     reach: f32,
     size_class: usize,
     build: u8,
@@ -435,6 +437,7 @@ impl Fighter {
             body: self.body,
             shape: self.shape,
             view_height: self.view_height,
+            center_height: self.center_height,
             reach: self.reach,
             size_class: self.size_class,
             build: self.build,
@@ -455,6 +458,7 @@ impl Fighter {
             body: chara.body,
             shape: chara.shape,
             view_height: chara.view_height,
+            center_height: chara.center_height,
             reach: chara.reach,
             size_class: chara.size_class,
             build: chara.build,
@@ -468,6 +472,7 @@ impl Fighter {
         self.body = own.body;
         self.shape = own.shape;
         self.view_height = own.view_height;
+        self.center_height = own.center_height;
         self.reach = own.reach;
         self.size_class = own.size_class;
         self.build = own.build;
@@ -863,6 +868,7 @@ mod tests {
                 ..BodyShape::USUAL
             },
             view_height: 2.5,
+            center_height: 1.4,
             reach: 1.5,
             size_class: 5,
             build: 8,
