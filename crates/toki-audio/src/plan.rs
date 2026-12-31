@@ -59,6 +59,8 @@ pub struct BattleBanks {
     pub common: CommonBanks,
     pub stage: Option<Arc<Bank>>,
     pub music: Option<(Arc<Bank>, u32)>,
+    /// What [`crate::battle::BattleSound::set_lobby_music`] plays.
+    pub lobby_music: Option<(Arc<Bank>, u32)>,
     /// What the options play for the volume of the voices.
     pub voice_sample: Option<Arc<Bank>>,
     /// What characters say when they are chosen.
@@ -166,6 +168,7 @@ impl SoundPlan {
             },
             stage: get(&self.stage),
             music: music.map(|bank| (bank, self.music)),
+            lobby_music: None,
             voice_sample: None,
             select_voices: None,
             talks: None,

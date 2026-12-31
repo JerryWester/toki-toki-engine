@@ -53,6 +53,8 @@ mod target_pick;
 #[cfg(not(target_arch = "wasm32"))]
 mod user_files;
 mod watching;
+#[cfg(any(windows, test))]
+mod xinput;
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -969,7 +971,8 @@ impl App {
         }
     }
 
-    /// Shows the mode select over the loading screen, without music.
+    /// Shows the mode select over the loading screen. Only its online pages have
+    /// music.
     #[cfg(not(target_arch = "wasm32"))]
     fn open_modes(&mut self) {
         self.quick = None;
@@ -1385,6 +1388,14 @@ impl App {
         };
         let event = quick.update(self.online.as_mut());
         self.note_quick_match(event);
+    }
+
+    /// The online menus, the list of rooms and the rooms share their music. The
+    /// mode select keeps its page while a room is open.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn update_lobby_music(&mut self) {
+        let is_online = self.modes.as_ref().is_some_and(ModeMenu::is_online);
+        (self.sound.battle).set_lobby_music(self.is_choosing_mode && is_online);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -3603,6 +3614,8 @@ impl ApplicationHandler<AppEvent> for App {
                 self.open_menu_when_mouse_is_let_go();
                 #[cfg(not(target_arch = "wasm32"))]
                 self.update_quick_match();
+                #[cfg(not(target_arch = "wasm32"))]
+                self.update_lobby_music();
                 self.work_menu_with_pad(&pad, frame_dt, event_loop);
                 self.turn_preview(&pad, frame_dt);
                 if self.battle_ready {

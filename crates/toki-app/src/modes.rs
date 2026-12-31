@@ -717,6 +717,12 @@ impl ModeMenu {
         std::mem::take(&mut self.sounds)
     }
 
+    /// Whether the page is one of those for playing online.
+    pub fn is_online(&self) -> bool {
+        let is_online = |page| matches!(page, Page::Online | Page::QuestsOnline);
+        is_online(self.page) || self.before.iter().any(|(page, _)| is_online(*page))
+    }
+
     /// Whether keys write an address or a password.
     pub fn is_typing(&self) -> bool {
         self.is_typing
@@ -1577,6 +1583,22 @@ mod tests {
         tap(&mut menu, KeyCode::Escape);
         tap(&mut menu, KeyCode::KeyS);
         assert_eq!(tap(&mut menu, KeyCode::Enter), Some(Choice::QuickMatch));
+    }
+
+    #[test]
+    fn only_the_online_pages_have_music() {
+        assert!(!ModeMenu::new(Vec::new()).is_online());
+        assert!(!teams().is_online());
+        // Leaves the direct connection, the online battles and all battles.
+        let mut menu = direct();
+        for is_online in [true, true, false, false] {
+            assert_eq!(menu.is_online(), is_online, "{:?}", menu.page);
+            tap(&mut menu, KeyCode::Escape);
+        }
+        let mut menu = quests_online();
+        assert!(menu.is_online());
+        tap(&mut menu, KeyCode::Enter);
+        assert!(menu.is_online());
     }
 
     #[test]
