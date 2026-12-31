@@ -717,12 +717,14 @@ impl BattleWorld {
         *last
     }
 
-    /// `MobAction::vf05` for one fighter: this tick's attack volumes.
+    /// `MobAction::vf05` for one fighter: this tick's attack volumes. There are none during
+    /// hitstop (`Mob::vf69`, 0x1400d4be0), or a hit that leaves no invincible time would renew
+    /// its own hitstop for ever.
     fn attack_volumes(&mut self, owner: usize) -> Vec<AttackVolume> {
         let target = self.lock_target_of(owner);
         let mut out = Vec::new();
         let f = &self.fighters[owner];
-        if f.state.id.is_frozen() || f.damage.cancel_locked || f.is_away() {
+        if f.state.id.is_frozen() || f.damage.in_hitstop || f.damage.cancel_locked || f.is_away() {
             return out;
         }
         // The game does not switch back to the attacker's body for the items
@@ -1267,6 +1269,27 @@ pub(crate) mod tests {
         assert_eq!(hits(2, 0), usize::from(len as u16).div_ceil(2));
         assert_eq!(hits(100, 0), 1);
         assert_eq!(hits(2, item_flags::ONCE), 1);
+    }
+
+    /// The counter kick of Demon Flash Strike (2091) begins with such a hitbox.
+    #[test]
+    fn a_hit_without_invincible_time_does_not_stop_the_fight_for_ever() {
+        let mut set = set_with(|b| hitbox(b, 20).hitbox_flags = 0);
+        let mut bdm = BdmFile::clone(set.chara_bdm.as_ref().unwrap());
+        for sub in bdm.entries.iter_mut().flat_map(|e| &mut e.sub_entries) {
+            sub.damage_type = toki_formats::bdm::damage_type::NO_REACTION_1D;
+            sub.invincible_time = 0;
+            sub.remote_time = 5;
+            sub.hit_stop = 5;
+        }
+        set.chara_bdm = Some(bdm);
+        let mut w = duel(1.1, set);
+        w.fighters[0].enter_skill(20, &Default::default());
+        // It hits in each of its frames, with a pause after each.
+        let mut hits = hits_by_tick(&mut w);
+        hits.extend(hits_by_tick(&mut w).into_iter().map(|(t, h)| (t + 30, h)));
+        assert_eq!(hits.len(), usize::from(DEMO_HITBOX_FRAMES.1 as u16));
+        assert!(hits.windows(2).all(|h| h[1].0 - h[0].0 > 5), "{hits:?}");
     }
 
     #[test]
