@@ -10,14 +10,13 @@
 //! heavy, each in a copy of the battle, and goes on with whatever the
 //! character's commands answer. A string is over when neither does anything.
 
-use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::Path;
-use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use glam::Vec3;
@@ -156,7 +155,7 @@ struct Branch {
     /// The string ended and another one began.
     restarted: bool,
     /// The same battle once the last attack is over, if it was looked at.
-    ending: OnceCell<Rc<Branch>>,
+    ending: OnceLock<Arc<Branch>>,
     /// Every tick in words, if it was asked for.
     trace: Option<Vec<String>>,
 }
@@ -175,7 +174,7 @@ impl Branch {
             free: None,
             drops: Vec::new(),
             restarted: false,
-            ending: OnceCell::new(),
+            ending: OnceLock::new(),
             trace: None,
         }
     }
@@ -828,6 +827,75 @@ fn roster(path: &Path) -> Result<Vec<(Fighter, String)>, String> {
     Ok(all)
 }
 
+/// The verdict on every string, and the delays that go with it. `roll` starts
+/// over with other dice.
+fn judge(
+    played: &[Played],
+    start: &Branch,
+    roll: impl Fn(u32) -> Branch + Sync,
+) -> Vec<(&'static str, Vec<u32>)> {
+    let mut judged = Vec::new();
+    // Strings that fail, by the part of them up to the first miss.
+    let mut failed: Vec<(&[u32], Vec<usize>)> = Vec::new();
+    for (i, one) in played.iter().enumerate() {
+        let verdict = match (
+            one.end.faults().is_empty(),
+            one.delays.iter().any(|&d| d > 0),
+        ) {
+            (true, false) => "ok",
+            (true, true) => "timing",
+            _ => "FAIL",
+        };
+        judged.push((verdict, one.delays.clone()));
+        if verdict == "FAIL" {
+            let missed = one.end.attacks.iter().position(|a| a.hits() == 0);
+            let beginning = &one.presses[..missed.map_or(one.presses.len(), |at| at + 1)];
+            match failed.iter_mut().find(|(b, _)| *b == beginning) {
+                Some((_, strings)) => strings.push(i),
+                None => failed.push((beginning, vec![i])),
+            }
+        }
+    }
+    let search_one = |i: usize| {
+        let one = &played[i];
+        let missed = one.end.attacks.iter().position(|a| a.hits() == 0);
+        let retry = |start: &Branch, (before, mut tries): (usize, u32)| {
+            let kept = &one.delays[..missed.unwrap_or(0).saturating_sub(before)];
+            search(start, &one.presses, kept, &mut tries)
+        };
+        let timing = SEARCHES.iter().find_map(|&how| retry(start, how));
+        timing.map(|found| ("timing", found)).or_else(|| {
+            let mut rolls = REROLLS.iter().map(|&more| roll(more));
+            let found = rolls.find_map(|start| retry(&start, REROLL_SEARCH))?;
+            Some(("chance", found))
+        })
+    };
+    let next = AtomicUsize::new(0);
+    let found = Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for _ in 0..threads().min(failed.len()) {
+            scope.spawn(|| {
+                while let Some((_, strings)) = failed.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    // What no timing and no luck gets through once stops
+                    // every other string that begins the same.
+                    for &i in strings {
+                        let Some(way) = search_one(i) else { break };
+                        found.lock().expect("no panic").push((i, way));
+                    }
+                }
+            });
+        }
+    });
+    for (i, way) in found.into_inner().expect("no panic") {
+        judged[i] = way;
+    }
+    judged
+}
+
+fn threads() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get())
+}
+
 /// The lines for one character.
 fn sweep(
     loader: &Loader,
@@ -891,33 +959,8 @@ fn sweep(
                 }
                 continue;
             }
-            // The beginnings that no timing and no luck gets through.
-            let mut hopeless = HashSet::new();
-            for one in &played {
-                let faults = one.end.faults();
-                let mut delays = one.delays.clone();
-                let mut verdict = match (faults.is_empty(), delays.iter().any(|&d| d > 0)) {
-                    (true, false) => "ok",
-                    (true, true) => "timing",
-                    _ => "FAIL",
-                };
-                let missed = one.end.attacks.iter().position(|a| a.hits() == 0);
-                let retry = |start: &Branch, (before, mut tries): (usize, u32)| {
-                    let kept = &one.delays[..missed.unwrap_or(0).saturating_sub(before)];
-                    search(start, &one.presses, kept, &mut tries)
-                };
-                let beginning = &one.presses[..missed.map_or(one.presses.len(), |at| at + 1)];
-                if verdict == "FAIL" && !hopeless.contains(beginning) {
-                    let mut rolls = REROLLS.iter().map(|&more| begin(from, seed + more));
-                    if let Some(found) = SEARCHES.iter().find_map(|&how| retry(&start, how)) {
-                        (delays, verdict) = (found, "timing");
-                    } else if let Some(found) = rolls.find_map(|start| retry(&start, REROLL_SEARCH))
-                    {
-                        (delays, verdict) = (found, "chance");
-                    } else {
-                        hopeless.insert(beginning);
-                    }
-                }
+            let judged = judge(&played, &start, |more| begin(from, seed + more));
+            for (one, (verdict, delays)) in played.iter().zip(judged) {
                 let delays: Vec<_> = delays.iter().map(u32::to_string).collect();
                 let row = [
                     who.code.clone(),
@@ -926,7 +969,7 @@ fn sweep(
                     seed.to_string(),
                     one.end.name(),
                     verdict.to_owned(),
-                    faults.join("; "),
+                    one.end.faults().join("; "),
                     delays.join(","),
                     one.end.counts(),
                     one.refused.join(" "),
@@ -987,9 +1030,8 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), Error> {
     file.write_all(head.as_bytes())?;
     let file = Mutex::new(file);
     let next = AtomicUsize::new(0);
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
     std::thread::scope(|scope| {
-        for _ in 0..threads {
+        for _ in 0..threads() {
             scope.spawn(|| {
                 while let Some(one) = who.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let lines = sweep(&loader, &arenas, one, distance, &seeds, trace.as_deref());

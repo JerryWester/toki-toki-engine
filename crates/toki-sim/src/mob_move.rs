@@ -101,6 +101,19 @@ const LEAN_RATE: f32 = 0.25;
 /// `g_mob_pitch_max` (`0x141487c80`): 80 degrees in radians (`Mob::SetPitch`).
 pub(crate) const MAX_PITCH: f32 = 1.396_263_4;
 
+/// How far to turn toward something `angle` away. A rate above 1 is no mistake:
+/// it throws the body past its goal, further each frame, until the target is
+/// behind it, where most attacks stop turning. Jaco's 335 kicks backwards that
+/// way. The game keeps angles in steps of 1/65536 of a turn, so one that is
+/// exactly right stays so.
+fn past_goal(angle: f32, rate: f32) -> f32 {
+    const STEPS: f32 = 65536.0 / std::f32::consts::TAU;
+    if rate <= 1.0 {
+        return angle * rate.max(0.0);
+    }
+    (angle * STEPS).round() / STEPS * rate
+}
+
 /// What a fighter knows about its lock-on target this tick (`Mob +0x2020`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LockTarget {
@@ -888,7 +901,7 @@ impl Fighter {
                     let (s, c) = math::sin_cos(turn - clip);
                     turn = math::atan2(s, c);
                 }
-                turn *= item.rate.clamp(0.0, 1.0);
+                turn = past_goal(turn, item.rate);
                 self.facing = rotate_y(self.facing, turn).normalize_or(self.facing);
                 self.turn = 0.0;
             }
@@ -898,10 +911,7 @@ impl Fighter {
             if item.flags & track_flags::REVERSE_PITCH != 0 {
                 to = -to;
             }
-            self.set_pitch(
-                self.pitch + (to - self.pitch) * item.rate.clamp(0.0, 1.0),
-                false,
-            );
+            self.set_pitch(self.pitch + past_goal(to - self.pitch, item.rate), false);
         }
     }
 
@@ -1653,9 +1663,13 @@ mod tests {
 
     /// Runs a tracking item for ten ticks on a fighter facing +Z.
     fn tracked(flags: u8, target: Vec3) -> Vec3 {
+        tracked_at(1.0, flags, target)
+    }
+
+    fn tracked_at(rate: f32, flags: u8, target: Vec3) -> Vec3 {
         let mut f = attacker(vec![BacTypeItems::Tracking(vec![BacTracking {
             hdr: hdr(0, 10),
-            rate: 1.0,
+            rate,
             mode: 0,
             flags,
             pad0e: 0,
@@ -1683,6 +1697,15 @@ mod tests {
         let backhit = 0x3c;
         assert!(same(tracked(backhit, behind), -to(behind)));
         assert_eq!(tracked(backhit, ahead), Vec3::Z);
+    }
+
+    #[test]
+    fn a_rate_over_one_turns_the_back_to_a_target_that_is_off_centre() {
+        let feet = Vec3::Y * FIGHTER_HALF_HEIGHT;
+        let ahead = feet + Vec3::new(0.0, 0.0, 3.0);
+        assert_eq!(tracked_at(5.0, 0, ahead), Vec3::Z);
+        let aside = feet + Vec3::new(0.1, 0.0, 3.0);
+        assert!(tracked_at(5.0, 0, aside).dot(flat(aside).normalize()) < -0.2);
     }
 
     #[test]
