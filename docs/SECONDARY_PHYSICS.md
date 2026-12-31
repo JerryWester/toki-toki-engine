@@ -2,7 +2,9 @@
 
 How the game moves hair, belts, skirts and capes, what is known about its
 `.scd` files, and what is still missing. The files are read
-(`crates/toki-formats/src/scd.rs`), but nothing moves yet. Findings come from
+(`crates/toki-formats/src/scd.rs`), and a first port with Rapier
+(`crates/toki-render/src/secondary.rs`) moves Goku's belt and hair. All other
+parts still hang as the animation has them. Findings come from
 `DBXV2.exe` (Steam v1.27.00), every `.scd` file in `data.cpk`, and the decomp,
 which has the loader, the physics model and the joints (written, not all
 byte-exact).
@@ -78,6 +80,58 @@ the physics model at `0x1403553c0`, which does this: [exe]
 4. If a reset was asked for (`SetPhysicsRate`), it skips all this and runs
    `0x140354e20` instead. The lobby code does this on teleports.
 
+The world is stepped once a frame (`HavokWorld::Step`). [decomp]
+
+## Places, angles and layers
+
+- Gravity is -9.8, at `+0x18` of the settings in a stage's `#FMP` header. The
+  same table that says which attacks meet which bodies has the layers of the
+  parts, too: 16 meets only 18; 18 meets 16 and 19; 19 meets 18 and 19; 25
+  meets nothing. None of them meets the stage. 14 stages were read, and all say
+  the same. Goku's belt has 16 and 25, so it swings through his legs. [data]
+- The points of a joint are in the space of the body's shape, not of its bone.
+  Read that way, the two points of a joint fall together at rest (0.14 mm apart
+  in the middle, 31 mm otherwise). [data]
+- A shape turns about x, then y, then z. [data]
+- A joint's angle is that of its first body as seen from the second. Read that
+  way, the limits of Goku's belt (-15 to 60 degrees) let it swing away from the
+  body; the other way they would let it swing into it. [guess]
+- Which way round the plane limits of a ragdoll joint count is open, but those
+  that this can be told from are the same on both sides. [guess]
+
+## The port with Rapier
+
+`secondary.rs` follows `CharaAttachPhysics` in the decomp for the drag, the
+motion that the bodies get from the model, and how a body turns its bone. Rapier
+solves the joints and moves the bodies, one update for each of the battle, 60 a
+second. After a rollback it waits until the battle is past where it was.
+
+`TOKI_CLOTH=all` has all parts swing, to try them, and `TOKI_CLOTH=0` none.
+
+What differs from the game or is not known:
+
+- How stiff the joints are and how fast they settle is up to Rapier. The fields
+  for that (`stabilization`, `limit_strength`) and the time factor of some bodies
+  are not used.
+- A ragdoll joint's cone is a pyramid here, since Rapier has no cone.
+- Springs count the speed after the update, or strong ones would shake.
+- The bodies start anew if the model moves more than 3 m in an update, or after
+  more than 10 updates at once. The game does it when it is told to.
+- Wind is left out. No caller of it was found in the battle code.
+- Nothing swings where time does not pass in the battle's updates, such as in
+  the character select.
+
+Checked with every file that has a skeleton beside it (269 parts), standing,
+running, dashing and turning around in the pose of the skeleton
+(`parts_of_the_game_come_to_rest` in `secondary.rs`): none goes wrong. 47 do not
+come fully to rest: most shake by about a degree an update, the worst
+(`GHS_010_obi`) by 23. Goku's belt and hair shake by less than a third of a
+degree. An update took about 0.05 ms for each part, 0.15 ms at most, on Jerry's
+PC. None of it was compared with footage of the game.
+
+Rapier makes the web version's `.wasm` 2.1 MB larger (7.6 to 9.7 MB), or 0.7 MB
+when compressed (2.1 to 2.8 MB), before `wasm-opt`.
+
 ## Code map
 
 | Address | What |
@@ -95,27 +149,24 @@ In the decomp, all of these are written: `CharaAttach`, `CharaAttachPhysics` (th
 physics model), `CharaAttachPhysicsFile` (the loader) and the `Secondary*`
 classes. `HavokWorld` is written in part.
 
-In this engine, `bcs.rs` reads each part's `.scd` name, `scd.rs` reads the file
-and `chara.rs` merges the bones at rest. Nothing loads the file for a battle.
-The simulation would hook into `update_pose` in `crates/toki-render/src/chara.rs`.
+In this engine, `bcs.rs` reads each part's `.scd` name, `scd.rs` reads the file,
+`chara.rs` in `toki-formats` merges the bones and loads the file, and
+`update_pose` in `crates/toki-render/src/chara.rs` runs the simulation.
 
 ## Unknowns
 
-- Gravity, time step and solver settings (`HavokWorld` in the decomp, not read for
-  this yet).
-- Which collision layers touch each other, and whether parts hit the body,
-  the stage or the other fighter.
+- The solver settings of the attachments, and how stiff the game's joints look.
 - The fields that `ScdFile.h` still calls `unknown`, and shape 3.
 
 ## Suggested order
 
 1. Done: the `.scd` reader and `toki-cpk scd`.
-2. Read gravity, time step and the layer table from the decomp's `HavokWorld`.
-3. Simulate Goku's belt and hair (`GOK_000_obi.scd`, `GOK_000_hair.scd`).
-   An existing library such as Rapier should save writing a solver; nobody has
-   tried it here or measured what it adds to the web build.
-4. Add body collision, wind and resets on teleports, then compare capes, coats
-   and skirts with footage of the game.
+2. Done: gravity, time step and the layer table.
+3. Done, not compared with footage: Goku's belt and hair (`GOK_000_obi.scd`,
+   `GOK_000_hair.scd`).
+4. Find out why 47 parts do not come to rest.
+5. Look at other hair and belts, then skirts, capes and coats, and compare them
+   with footage. Add each to `TRIED` in `secondary.rs`, or drop that list.
 
 This is visual only: keep it out of `toki-sim` and the rollback state.
 

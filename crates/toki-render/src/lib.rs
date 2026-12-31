@@ -40,6 +40,7 @@ pub mod scene_depth;
 pub mod scouter;
 pub mod screen_effect;
 pub mod screen_reflection;
+mod secondary;
 pub mod select;
 pub mod shadow;
 pub mod skill_palette;
@@ -1196,6 +1197,7 @@ impl Renderer {
                         }
                         _ => anim_frame,
                     };
+                    chara.set_tick(world.tick);
                     let model = chara.update_pose(
                         &self.queue,
                         stand,

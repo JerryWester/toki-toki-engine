@@ -44,6 +44,7 @@ pub(crate) fn shader_draws(
 
 use crate::camera::{SceneTargets, SceneView};
 use crate::lighting::{CharaDynToonLight, KeyLight};
+use crate::secondary::{self, Secondary};
 use crate::shadow::ShadowMap;
 use crate::stage::address_mode;
 use crate::sub_buffer::CharaSubBufferParams;
@@ -470,6 +471,9 @@ pub struct CharaGpu {
     shared_cbuffers: SharedCbuffers,
     model: Mat4,
     skin: Vec<Mat4>,
+    /// Hair, belts and the like, and the battle's update that they are drawn at.
+    swinging: Vec<Secondary>,
+    tick: Option<u64>,
     /// The other looks of the character, by the part set of a transformation
     /// or `None` for the costume.
     wardrobe: Vec<(Option<u32>, CharaGpu)>,
@@ -883,6 +887,11 @@ impl CharaGpu {
             shared_cbuffers,
             model: Mat4::IDENTITY,
             skin: Vec::new(),
+            swinging: (asset.swinging.iter())
+                .filter(|part| secondary::is_on(&part.name))
+                .filter_map(|part| Secondary::new(&part.scd, &asset.skeleton, &part.bone))
+                .collect(),
+            tick: None,
             wardrobe,
             worn: None,
             others,
@@ -1164,6 +1173,9 @@ impl CharaGpu {
     /// `stand` puts the body in the world; `pitch` tilts it about its pelvis
     /// (`Chara::vf03`, 0x1402861b0), and `bend` turns the chest on top of the
     /// clip (`MobAction::chest_bend`). Returns the first two together.
+    ///
+    /// Hair and cloth hang still unless [`Self::set_tick`] says how much time
+    /// has gone by.
     pub fn update_pose(
         &mut self,
         queue: &wgpu::Queue,
@@ -1173,7 +1185,9 @@ impl CharaGpu {
         frame: f32,
     ) -> Mat4 {
         let chest = self.skeleton.find_bone_index(CHEST_BONE);
-        let skin = if let Some((ean, seq)) = self.banks.bank(self.active_bank, self.use_borrowed) {
+        let mut skin = if let Some((ean, seq)) =
+            self.banks.bank(self.active_bank, self.use_borrowed)
+        {
             seq.set_frame(frame);
             if seq.calculate(ean) {
                 if self.action_clip.is_some()
@@ -1271,6 +1285,18 @@ impl CharaGpu {
             * Mat4::from_translation(middle)
             * Mat4::from_rotation_x(pitch)
             * Mat4::from_translation(-middle);
+        if let Some(tick) = self.tick.filter(|_| !self.swinging.is_empty()) {
+            let mut globals: Vec<Mat4> = (skin.iter().zip(&self.bind_world))
+                .map(|(skin, bind)| *skin * *bind)
+                .collect();
+            for part in &mut self.swinging {
+                part.run_to(tick, model, &globals);
+                part.apply(&mut globals);
+            }
+            for ((skin, global), inv_bind) in skin.iter_mut().zip(&globals).zip(&self.inv_bind) {
+                *skin = *global * *inv_bind;
+            }
+        }
         let identity = Mat4::IDENTITY.to_cols_array_2d();
         let mut pose = PoseUniform {
             model: model.to_cols_array_2d(),
@@ -1284,6 +1310,11 @@ impl CharaGpu {
         self.skin = skin;
         self.update_eyes();
         model
+    }
+
+    /// The update (of 60 a second) that the next pose is for.
+    pub fn set_tick(&mut self, tick: u64) {
+        self.tick = Some(tick);
     }
 
     /// The clips of the face that a voice moves the mouth with, each with its

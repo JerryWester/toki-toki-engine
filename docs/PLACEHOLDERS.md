@@ -531,8 +531,9 @@ nobody has compared the result with the running game yet.
   - Scouter overlays (part flags `0x8`-`0x40`, `0x200`): the scouters ship without a toon ramp and render with the white fallback.
   - Whether hiding a slot also hides its physics parts is unverified; they stay visible.
 
-### 4.3 Secondary Physics (`.scd`, `.fpf`) — Not Implemented
-- `SCD_*` bones (hair strands, Goku's obi, Vegeta's armor skirt, capes) are merged into the skeleton at their rest transforms (`compute_scd_bind_offset`) but do not move yet. The `.scd` files are read (`crates/toki-formats/src/scd.rs`), and nothing simulates them. What is known about them: [SECONDARY_PHYSICS.md](SECONDARY_PHYSICS.md). The decomp now covers the loader and the per-frame update.
+### 4.3 Secondary Physics (`.scd`, `.fpf`) — Started
+- **Goku's belt and hair** (`GOK_000_obi`, `GOK_000_hair`) swing in battles (`crates/toki-render/src/secondary.rs`), with Rapier in place of Havok. The rules around it are those of `CharaAttachPhysics` in the decomp. Not compared with footage. What differs from the game or is a guess: [SECONDARY_PHYSICS.md](SECONDARY_PHYSICS.md).
+- **All other `SCD_*` bones** (hair, belts, skirts, capes) hang at rest (`compute_scd_bind_offset`). `TOKI_CLOTH=all` has them swing too, untested but for stability: 47 of 269 parts do not come fully to rest. `TOKI_CLOTH=0` turns all of it off.
 - `.fpf` (`FpfFile`, `FpfOperator`) is not parsed yet. It holds whole-body poses and eye values, not physics.
 
 ### 4.4 Created Characters (`crates/toki-formats/src/{avatar,excac,costume_item,portrait}.rs`, `crates/toki-app/src/{creator,characters,catalog}.rs`) — Mostly Ported

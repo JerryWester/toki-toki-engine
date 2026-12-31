@@ -25,6 +25,7 @@ use crate::ean::{Ean, EanClip, SharedEans};
 use crate::emb::{Emb, Emm};
 use crate::emd::{Emd, TextureAddress};
 use crate::esk::Esk;
+use crate::scd::Scd;
 use crate::skill::{
     AWOKEN_SLOT, CustomSkillFile, FormCharaRef, FormSkillSet, OtherSkills, SkillAsset,
     SkillChanges, SkillDef, SkillNames, SkillOwner, is_created, skill_changes,
@@ -62,6 +63,8 @@ pub struct CharaPartDef {
     pub dyt_index: usize,
     /// Own skeleton of a physics part.
     pub scd_esk: Option<String>,
+    /// How a physics part swings.
+    pub scd: Option<String>,
     /// Body bone a physics part hangs from.
     pub bone: Option<String>,
     /// Slots ([`PartType::mask`]) that hide this slot's `hide_` meshes.
@@ -491,6 +494,7 @@ impl CharaDef {
                 p.emb.as_ref(),
                 p.dyt_emb.as_ref(),
                 p.scd_esk.as_ref(),
+                p.scd.as_ref(),
             ]
             .into_iter()
             .flatten()
@@ -609,6 +613,10 @@ fn resolve_part_set(set: &PartSet, bcs: &Bcs, exists: &dyn Fn(&str) -> bool) -> 
             if let Some(mut def) = own.mesh_def(slot, x.texture, hidden_by, exists) {
                 def.scd_esk = Some(format!("{}.esk", own.emd.as_deref().unwrap_or_default()))
                     .filter(|p| exists(p));
+                let scd = x.scd.as_deref();
+                def.scd = scd
+                    .map(|f| format!("{}.scd", chara_file(&x.code, f)))
+                    .filter(|p| exists(p));
                 def.bone = x.bone.clone();
                 def.tints = tints.clone();
                 out.push(def);
@@ -689,6 +697,7 @@ impl PartStems {
             dyt_emb: file(&self.dyt, "dyt.emb"),
             dyt_index: usize::try_from(texture).unwrap_or(0),
             scd_esk: None,
+            scd: None,
             bone: None,
             hidden_by,
             form_dyt: None,
@@ -838,6 +847,16 @@ pub struct CharaTexture {
     pub tables: Vec<Option<DdsImage>>,
 }
 
+/// A part with bodies that move its bones.
+#[derive(Debug, Clone)]
+pub struct SwingingPart {
+    /// [`CharaPartDef::name`].
+    pub name: String,
+    /// The bone that it hangs from.
+    pub bone: String,
+    pub scd: Scd,
+}
+
 /// A fully assembled skinned character ready for GPU upload and pose evaluation.
 #[derive(Debug, Clone)]
 pub struct CharaAsset {
@@ -857,6 +876,8 @@ pub struct CharaAsset {
     pub inv_bind: Vec<Mat4>,
     /// How much larger or smaller than usual its bones are, by their index.
     pub bone_scales: Vec<(usize, [f32; 3])>,
+    /// The parts that swing, such as hair and belts.
+    pub swinging: Vec<SwingingPart>,
     /// Full character `#EAN` animation bank (all clips indexed by BAC `ean_index`).
     pub ean: Option<Arc<Ean>>,
     /// Parsed `{code}_PLAYER.bcm` command tree.
@@ -1057,6 +1078,7 @@ pub fn build_character_sharing<'a>(
     // Where the root of each attached part goes: the body bone it hangs from, and the
     // offset for vertices that follow it.
     let mut part_roots: HashMap<String, (u32, Mat4)> = HashMap::new();
+    let mut swinging = Vec::new();
     for part in &def.parts {
         if let Some(scd_path) = &part.scd_esk
             && let Some(bytes) = files(scd_path)
@@ -1084,6 +1106,18 @@ pub fn build_character_sharing<'a>(
                     );
                     part_offsets.insert(part.name.clone(), offset);
                     skeleton.merge(&scd_esk);
+                    if let (Some(path), Some(bone)) = (&part.scd, &part.bone)
+                        && let Some(bytes) = files(path)
+                    {
+                        match Scd::parse(bytes) {
+                            Ok(scd) => swinging.push(SwingingPart {
+                                name: part.name.clone(),
+                                bone: bone.clone(),
+                                scd,
+                            }),
+                            Err(err) => warnings.push(format!("{path}: {err}")),
+                        }
+                    }
                 }
                 Err(err) => warnings.push(format!("{scd_path}: {err}")),
             }
@@ -1422,6 +1456,7 @@ pub fn build_character_sharing<'a>(
 
     let mut asset = CharaAsset {
         bone_scales,
+        swinging,
         forms: Vec::new(),
         quest_forms: def.quest_forms.clone(),
         form_charas: Vec::new(),
