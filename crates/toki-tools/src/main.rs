@@ -693,8 +693,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .map(|e| format!("{}:{}:{}", e.bank, e.package_id, e.effect_id))
                         .collect();
                     println!(
-                        "{:>5}.{k} type={:#04x} added_damage={} push={}/{} launch={:?} accel_y={} invincible={} status={:#x} flags={:#010x} vfx=[{}]",
+                        "{:>5}.{k} stops={}/{} slow={}@{}/{}@{} type={:#04x} added_damage={} push={}/{} launch={:?} accel_y={} invincible={} status={:#x} flags={:#010x} vfx=[{}]",
                         e.id,
+                        s.hit_stop,
+                        s.remote_time,
+                        s.attacker_slow_frames(),
+                        s.attacker_slow_rate(),
+                        s.victim_slow_frames(),
+                        s.victim_slow_rate(),
                         s.damage_type,
                         s.damage_amount,
                         s.push_speed,
@@ -2030,7 +2036,8 @@ gives the step's buttons to the target, \"both\" to both, \"full\" fills the ki 
 \"away\" turns the back to the target. A negative distance puts the target\nin the air, 0 leaves it out. TOKI_NO_TURN_AROUND=1 and TOKI_KEEP_STRAFING=1 apply.
 The camera looks straight at the target; with TOKI_MOVES_CAMERA=1 the stick goes by the battle
 camera instead, whose direction is printed after \"camera\", and the movement's on the screen after
-\"way\". TOKI_MOVES_EVERY_TICK=1 prints every tick, and
+\"way\". TOKI_MOVES_EVERY_TICK=1 prints every tick,
+TOKI_MOVES_STOPS=1 the hitstop, armour and hits of both fighters in each, and
 TOKI_SUPERS=204,1240 gives both fighters these supers, and TOKI_AWOKEN=20 this awoken skill.
 TOKI_SUPER_SOUL=10 gives the first one this Super Soul, and prints its starts and each hit.
 TOKI_HEALTH=20 starts it with 20% of its health. Codes of races, such as NMC, have the trait of theirs.
@@ -3133,6 +3140,23 @@ fn report_moves(
                         yaw.to_degrees(),
                         turn.0.atan2(turn.1).to_degrees()
                     );
+                }
+            }
+            if std::env::var_os("TOKI_MOVES_STOPS").is_some() {
+                for (i, f) in world.fighters.iter().enumerate() {
+                    println!(
+                        "  {:4} [{i}] act {} frame {:.2} stop {} rate {} armour {:?} state {:?}",
+                        world.tick,
+                        f.mob_action.action_id(),
+                        f.mob_action.frame() as f32 / 65536.0,
+                        f.damage.hitstop_frames,
+                        f.damage.speed(),
+                        f.armor(),
+                        f.state.id,
+                    );
+                }
+                for h in &world.resolved_hits {
+                    println!("  {:4} {h:?}", world.tick);
                 }
             }
             print_shots(&world, start);
