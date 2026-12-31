@@ -129,7 +129,8 @@ Small and independent of each other. Details in `PLACEHOLDERS.md` 1.1, 1.2 and 4
 
 ### 2E. Secondary physics
 - `.scd` hair, belts, skirts and capes. Drawing only, so it need not be
-  deterministic. Layout and build order:
+  deterministic. The files are read (`toki-formats/src/scd.rs`); the simulation is
+  next. Findings and build order:
   [SECONDARY_PHYSICS.md](SECONDARY_PHYSICS.md).
 - **Done when** Goku's belt and hair move like the game's.
 

@@ -532,7 +532,7 @@ nobody has compared the result with the running game yet.
   - Whether hiding a slot also hides its physics parts is unverified; they stay visible.
 
 ### 4.3 Secondary Physics (`.scd`, `.fpf`) — Not Implemented
-- `SCD_*` bones (hair strands, Goku's obi, Vegeta's armor skirt, capes) are merged into the skeleton at their rest transforms (`compute_scd_bind_offset`) but do not simulate dynamic cloth/hair physics from `.scd` files yet. What is known about them: [SECONDARY_PHYSICS.md](SECONDARY_PHYSICS.md). The decomp now covers the loader and the per-frame update.
+- `SCD_*` bones (hair strands, Goku's obi, Vegeta's armor skirt, capes) are merged into the skeleton at their rest transforms (`compute_scd_bind_offset`) but do not move yet. The `.scd` files are read (`crates/toki-formats/src/scd.rs`), and nothing simulates them. What is known about them: [SECONDARY_PHYSICS.md](SECONDARY_PHYSICS.md). The decomp now covers the loader and the per-frame update.
 - `.fpf` (`FpfFile`, `FpfOperator`) is not parsed yet. It holds whole-body poses and eye values, not physics.
 
 ### 4.4 Created Characters (`crates/toki-formats/src/{avatar,excac,costume_item,portrait}.rs`, `crates/toki-app/src/{creator,characters,catalog}.rs`) — Mostly Ported
