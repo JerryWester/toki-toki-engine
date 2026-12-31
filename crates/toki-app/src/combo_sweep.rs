@@ -73,6 +73,14 @@ const MOST_ATTACKS: usize = 24;
 const DELAYS: [u32; 9] = [2, 4, 6, 8, 12, 16, 20, 26, 34];
 /// Battles that the search for a timing that works may try.
 const MOST_TRIES: u32 = 200;
+/// The same for each other roll of the dice.
+const MOST_REROLL_TRIES: u32 = 40;
+const BUTTONS: [u32; 2] = [buttons::LIGHT, buttons::HEAVY];
+/// Where the fighters start instead when the first attack does not reach.
+const NEARER: [f32; 2] = [2.0, 1.0];
+/// Added to the seed for other rolls of the dice, for strings that fail: how the target
+/// staggers is a matter of chance, and so is how far it goes.
+const REROLLS: [u32; 5] = [101, 102, 103, 104, 105];
 /// How many attacks before the one that misses it may delay as well.
 const ATTACKS_BEFORE: usize = 2;
 
@@ -571,13 +579,19 @@ struct Played {
     refused: Vec<String>,
 }
 
-/// Every string that goes on from `at`.
-fn explore(at: &Branch, presses: &mut Vec<u32>, delays: &mut Vec<u32>, out: &mut Vec<Played>) {
+/// Every string that goes on from `at` with one of these buttons.
+fn explore(
+    at: &Branch,
+    next: &[u32],
+    presses: &mut Vec<u32>,
+    delays: &mut Vec<u32>,
+    out: &mut Vec<Played>,
+) {
     let mut refused = Vec::new();
     let mut goes_on = false;
     // After an attack that misses at any time, no later press can help.
     let is_broken = !presses.is_empty() && !at.is_clean();
-    for button in [buttons::LIGHT, buttons::HEAVY] {
+    for &button in next {
         let Some((mut next, earliest)) = at.go_on(button) else {
             if !presses.is_empty() {
                 refused.extend(at.refused(button));
@@ -602,7 +616,7 @@ fn explore(at: &Branch, presses: &mut Vec<u32>, delays: &mut Vec<u32>, out: &mut
         }
         presses.push(button);
         delays.push(delay);
-        explore(&next, presses, delays, out);
+        explore(&next, &BUTTONS, presses, delays, out);
         presses.pop();
         delays.pop();
     }
@@ -809,33 +823,58 @@ fn sweep(
     loader.set_up(&mut worlds.iter_mut().collect::<Vec<_>>(), USER, who)?;
     let mut lines = String::new();
     for (arena, mut world) in arenas.iter().zip(worlds) {
-        place(&mut world, distance);
         for f in &mut world.fighters {
             f.set_controls(Arc::new(PadLayout::passthrough()), FlickAssist::Original);
         }
         // The defaults of training mode: the opponent stands, and always
         // recovers from being knocked down.
         world.set_training(TrainingSettings::default());
-        for &seed in seeds {
+        let begin = |distance: f32, seed: u32| {
             let mut world = world.clone();
+            place(&mut world, distance);
             world.reseed(seed);
+            for f in &mut world.fighters {
+                f.damage.rng.set_seed(seed.wrapping_mul(0x9e37_79b9) ^ f.id);
+            }
             let mut start = Branch::new(world);
             for _ in 0..SETTLE {
                 start.tick(0);
             }
+            start
+        };
+        for (&seed, button) in seeds.iter().flat_map(|s| BUTTONS.map(|b| (s, b))) {
+            let nearer = NEARER.into_iter().filter(|&d| d < distance);
+            let mut starts = [distance]
+                .into_iter()
+                .chain(nearer)
+                .map(|d| (d, begin(d, seed)));
+            let Some(usual) = starts.next() else { continue };
+            let reaches = |start: &Branch| {
+                (start.go_on(button)).is_none_or(|(mut next, _)| next.arrive() && next.is_clean())
+            };
+            let near = (!reaches(&usual.1)).then(|| starts.find(|(_, start)| reaches(start)));
+            let (from, start) = near.flatten().unwrap_or(usual);
             let mut played = Vec::new();
-            explore(&start, &mut Vec::new(), &mut Vec::new(), &mut played);
+            explore(
+                &start,
+                &[button],
+                &mut Vec::new(),
+                &mut Vec::new(),
+                &mut played,
+            );
             if let Some(wanted) = trace {
                 for one in played.iter().filter(|p| p.end.name() == wanted) {
                     let mut start = start.clone();
                     start.trace = Some(Vec::new());
                     let end = play(&start, &one.presses, &one.delays);
                     let ticks = end.and_then(|end| end.trace).unwrap_or_default();
-                    println!("{name}, {}, {wanted}", arena.code);
+                    println!("{name}, {}, {wanted}, from {from} m", arena.code);
                     println!("{}", ticks.join("\n"));
                 }
                 continue;
             }
+            // The beginnings that no timing and no luck gets through.
+            let mut hopeless = HashSet::new();
             for one in &played {
                 let faults = one.end.faults();
                 let mut delays = one.delays.clone();
@@ -846,11 +885,20 @@ fn sweep(
                 };
                 let missed = one.end.attacks.iter().position(|a| a.hits() == 0);
                 let kept = &one.delays[..missed.unwrap_or(0).saturating_sub(ATTACKS_BEFORE)];
-                if verdict == "FAIL"
-                    && let Some(found) = search(&start, &one.presses, kept, &mut MOST_TRIES.clone())
-                {
-                    delays = found;
-                    verdict = "timing";
+                let retry =
+                    |start: &Branch, mut tries: u32| search(start, &one.presses, kept, &mut tries);
+                let beginning = &one.presses[..missed.map_or(one.presses.len(), |at| at + 1)];
+                if verdict == "FAIL" && !hopeless.contains(beginning) {
+                    let mut rolls = REROLLS.iter().map(|&more| begin(from, seed + more));
+                    if let Some(found) = retry(&start, MOST_TRIES) {
+                        (delays, verdict) = (found, "timing");
+                    } else if let Some(found) =
+                        rolls.find_map(|start| retry(&start, MOST_REROLL_TRIES))
+                    {
+                        (delays, verdict) = (found, "chance");
+                    } else {
+                        hopeless.insert(beginning);
+                    }
                 }
                 let delays: Vec<_> = delays.iter().map(u32::to_string).collect();
                 let row = [
@@ -864,6 +912,7 @@ fn sweep(
                     delays.join(","),
                     one.end.counts(),
                     one.refused.join(" "),
+                    from.to_string(),
                 ];
                 lines += &row.join("\t");
                 lines.push('\n');
@@ -914,7 +963,8 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), Error> {
         start.elapsed()
     );
 
-    let head = "code\tname\tstage\tseed\tstring\tverdict\tfaults\tdelays\thits\tnot_answered\n";
+    let head =
+        "code\tname\tstage\tseed\tstring\tverdict\tfaults\tdelays\thits\tnot_answered\tstart\n";
     let mut file = std::fs::File::create(&out)?;
     file.write_all(head.as_bytes())?;
     let file = Mutex::new(file);
@@ -926,7 +976,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), Error> {
                 while let Some(one) = who.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let lines = sweep(&loader, &arenas, one, distance, &seeds, trace.as_deref());
                     let lines = lines.unwrap_or_else(|e| {
-                        format!("{}\t{}\t\t\t\tNOT-PLAYED\t{e}\t\t\t\n", one.0.code, one.1)
+                        format!("{}\t{}\t\t\t\tNOT-PLAYED\t{e}\t\t\t\t\n", one.0.code, one.1)
                     });
                     let mut file = file.lock().expect("no panic");
                     file.write_all(lines.as_bytes())

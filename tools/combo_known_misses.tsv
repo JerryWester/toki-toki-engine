@@ -1,0 +1,6 @@
+# Misses that the real game has too: they are no fault of the engine.
+# code	action	stages	ending	why
+R17	340	flat,high	2HL	he slides under the target
+G17	340	flat	2HL	the target bounces, and the attack goes under it
+GHF	340	high	3HL	misses in the game
+RSB	343	flat,high	H2L	the attack before launches the target, and this one does not follow
