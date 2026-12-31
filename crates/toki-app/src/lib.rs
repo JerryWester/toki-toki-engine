@@ -2742,7 +2742,10 @@ fn set_up_fighter(
     fighter.kin = Some(chara.kin);
     let shown = camera.and_then(|c| c.chara(&chara.code, chara.costume));
     match shown {
-        Some((size, _)) => fighter.size_class = size,
+        Some((model, _)) => {
+            fighter.size_class = model.size;
+            fighter.build = model.build;
+        }
         None => log::warn!("{}: no battle camera values; using stand-ins", fighter.name),
     }
     let stats = |c: &stage_loader::CameraFiles| match created {
@@ -2776,7 +2779,8 @@ fn set_up_forms(fighter: &mut toki_sim::Fighter, chara: &CharaAsset, files: Figh
             shape,
             view_height,
             reach,
-            size_class: shown.map_or(fighter.size_class, |(size, ..)| size),
+            size_class: shown.map_or(fighter.size_class, |(model, ..)| model.size),
+            build: shown.map_or(fighter.build, |(model, ..)| model.build),
             camera: shown.map(|(_, params, _)| params),
         };
         Some((*stage, form))

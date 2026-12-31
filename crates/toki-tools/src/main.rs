@@ -2785,6 +2785,7 @@ fn load_fighter(
             view_height: bcs.view_height,
             reach: bcs.reach,
             size_class: model.size,
+            build: model.build,
             camera: None,
         };
         form_charas.push((stage, chara));
@@ -3068,6 +3069,7 @@ fn report_moves(
     let (body, shape, _) = body_of(cpk, code)?;
     for f in &mut world.fighters {
         f.set_stats(&stats, &setting);
+        f.build = model.build;
         f.kin = Some((bcs.race, bcs.gender));
         (f.body, f.shape) = (body, shape);
     }
@@ -3368,7 +3370,7 @@ fn parse_num(s: &str) -> Option<usize> {
 /// Everything that decides if a command entry starts, and what it plays.
 fn describe_bcm(e: &toki_formats::bcm::BcmEntry) -> String {
     format!(
-        "btn={:#x} dir={:#x} hold={:?}({}) loop={} act={:#x} cond18={:#x} state1c={:#x} bac={} air={:?} target={:?} charged={} v2e={} recv={} ki={} stamina={} model={} extra={:#x} level={}",
+        "btn={:#x} dir={:#x} hold={:?}({}) loop={} act={:#x} cond18={:#x} state1c={:#x} bac={} air={:?} target={:?} charged={} v2e={} recv={} ki={} stamina={} model={} extra={:#x} level={} build={}",
         e.button_mask,
         e.dir_condition,
         e.hold_type,
@@ -3388,6 +3390,7 @@ fn describe_bcm(e: &toki_formats::bcm::BcmEntry) -> String {
         e.model,
         e.extra_flags,
         e.level,
+        e.target_build,
     )
 }
 

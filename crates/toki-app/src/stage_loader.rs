@@ -19,8 +19,8 @@ use toki_formats::bcs::Bcs;
 use toki_formats::body_shape::{BODY_SHAPE_PATH, BodyShape};
 use toki_formats::bpe::BpeFile;
 use toki_formats::camera::{
-    CAMERA_PATH, CHARA_MODEL_PATH, CHARA_SPEC_PATH, CameraTable, CharaFiles, camera_ids,
-    chara_model_code, chara_model_spec,
+    CAMERA_PATH, CHARA_MODEL_PATH, CHARA_SPEC_PATH, CameraTable, CharaFiles, CharaModelSpec,
+    camera_ids, chara_model_code, chara_model_spec,
 };
 use toki_formats::camera_scene::{CAMERA_SCENE_PATH, CameraScenes};
 use toki_formats::chara::{CharaAsset, CharaDef};
@@ -330,23 +330,27 @@ impl CameraFiles {
             .ok()
     }
 
-    /// Size class and camera records of a character's costume.
-    pub fn chara(&self, code: &str, costume: u32) -> Option<(usize, CameraParams)> {
+    /// Sizes and camera records of a character's costume.
+    pub fn chara(&self, code: &str, costume: u32) -> Option<(CharaModelSpec, CameraParams)> {
         let model = chara_model_spec(&self.chara_model, code).ok()??;
         let ids = camera_ids(&self.chara_spec, model.id, costume as i32).ok()??;
-        Some((model.size, CameraParams::from_table(&self.table, ids)?))
+        Some((model, CameraParams::from_table(&self.table, ids)?))
     }
 
     /// The same as [`Self::chara`] and [`Self::stats`] for a character that a
     /// form turns someone into. Not all of them have values of their own: the
     /// game takes the first camera records then, and its usual stats.
-    pub fn form(&self, code: &str, costume: u32) -> Option<(usize, CameraParams, CharaStats)> {
+    pub fn form(
+        &self,
+        code: &str,
+        costume: u32,
+    ) -> Option<(CharaModelSpec, CameraParams, CharaStats)> {
         let model = chara_model_spec(&self.chara_model, code).ok()??;
         let ids = camera_ids(&self.chara_spec, model.id, costume as i32).ok()?;
         let params = CameraParams::from_table(&self.table, ids.unwrap_or_default())?;
         let stats = self.stats(code, costume);
         let stats = stats.or_else(|| unlisted_stats(&self.levels, FIGHTER_LEVEL).ok())?;
-        Some((model.size, params, stats))
+        Some((model, params, stats))
     }
 
     /// How large a body is. `created` has the race and body of a created

@@ -87,6 +87,7 @@ pub struct FormChara {
     pub view_height: f32,
     pub reach: f32,
     pub size_class: usize,
+    pub build: u8,
     /// How the camera frames it.
     pub camera: Option<CameraParams>,
 }
@@ -100,6 +101,7 @@ struct OwnBody {
     view_height: f32,
     reach: f32,
     size_class: usize,
+    build: u8,
 }
 
 /// What a fighter goes back to at the end of a form with moves of its own.
@@ -435,6 +437,7 @@ impl Fighter {
             view_height: self.view_height,
             reach: self.reach,
             size_class: self.size_class,
+            build: self.build,
         }
     }
 
@@ -454,6 +457,7 @@ impl Fighter {
             view_height: chara.view_height,
             reach: chara.reach,
             size_class: chara.size_class,
+            build: chara.build,
         });
         self.command.swap_all(Arc::clone(&chara.bcm));
         self.swap_character(Arc::clone(&chara.bac));
@@ -466,6 +470,7 @@ impl Fighter {
         self.view_height = own.view_height;
         self.reach = own.reach;
         self.size_class = own.size_class;
+        self.build = own.build;
         self.set_base_stats(own.base);
     }
 
@@ -860,6 +865,7 @@ mod tests {
             view_height: 2.5,
             reach: 1.5,
             size_class: 5,
+            build: 8,
             camera: None,
         };
         let first = chara.clone();
@@ -881,7 +887,7 @@ mod tests {
         enter(&mut w, 0x23, 0);
         let f = &w.fighters[0];
         assert_eq!(f.form().unwrap().chara(), Some(0));
-        assert_eq!((f.body, f.size_class), (forms[0].1.body, 5));
+        assert_eq!((f.body, f.size_class, f.build), (forms[0].1.body, 5, 8));
         assert_eq!((f.view_height, f.reach), (2.5, 1.5));
         assert_eq!(f.shape.own_hits, 2.0);
         assert!(Arc::ptr_eq(f.command.bcm(), &forms[0].1.bcm));
@@ -903,7 +909,7 @@ mod tests {
         let f = &w.fighters[0];
         assert_eq!((f.body, f.reach), (before.body, before.reach));
         assert_eq!(f.shape, before.shape);
-        assert_eq!(f.size_class, before.size_class);
+        assert_eq!((f.size_class, f.build), (before.size_class, before.build));
         assert_eq!(f.base_stats(), own);
         assert!(Arc::ptr_eq(f.command.bcm(), before.command.bcm()));
         assert!(Arc::ptr_eq(f.mob_action.bac(), before.mob_action.bac()));

@@ -102,6 +102,9 @@ pub struct Fighter {
     /// Size class the battle camera frames the fighter as (`Mob::Func0C8360`,
     /// the `.cms` entry's `+0x10`): 0 smallest, 5 and 6 giants.
     pub size_class: usize,
+    /// How large it is to moves that suit some targets only (the `.cms`
+    /// entry's `+0x1B`): 4 for most, 8 for giants.
+    pub build: u8,
     /// Race and gender of the `.bcs` header, for Super Souls.
     pub kin: Option<(u8, u8)>,
     /// Used a skill that gives a buff in this tick.
@@ -129,6 +132,8 @@ pub struct Fighter {
     pub(crate) target_health: Option<f32>,
     /// Whether the lock-on target's awoken skill is sealed.
     pub(crate) target_sealed: bool,
+    /// [`Self::build`] of the target.
+    pub(crate) target_build: Option<u8>,
     /// The action lifts the seal of the lock-on target at the end of this tick's
     /// actions.
     pub(crate) lifts_seal: bool,
@@ -307,6 +312,7 @@ pub(crate) struct FighterMobView<'a> {
     target_air_damage: bool,
     target_health: Option<f32>,
     target_sealed: bool,
+    target_build: Option<u8>,
     used_skills: &'a [(i32, i32)],
     skill_levels: &'a SkillLevels,
     state: i32,
@@ -414,6 +420,11 @@ impl CommandMob for FighterMobView<'_> {
             model => self.created == Some(i32::from(model) + 0x64 - 2),
         };
         if !is_right {
+            return false;
+        }
+        // `Mob::vf57`: a move for targets of one size, such as giants.
+        let build = resolved.target_build;
+        if build != 0 && self.target_build.is_some_and(|target| target != build) {
             return false;
         }
         // Commands without a button that follow a special just guard (0x10)
@@ -625,6 +636,7 @@ impl Fighter {
             view_height: 1.0,
             reach: 1.0,
             size_class: 2,
+            build: 4,
             kin: None,
             powered_up: false,
             velocity: Vec3::ZERO,
@@ -641,6 +653,7 @@ impl Fighter {
             target_air_damage: false,
             target_health: None,
             target_sealed: false,
+            target_build: None,
             lifts_seal: false,
             revives_target: false,
             assisting: None,
@@ -771,6 +784,7 @@ impl Fighter {
             target_air_damage: self.target_air_damage,
             target_health: self.target_health,
             target_sealed: self.target_sealed,
+            target_build: self.target_build,
             used_skills: &self.used_skills,
             skill_levels: &self.skill_levels,
             state: self.state.id as i32,
@@ -900,6 +914,7 @@ impl Fighter {
             target_air_damage: self.target_air_damage,
             target_health: self.target_health,
             target_sealed: self.target_sealed,
+            target_build: self.target_build,
             used_skills: &self.used_skills,
             skill_levels: &self.skill_levels,
             state: self.state.id as i32,
@@ -1282,6 +1297,7 @@ impl Checksum for Fighter {
             view_height,
             reach,
             size_class,
+            build,
             kin,
             powered_up: _, // false between ticks
             velocity,
@@ -1298,6 +1314,7 @@ impl Checksum for Fighter {
             target_air_damage,
             target_health,
             target_sealed,
+            target_build,
             lifts_seal,
             revives_target,
             assisting,
@@ -1367,6 +1384,7 @@ impl Checksum for Fighter {
         view_height.checksum(h);
         reach.checksum(h);
         size_class.checksum(h);
+        build.checksum(h);
         kin.map(|(race, gender)| u32::from(race) << 8 | u32::from(gender))
             .checksum(h);
         velocity.checksum(h);
@@ -1383,6 +1401,7 @@ impl Checksum for Fighter {
         target_air_damage.checksum(h);
         target_health.checksum(h);
         target_sealed.checksum(h);
+        target_build.checksum(h);
         lifts_seal.checksum(h);
         if *revives_target {
             revives_target.checksum(h);

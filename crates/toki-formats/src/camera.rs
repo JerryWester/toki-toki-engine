@@ -194,12 +194,18 @@ pub fn camera_ids(psc: &[u8], chara: i32, costume: i32) -> Result<Option<CameraI
     }))
 }
 
+/// [`CharaModelSpec::build`] of Great Apes and other giants.
+pub const GIANT_BUILD: u8 = 8;
+
 /// A character's entry in `char_model_spec.cms`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CharaModelSpec {
     pub id: i32,
     /// Size class, an index into [`ViewSet::kinds`].
     pub size: usize,
+    /// How large it is to moves that suit some targets only: 4 for most,
+    /// [`GIANT_BUILD`] for giants. Not the same as [`Self::size`].
+    pub build: u8,
     /// How the picture beside its health bar is taken, if the game renders it.
     pub portrait: u8,
     /// The same for the picture in the cut-in of its ultimate attacks.
@@ -214,6 +220,7 @@ pub fn chara_model_spec(cms: &[u8], code: &str) -> Result<Option<CharaModelSpec>
     Ok(Some(CharaModelSpec {
         id: i32_at(cms, o)?,
         size: (u32_at(cms, o + 0x10)? as usize).min(SIZE_COUNT - 1),
+        build: u8_at(cms, o + 0x1B)?,
         portrait: u8_at(cms, o + 0x17)?,
         cut_in: u8_at(cms, o + 0x15)?,
     }))

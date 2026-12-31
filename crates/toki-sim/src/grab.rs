@@ -962,7 +962,7 @@ mod tests {
             hold_type: BcmHoldType::PressEdge,
             loop_mode: 0,
             activator_state: 0,
-            target_chara: 0,
+            target_build: 0,
             level: 0,
             hold_frames: 0,
             max_loop_frames: 0,
@@ -993,7 +993,7 @@ mod tests {
             hold_type: BcmHoldType::PressEdge,
             loop_mode: 0,
             activator_state: 0,
-            target_chara: 0,
+            target_build: 0,
             level: 0,
             hold_frames: 0,
             max_loop_frames: 0,
@@ -1188,6 +1188,35 @@ mod tests {
         };
         assert!(starts(0));
         assert!(!starts(0x10) && !starts(0x20) && !starts(0x30));
+    }
+
+    #[test]
+    fn a_command_for_giants_leaves_others_to_the_next_one() {
+        let played = |build: u8| {
+            let mut w = setup_grab_world(60.0);
+            w.fighters[1].build = build;
+            let mut file = grab_bcm().base.clone().unwrap();
+            let usual = file.entries[1];
+            file.entries[1] = BcmEntry {
+                target_build: 8,
+                bac_id: 603,
+                sibling: Some(2),
+                ..usual
+            };
+            file.entries.push(BcmEntry { index: 2, ..usual });
+            w.fighters[0].set_bcm(Arc::new(BcmSet::with_base(file)));
+            let press = PlayerInput {
+                buttons: buttons::GUARD | buttons::KIBLAST,
+                ..PlayerInput::default()
+            };
+            (0..5).find_map(|_| {
+                w.step(&[press, PlayerInput::default()]);
+                let action = w.fighters[0].mob_action.action_id();
+                (action >= 600).then_some(action)
+            })
+        };
+        assert_eq!(played(4), Some(600));
+        assert_eq!(played(8), Some(603));
     }
 
     #[test]
