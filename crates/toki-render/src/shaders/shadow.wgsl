@@ -26,12 +26,14 @@ const SHADOW_ALPHA_REF: f32 = 128.0 / 255.0;
 
 @group(0) @binding(0) var<uniform> shadow: ShadowUniform;
 
-// Group 1 is the stage's material or the fighter's pose.
+// Group 1 is the stage's material, the fighter's pose or where an effect is.
 @group(1) @binding(0) var<uniform> material: Material;
 @group(1) @binding(1) var albedo_tex: texture_2d<f32>;
 @group(1) @binding(3) var samp: sampler;
 
 @group(1) @binding(0) var<uniform> pose: PoseUniform;
+
+@group(1) @binding(0) var<uniform> effect_model: mat4x4<f32>;
 
 struct CutoutOutput {
     @builtin(position) clip: vec4<f32>,
@@ -56,6 +58,11 @@ fn fs_cutout(in: CutoutOutput) {
     if (textureSample(albedo_tex, samp, in.uv).a < SHADOW_ALPHA_REF) {
         discard;
     }
+}
+
+@vertex
+fn vs_effect(@location(0) position: vec3<f32>) -> @builtin(position) vec4<f32> {
+    return shadow.view_proj * (effect_model * vec4<f32>(position, 1.0));
 }
 
 @vertex
