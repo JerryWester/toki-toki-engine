@@ -5,7 +5,5 @@ G17	340	flat	2HL	the target bounces, and the attack goes under it
 GHF	340	high	3HL	misses in the game
 RSB	343	flat,high	H2L	the attack before launches the target, and this one does not follow
 CLJ	343	flat,high	5LHL	it hits, but the target was free before: the game's hit counter starts again at 1
-TM0	342	flat	4H3L	he slides under the target
-STD	336	flat	LHL3H	the target is lifted over his head
 SBM	343	flat,high	LH2L	the attack before knocks the target away, and the headbutt does not reach it
 SBM	350	flat	LHLH	the third attack passes under the target, and the fourth can still catch it as it falls; if the third comes later and hits, the fourth misses
