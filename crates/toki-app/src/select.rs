@@ -110,6 +110,8 @@ pub struct Fighter {
     /// A created character. Then `preset` says what it wears, and `costume` is
     /// its body.
     pub created: Option<Arc<Character>>,
+    /// The part sets that a quest puts on it.
+    pub quest_forms: Vec<u32>,
 }
 
 impl Fighter {
@@ -121,6 +123,7 @@ impl Fighter {
             others: OtherSkills::NONE,
             super_soul: None,
             created: None,
+            quest_forms: Vec::new(),
         }
     }
 

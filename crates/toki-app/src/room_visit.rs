@@ -819,7 +819,8 @@ mod tests {
             let files = bundle.quest.as_ref().unwrap();
             let voices = bundle.sounds.quest.as_deref();
             files.begin(&mut world, &bundle.stage, bundle.player_count(), voices);
-            for enemy in world.fighters.iter_mut().skip(PLAYERS) {
+            let team = world.fighters[0].team;
+            for enemy in world.fighters.iter_mut().filter(|f| f.team != team) {
                 enemy.max_health *= health;
                 enemy.health = enemy.max_health;
             }
@@ -851,6 +852,8 @@ mod tests {
         let mut used = [0; PLAYERS];
         let mut script = ScriptedInputs::new(3, PLAYERS);
         let script: Vec<_> = (0..ticks).map(|_| script.next_tick()).collect();
+        // Before they meet, as they don't wait long for an answer.
+        let mut worlds: Vec<_> = (0..PLAYERS).map(|p| Some(load(p))).collect();
         let start = Instant::now();
         loop {
             // The third one leaves in the middle of it.
@@ -864,7 +867,7 @@ mod tests {
             for p in 0..players {
                 let Some((session, world)) = &mut sides[p] else {
                     if lobbies[p].as_mut().unwrap().poll().unwrap() {
-                        let mut world = load(p);
+                        let mut world = worlds[p].take().unwrap();
                         let lobby = lobbies[p].take().unwrap();
                         let session = lobby.start(&mut world, SessionConfig::default());
                         sides[p] = Some((session, world));

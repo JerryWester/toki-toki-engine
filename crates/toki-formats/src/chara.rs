@@ -153,6 +153,9 @@ pub struct CharaDef {
     /// the part set. These only have files that differ from the costume's, and
     /// the skeleton.
     pub forms: Vec<(u32, CharaDef)>,
+    /// Part sets that a quest puts on it without a skill, with the kind of that
+    /// transformation. [`Self::add_skills`] adds them to `forms`.
+    pub quest_forms: Vec<(u32, i16)>,
     /// The other characters that its awoken skill turns it into, by the stage
     /// ([`Self::add_form_chara`]).
     pub form_charas: Vec<(i16, CharaDef)>,
@@ -260,6 +263,7 @@ impl CharaDef {
             avatar: None,
             body: Vec::new(),
             forms: Vec::new(),
+            quest_forms: Vec::new(),
             form_charas: Vec::new(),
             form_skills: Vec::new(),
         })
@@ -319,6 +323,7 @@ impl CharaDef {
             bai: None,
             skills: Default::default(),
             forms: Vec::new(),
+            quest_forms: Vec::new(),
             form_charas: Vec::new(),
             form_skills: Vec::new(),
         })
@@ -362,6 +367,7 @@ impl CharaDef {
             let skills = self.skills.iter().flatten();
             let transformations = skills.filter_map(|s| s.spec.transformation.as_ref());
             let mut sets: Vec<_> = transformations.flat_map(|t| t.all_part_sets()).collect();
+            sets.extend(&self.quest_forms);
             sets.sort_unstable();
             sets.dedup_by_key(|(id, _)| *id);
             let form = |set: (u32, i16)| Some((set.0, self.form(bcs, set, &exists)?));
@@ -876,6 +882,8 @@ pub struct CharaAsset {
     pub skills: [Option<SkillAsset>; crate::skill::SLOT_COUNT],
     /// [`CharaDef::forms`].
     pub forms: Vec<(u32, CharaAsset)>,
+    /// [`CharaDef::quest_forms`].
+    pub quest_forms: Vec<(u32, i16)>,
     /// [`CharaDef::form_charas`].
     pub form_charas: Vec<(i16, CharaAsset)>,
     /// [`CharaDef::form_skills`].
@@ -912,7 +920,9 @@ impl CharaAsset {
     pub fn form_kinds(&self) -> impl Iterator<Item = i16> {
         let skills = self.skills.iter().flatten();
         let transformations = skills.filter_map(|s| s.def.spec.transformation.as_ref());
-        transformations.flat_map(|t| (0..t.stages.max(1)).map(|stage| t.first_kind + stage))
+        let kinds =
+            transformations.flat_map(|t| (0..t.stages.max(1)).map(|stage| t.first_kind + stage));
+        kinds.chain(self.quest_forms.iter().map(|(_, kind)| *kind))
     }
 
     /// The part sets that its skills put on, with the kinds of these
@@ -920,7 +930,8 @@ impl CharaAsset {
     pub fn form_part_sets(&self) -> impl Iterator<Item = (u32, i16)> {
         let skills = self.skills.iter().flatten();
         let transformations = skills.filter_map(|s| s.def.spec.transformation.as_ref());
-        transformations.flat_map(|t| t.all_part_sets())
+        let sets = transformations.flat_map(|t| t.all_part_sets());
+        sets.chain(self.quest_forms.iter().copied())
     }
 
     /// The character in its costume and in every form.
@@ -1383,6 +1394,7 @@ pub fn build_character<'a>(
     let mut asset = CharaAsset {
         bone_scales,
         forms: Vec::new(),
+        quest_forms: def.quest_forms.clone(),
         form_charas: Vec::new(),
         form_skills: Vec::new(),
         code: def.code.clone(),

@@ -453,11 +453,51 @@ const QUESTS_OFFLINE: [Line; 1] = [line(
     Action::Open(Page::ParallelQuests),
 )];
 
-const PARALLEL_QUESTS: [Line; 2] = [
+const PARALLEL_QUESTS: [Line; 10] = [
+    line(
+        "PQ2. A Deal?! The Saiyan Brothers",
+        "Defeat Goku and Piccolo, and then Raditz.",
+        Action::Quest("TMQ_1401"),
+    ),
     line(
         "PQ3. World Tournament Tag Team",
         "Defeat Yamcha, Tien and Krillin at the World Martial Arts Tournament.",
         Action::Quest("TMQ_0101"),
+    ),
+    line(
+        "PQ26. Clash of Kin!",
+        "Defeat Frieza and Cooler, and then Goku.",
+        Action::Quest("TMQ_1800"),
+    ),
+    line(
+        "PQ43. Change the Future",
+        "Defeat the androids. Future Gohan has to survive.",
+        Action::Quest("TMQ_2000"),
+    ),
+    line(
+        "PQ48. 2nd World Tournament Tag Team",
+        "Defeat Goten, Trunks and Android 18 at the World Martial Arts Tournament.",
+        Action::Quest("TMQ_0101_Z"),
+    ),
+    line(
+        "PQ82. Ultimate Brotherly Battle",
+        "Defeat one pair of siblings after another.",
+        Action::Quest("TMQ_2401"),
+    ),
+    line(
+        "PQ100. The Ultimate Rivalry",
+        "Fight Goku and Vegeta in all their forms and fusions.",
+        Action::Quest("TMQ_2502"),
+    ),
+    line(
+        "PQ166. Escape from West City",
+        "Defeat the androids of the future.",
+        Action::Quest("TMQ_4203"),
+    ),
+    line(
+        "PQ181. The Greatest Training Ever",
+        "Defeat one group of powerful fighters after another.",
+        Action::Quest("TMQ_4402"),
     ),
     line(
         "PQ184. The Invincible Duo",
@@ -1493,7 +1533,7 @@ mod tests {
         // The page stays with another quest.
         tap(&mut menu, KeyCode::KeyS);
         assert_eq!((shown(&menu).selected, shown(&menu).page), (1, 1));
-        let quest = Some(Choice::Quest("TMQ_4502"));
+        let quest = Some(Choice::Quest("TMQ_0101"));
         assert_eq!(tap(&mut menu, KeyCode::Enter), quest);
 
         // The mouse turns pages too.
@@ -1523,7 +1563,7 @@ mod tests {
                 (page, Some(Emblem::Scroll))
             );
         }
-        let quest = Some(Choice::Quest("TMQ_0101"));
+        let quest = Some(Choice::Quest("TMQ_1401"));
         assert_eq!(tap(&mut menu, KeyCode::Enter), quest);
         for page in [Page::QuestsOffline, Page::Quests, Page::Modes] {
             tap(&mut menu, KeyCode::Escape);
@@ -1681,9 +1721,12 @@ mod tests {
         }
         assert_eq!(menu.page, Page::CreateQuestRoom);
         let value = |menu: &ModeMenu, row: usize| menu.options().rows[row].value.clone();
-        assert_eq!(value(&menu, 0), Value::Choice("PQ184".into()));
+        assert_eq!(value(&menu, 0), Value::Choice("PQ3".into()));
         menu.selected = 0;
-        assert_eq!(menu.options().description, "PQ184. The Invincible Duo.");
+        assert_eq!(
+            menu.options().description,
+            "PQ3. World Tournament Tag Team."
+        );
         assert_eq!(value(&menu, 1), Value::Choice("3".into()));
         for (row, values) in [(2, ["Original", UNINTERRUPTED]), (3, ["Off", "On"])] {
             menu.selected = row;
@@ -1704,7 +1747,7 @@ mod tests {
             panic!("no room");
         };
         let wanted = RoomSettings {
-            quest: Some(184),
+            quest: Some(3),
             teams: [2, 0, 0, 0, 0, 0],
             reserved: 1,
             is_level_synced: true,
@@ -1723,7 +1766,8 @@ mod tests {
         tap(&mut menu, KeyCode::KeyS);
         tap(&mut menu, KeyCode::Enter);
         assert_eq!(menu.page, Page::SearchQuestRooms);
-        for sought in [Sought::AnyQuest, Sought::Quest(3), Sought::Quest(184)] {
+        let quests = quest_list::QUESTS.map(|quest| Sought::Quest(quest.0));
+        for sought in [Sought::AnyQuest].into_iter().chain(quests) {
             menu.selected = 5;
             let Some(Choice::SearchRooms(conditions)) = tap(&mut menu, KeyCode::Enter) else {
                 panic!("no search");

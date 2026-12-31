@@ -8,9 +8,6 @@ use toki_formats::quest::{Cast, Command, Script, cast_kind, side};
 
 use crate::quest::{action, condition};
 
-/// One cast joins, and three do. They do not work in the engine yet.
-const JOIN_ONE: i16 = 27;
-const JOIN_THREE: i16 = 45;
 /// More events than any quest has.
 const MOST_EVENTS: usize = 2000;
 
@@ -159,7 +156,7 @@ struct Run<'a> {
     scripts: &'a [Script],
     /// The state of each script, and the events that ran.
     states: Vec<i16>,
-    done: BTreeSet<(usize, i16, usize)>,
+    done: BTreeSet<(usize, i16, i16)>,
     members: Vec<Member>,
     flags: BTreeSet<i32>,
     talks: BTreeSet<i32>,
@@ -275,7 +272,12 @@ impl<'a> Run<'a> {
         let args = &command.args;
         let cast = |i| self.members.iter().find(|m| m.id == args.int(i));
         match command.kind {
-            condition::NEVER | condition::MENTOR_TIMER => false,
+            condition::NEVER => false,
+            condition::EVENT_RAN => {
+                let event = (args.int(0) as usize, args.int(1) as i16, args.int(2) as i16);
+                self.done.contains(&event)
+            }
+            condition::CAST_DOWN => cast(0).is_some_and(|m| m.is_out),
             // Some only ask a while after the end of a fight.
             condition::CAST_OUT => {
                 cast(0).is_some_and(|m| m.is_out) && (args.int(1) == 0 || self.is_settled)
@@ -306,14 +308,14 @@ impl<'a> Run<'a> {
         let Some(events) = self.scripts[script].states.get(&state) else {
             return false;
         };
-        let next = events.iter().enumerate().find(|(i, event)| {
-            !self.done.contains(&(script, state, *i))
+        let next = events.iter().find(|event| {
+            !self.done.contains(&(script, state, event.id))
                 && event.conditions.iter().all(|c| self.holds(c))
         });
-        let Some((i, event)) = next else {
+        let Some(event) = next else {
             return false;
         };
-        self.done.insert((script, state, i));
+        self.done.insert((script, state, event.id));
         for command in &event.actions {
             self.act(script, command);
         }
@@ -338,14 +340,21 @@ impl<'a> Run<'a> {
                     _ => self.flags.insert(args.int(0)),
                 };
             }
-            JOIN_ONE | action::JOIN_TWO | JOIN_THREE => {
+            action::JOIN_ONE | action::JOIN_TWO | action::JOIN_THREE => {
                 let count = match command.kind {
-                    JOIN_ONE => 1,
-                    JOIN_THREE => 3,
+                    action::JOIN_ONE => 1,
+                    action::JOIN_THREE => 3,
                     _ => 2,
                 };
                 self.enter(casts(count));
                 self.talks.insert(args.int(count + 1));
+            }
+            action::LEAVE => {
+                let mut members = self.members.iter_mut();
+                if let Some(member) = members.find(|m| m.id == args.int(0)) {
+                    member.is_there = false;
+                }
+                self.talks.insert(args.int(2));
             }
             action::POWER_UP => match self.steps.last_mut() {
                 Some(Step::PowerUp(others, share)) if *share == self.share => {

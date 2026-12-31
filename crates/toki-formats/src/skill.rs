@@ -163,7 +163,7 @@ pub enum FormSkillSet {
 /// Super Saiyan 3 of Gohan and Gogeta, who get kind 3 for part set 102, and
 /// that kinds 0x11 and 0x12 stay when they are on already. No fighter has a
 /// skill that would need them.
-fn kind_of_part_set(part_set: i16, code: &str) -> Option<i16> {
+pub fn kind_of_part_set(part_set: i16, code: &str) -> Option<i16> {
     let is_evolved = matches!(code, "EVL" | "EVS1" | "EVS2");
     match part_set {
         100 => Some(if is_evolved { 8 } else { 0 }),

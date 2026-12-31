@@ -594,7 +594,8 @@ impl BattleWorld {
                 continue;
             }
             if dmg.amount < 0.0 {
-                f.stats.apply_damage_without_ko(&mut f.health, damage, true);
+                f.stats
+                    .apply_damage_without_ko(&mut f.health, f.max_health, damage, true);
             } else {
                 f.take_damage(damage, 0.0, true);
             }

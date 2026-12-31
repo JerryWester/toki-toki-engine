@@ -16,8 +16,18 @@ use crate::select::SelectNames;
 use crate::user_files::{self, Place};
 
 /// The numbers that the game shows, the names of the files, and the titles.
-pub const QUESTS: [(u16, &str, &str); 2] = [
+///
+/// A number is the quest's place in the game's `data/system/QuestSort.qsf`.
+pub const QUESTS: [(u16, &str, &str); 10] = [
+    (2, "TMQ_1401", "A Deal?! The Saiyan Brothers"),
     (3, "TMQ_0101", "World Tournament Tag Team"),
+    (26, "TMQ_1800", "Clash of Kin!"),
+    (43, "TMQ_2000", "Change the Future"),
+    (48, "TMQ_0101_Z", "2nd World Tournament Tag Team"),
+    (82, "TMQ_2401", "Ultimate Brotherly Battle"),
+    (100, "TMQ_2502", "The Ultimate Rivalry"),
+    (166, "TMQ_4203", "Escape from West City"),
+    (181, "TMQ_4402", "The Greatest Training Ever"),
     (184, "TMQ_4502", "The Invincible Duo"),
 ];
 /// Players that each of these has places for.

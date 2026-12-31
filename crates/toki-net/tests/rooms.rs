@@ -717,11 +717,12 @@ fn kept_places_are_only_for_who_was_invited() {
 }
 
 /// Three players against one enemy that a computer would play. Two more join
-/// with a scene. The quest is over
-/// when nobody of the players stands any more.
+/// with a scene. The quest is over when nobody of the players stands any more.
 fn quest_world() -> BattleWorld {
+    use toki_formats::event_motions::EventScene;
     use toki_formats::quest::{Args, Command, EndRule, Event, Script, cast_kind, side};
     use toki_sim::SpawnTransform;
+
     use toki_sim::quest::{PlannedCast, QuestPlan};
 
     let command = |kind, args: &[i32]| Command {
@@ -760,6 +761,10 @@ fn quest_world() -> BattleWorld {
         position: glam::Vec3::new(0.0, 0.0, -5.0),
         forward: glam::Vec3::Z,
     };
+    let scene = EventScene {
+        frames: 125,
+        ..Default::default()
+    };
     let plan = QuestPlan {
         scripts: vec![script],
         casts: vec![
@@ -779,6 +784,7 @@ fn quest_world() -> BattleWorld {
         attackers: 1,
         points: [(4, point)].into(),
         talks: Vec::new(),
+        scenes: [(14, scene)].into(),
         is_level_synced: false,
         is_uninterrupted: false,
     };
