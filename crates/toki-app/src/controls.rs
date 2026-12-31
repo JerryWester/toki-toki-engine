@@ -679,6 +679,11 @@ pub struct Gamepads {
     /// The gilrs pad last written to the log.
     #[cfg(has_devices)]
     reported: Option<gilrs::GamepadId>,
+    /// Steam's virtual pad, see [`crate::xinput`].
+    #[cfg(windows)]
+    xinput: crate::xinput::XInputPad,
+    #[cfg(windows)]
+    is_under_steam: bool,
 }
 
 impl Gamepads {
@@ -701,6 +706,10 @@ impl Gamepads {
             Self {
                 gilrs,
                 reported: None,
+                #[cfg(windows)]
+                xinput: Default::default(),
+                #[cfg(windows)]
+                is_under_steam: crate::xinput::is_under_steam(),
             }
         }
         #[cfg(not(has_devices))]
@@ -721,7 +730,20 @@ impl Gamepads {
                     log::info!("gamepad button {} has no name", code.into_u32());
                 }
             }
-            let Some((id, gp)) = gilrs.gamepads().next() else {
+            #[cfg(windows)]
+            if (self.is_under_steam
+                || gilrs
+                    .gamepads()
+                    .any(|(_, pad)| pad.vendor_id() == Some(VALVE)))
+                && let Some(state) = self.xinput.poll()
+            {
+                self.reported = None;
+                return state;
+            }
+            let pads = || gilrs.gamepads().filter(|(_, pad)| !is_unreadable(pad));
+            // One whose buttons are known goes before one where they are guessed.
+            let known = pads().find(|(_, pad)| !is_guessed(pad));
+            let Some((id, gp)) = known.or_else(|| pads().next()) else {
                 self.reported = None;
                 return DeviceState::default();
             };
@@ -759,14 +781,6 @@ impl Gamepads {
                 }
             }
             s.buttons |= grip_buttons(&gp);
-            let tilt = |(x, y): (f32, f32)| {
-                const DEADZONE: f32 = 0.15;
-                if x * x + y * y < DEADZONE * DEADZONE {
-                    (0.0, 0.0)
-                } else {
-                    (x, y)
-                }
-            };
             s.stick = tilt((gp.value(Axis::LeftStickX), gp.value(Axis::LeftStickY)));
             s.look = tilt(
                 misnumbered_right_stick(&gp)
@@ -776,6 +790,36 @@ impl Gamepads {
         }
         DeviceState::default()
     }
+}
+
+/// A stick's position, with a dead zone around its middle.
+#[cfg(any(has_devices, test))]
+pub(crate) fn tilt((x, y): (f32, f32)) -> (f32, f32) {
+    const DEADZONE: f32 = 0.15;
+    if x * x + y * y < DEADZONE * DEADZONE {
+        (0.0, 0.0)
+    } else {
+        (x, y)
+    }
+}
+
+/// The vendor of Steam's virtual pad and of the Steam Controller.
+#[cfg(has_devices)]
+const VALVE: u16 = 0x28de;
+
+/// Whether gilrs only numbers the pad's buttons and guesses what they are:
+/// Windows doesn't take it for an Xbox pad and gilrs's table lacks it.
+#[cfg(has_devices)]
+fn is_guessed(pad: &gilrs::Gamepad) -> bool {
+    cfg!(windows)
+        && pad.uuid() != [0; 16]
+        && pad.mapping_source() != gilrs::MappingSource::SdlMappings
+}
+
+/// A real Steam Controller. Guessing its buttons can leave some held for good.
+#[cfg(has_devices)]
+fn is_unreadable(pad: &gilrs::Gamepad) -> bool {
+    is_guessed(pad) && pad.vendor_id() == Some(VALVE)
 }
 
 /// Vendor and product of the 8BitDo Ultimate 2 in its DirectInput mode.
