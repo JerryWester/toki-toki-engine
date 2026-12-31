@@ -1295,6 +1295,7 @@ impl Renderer {
                     chara.draw_shadow(&mut pass, &self.chara_pipeline);
                 }
             }
+            self.vfx.draw_shadow(&mut pass);
             drop(pass);
 
             stage.draw_reflection(&self.queue, &mut encoder, &self.reflection, &scene);

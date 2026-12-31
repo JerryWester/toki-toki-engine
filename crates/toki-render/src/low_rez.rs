@@ -16,9 +16,11 @@
 use crate::post::SCENE_FORMAT;
 use crate::{DEPTH_FORMAT, begin_main_pass};
 
-/// Which picture a material is drawn into.
+/// Which picture a material is drawn into, in the order in which they are drawn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SubScene {
+    /// The shadow map. Models for it are not seen themselves.
+    Shadow,
     /// The scene itself.
     Main,
     /// Half the screen's size (`LowRez`).
