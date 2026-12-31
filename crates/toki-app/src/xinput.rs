@@ -4,9 +4,11 @@
 //! controller by hooking the input functions of Windows. In Windows Gaming
 //! Input, which gilrs uses, the real controller can still be listed first, and
 //! Windows has no meaning for the buttons of one such as the Steam Controller.
-//! In XInput every pad is an Xbox pad, so nothing has to be guessed.
+//! In XInput every pad is an Xbox pad, so nothing has to be guessed. sdl3-cc-rs
+//! has XInput too, but would list the real pad beside Steam's.
 
 use crate::controls::DeviceState;
+use crate::gamepads::is_pulled;
 use toki_sim::input::pad;
 
 /// What XInput says about a pad, `XINPUT_GAMEPAD`.
@@ -42,28 +44,17 @@ impl Reading {
         let held = MAP.iter().filter(|(flag, _)| self.buttons & flag != 0);
         let mut buttons = held.fold(0, |all, (_, bit)| all | bit);
         for (value, bit) in [(self.triggers.0, pad::LT), (self.triggers.1, pad::RT)] {
-            if is_pulled(value, before & bit != 0) {
+            if is_pulled(f32::from(value) / 255.0, before & bit != 0) {
                 buttons |= bit;
             }
         }
         let axis = |value: i16| (f32::from(value) / f32::from(i16::MAX)).max(-1.0);
-        let stick = |(x, y)| crate::controls::tilt((axis(x), axis(y)));
+        let stick = |(x, y)| crate::gamepads::tilt((axis(x), axis(y)));
         DeviceState {
             buttons,
             stick: stick(self.left_stick),
             look: stick(self.right_stick),
         }
-    }
-}
-
-/// Whether a trigger counts as held. The limits are those of gilrs. The lower
-/// one is for letting go, so a trigger held near the limit does not flicker.
-fn is_pulled(value: u8, was_pulled: bool) -> bool {
-    let value = f32::from(value) / 255.0;
-    if was_pulled {
-        value > 0.65
-    } else {
-        value >= 0.75
     }
 }
 
@@ -157,9 +148,9 @@ mod tests {
 
     #[test]
     fn a_trigger_is_let_go_below_where_it_was_pulled() {
-        assert!(!is_pulled(180, false));
-        assert!(is_pulled(192, false));
-        assert!(is_pulled(180, true));
-        assert!(!is_pulled(160, true));
+        assert!(!is_pulled(180.0 / 255.0, false));
+        assert!(is_pulled(192.0 / 255.0, false));
+        assert!(is_pulled(180.0 / 255.0, true));
+        assert!(!is_pulled(160.0 / 255.0, true));
     }
 }

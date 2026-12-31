@@ -82,3 +82,7 @@ jobs:
 
       - name: Check
         run: cargo check --workspace
+
+      # What reads 8BitDo and Xbox pads is only in Windows builds.
+      - name: Gamepad tests
+        run: cargo test -p toki-app --lib pad

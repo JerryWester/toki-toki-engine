@@ -46,8 +46,11 @@ cpal = { version = "0.18", features = ["wasm-bindgen"] }
 gilrs = { version = "0.11", optional = true }
 cpal = { version = "0.18", optional = true }
 
-# Steam's virtual pad, see `xinput.rs`.
+# SDL3's controller code in Rust, see `gamepads.rs`. Cargo.lock names the commit;
+# `cargo update -p sdl3-cc-rs` takes the newest. windows-sys is for Steam's
+# virtual pad, see `xinput.rs`.
 [target.'cfg(windows)'.dependencies]
+sdl3-cc-rs = { git = "https://github.com/JerryWester/sdl3-cc-rs" }
 windows-sys = { version = "0.61", features = ["Win32_UI_Input_XboxController"] }
 
 [build-dependencies]

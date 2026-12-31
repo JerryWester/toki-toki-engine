@@ -2114,6 +2114,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "sdl3-cc-rs"
+version = "0.1.0"
+source = "git+https://github.com/JerryWester/sdl3-cc-rs#678aa4ae33c019d4fee50b27bd3f3c721dd5bcf3"
+dependencies = [
+ "log",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "semver"
 version = "1.0.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2376,6 +2385,7 @@ dependencies = [
  "js-sys",
  "log",
  "pollster",
+ "sdl3-cc-rs",
  "toki-audio",
  "toki-formats",
  "toki-matchmaker",
