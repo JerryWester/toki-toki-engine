@@ -332,6 +332,24 @@ pub enum GlareTarget {
     Vfx,
 }
 
+/// The target of the glow factors beside `scene`, the one of the colour. `blend`
+/// is `None` for shaders without `SV_Target1`, which leave the glow factors
+/// alone. Their pipeline names the target all the same, since a pipeline has to
+/// have the same targets as the pass.
+fn glare_target(
+    scene: wgpu::ColorTargetState,
+    blend: Option<wgpu::BlendState>,
+) -> wgpu::ColorTargetState {
+    wgpu::ColorTargetState {
+        write_mask: match blend {
+            Some(_) => scene.write_mask,
+            None => wgpu::ColorWrites::empty(),
+        },
+        blend,
+        ..scene
+    }
+}
+
 /// A translated technique with its pipelines.
 pub struct GameTechnique {
     pub name: String,
@@ -374,20 +392,18 @@ impl GameTechnique {
         };
         let targets_single = [Some(target0.clone())];
         // `EmMaterial::BeginContext` (`setBlendPair`) gives the scene and the
-        // glow factors the same blending, except on fighters. Shaders without
-        // `SV_Target1` leave the glow factors alone.
+        // glow factors the same blending, except on fighters.
         let glare_blend = if state.fighter {
             wgpu::BlendState::REPLACE
         } else {
             state.blend_state()
         };
         let targets_mrt = [
-            Some(target0),
-            self.has_target1.then_some(wgpu::ColorTargetState {
-                format: self.color_format,
-                blend: Some(glare_blend),
-                write_mask,
-            }),
+            Some(target0.clone()),
+            Some(glare_target(
+                target0,
+                self.has_target1.then_some(glare_blend),
+            )),
         ];
         let targets: &[Option<wgpu::ColorTargetState>] = if state.mirrored {
             &targets_single
@@ -1730,6 +1746,21 @@ mod tests {
         for blend in [Blend::Alpha, Blend::Additive, Blend::Subtract] {
             assert_eq!(alpha(blend, false), (Zero, One));
         }
+    }
+
+    #[test]
+    fn shaders_without_glow_name_its_target_but_leave_it_alone() {
+        let scene = wgpu::ColorTargetState {
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            blend: Some(wgpu::BlendState::REPLACE),
+            write_mask: wgpu::ColorWrites::ALL,
+        };
+        let without = glare_target(scene.clone(), None);
+        assert_eq!(without.format, scene.format);
+        assert_eq!(without.write_mask, wgpu::ColorWrites::empty());
+        assert_eq!(without.blend, None);
+        let glows = glare_target(scene.clone(), scene.blend);
+        assert_eq!(glows, scene);
     }
 
     fn var(name: &str, offset: u32, size: u32) -> CbVariable {
