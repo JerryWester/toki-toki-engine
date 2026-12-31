@@ -7,7 +7,7 @@
 //!           [--eye X,Y,Z] [--look X,Y,Z] [--at X,Y,Z] [--time SECONDS]
 //!           [--shader-cache FILE] [--no-color-correction] [--no-shadows] [--mod DIR]
 //!           [--no-culling] [--profile FRAMES] [--hud] [--hud-state H,K,S] [--hud-exact]
-//!           [--hud-buff] [--lock-on X,Y,Z] [--combo HITS] [--palette 1|2|3]
+//!           [--hud-buff] [--lock-on X,Y,Z] [--combo HITS] [--palette 1|2|3] [--training]
 //! ```
 //!
 //! `--hud` adds the battle HUD of a new training battle, with the game's bars
@@ -19,6 +19,7 @@
 //! bars.
 //!
 //! `--combo 12` adds the hits of a combo next to the cursor of `--lock-on`.
+//! `--training` adds the displays of training mode with an example.
 //!
 //! `--palette 1` adds the skill palette with the names of some supers, and
 //! `--palette 2` with skills behind the ultimate button. The last row is one
@@ -76,6 +77,7 @@ use toki_render::sprite::SpritePass;
 use toki_render::sspl::{SsplPass, has_stage_lights};
 use toki_render::stage::StageGpu;
 use toki_render::sub_buffer::{CharaSubBufferParams, CharaSubBufferPass};
+use toki_render::training_hud::{TrainingDisplay, TrainingHud, TrainingHudArt};
 use toki_render::vfx::effect::{VfxCamera, VfxOwnerState};
 use toki_render::vfx::loader::{build_vfx_package, package_dependency_paths};
 use toki_render::vfx::{PlayVfxParams, VfxSystem};
@@ -176,6 +178,13 @@ fn lock_cursor_art(cpk_path: &Path) -> Result<LockCursorArt, Error> {
     Ok(LockCursorArt::parse(&ems?, &emb?)?)
 }
 
+fn training_hud_art(cpk_path: &Path) -> Result<TrainingHudArt, Error> {
+    let cpk = cpk_path.with_file_name("data1.cpk");
+    let mut cpk = CpkReader::open(BufReader::new(File::open(cpk)?))?;
+    let [ems, emb, font] = TrainingHudArt::PATHS.map(|p| cpk.read(p));
+    Ok(TrainingHudArt::parse([&ems?, &emb?, &font?])?)
+}
+
 fn combo_counter_art(cpk_path: &Path) -> Result<ComboCounterArt, Error> {
     let file = File::open(cpk_path.with_file_name("data1.cpk"))?;
     let mut cpk = CpkReader::open(BufReader::new(file))?;
@@ -255,6 +264,7 @@ fn main() -> Result<(), Error> {
     let mut hud_buff = false;
     let mut lock_target: Option<Vec3> = None;
     let mut combo = 0;
+    let mut training = false;
     let mut palette_page: Option<Page> = None;
     let mut profile = 0usize;
     let mut mod_dir: Option<String> = None;
@@ -288,6 +298,7 @@ fn main() -> Result<(), Error> {
             "--lock-on" => {
                 lock_target = Some(vec3(&args.next().ok_or("--lock-on X,Y,Z")?)?);
             }
+            "--training" => training = true,
             "--combo" => combo = args.next().ok_or("--combo HITS")?.parse()?,
             "--palette" => {
                 palette_page = Some(match args.next().ok_or("--palette 1|2|3")?.as_str() {
@@ -347,7 +358,7 @@ fn main() -> Result<(), Error> {
     }
     let [cpk_path, out_path] = &positional[..] else {
         eprintln!(
-            "usage: toki-snap <data.cpk> <out.png> [--chara GOK] [--costume 0] [--engine] [--size WxH] [--yaw DEG] [--frame N] [--stage CODE] [--eye X,Y,Z] [--look X,Y,Z] [--at X,Y,Z] [--time S] [--shader-cache FILE] [--no-color-correction] [--no-shadows] [--mod DIR] [--no-culling] [--profile FRAMES] [--hud] [--hud-state H,K,S] [--hud-exact] [--hud-buff] [--lock-on X,Y,Z] [--combo HITS] [--palette 1|2|3]"
+            "usage: toki-snap <data.cpk> <out.png> [--chara GOK] [--costume 0] [--engine] [--size WxH] [--yaw DEG] [--frame N] [--stage CODE] [--eye X,Y,Z] [--look X,Y,Z] [--at X,Y,Z] [--time S] [--shader-cache FILE] [--no-color-correction] [--no-shadows] [--mod DIR] [--no-culling] [--profile FRAMES] [--hud] [--hud-state H,K,S] [--hud-exact] [--hud-buff] [--lock-on X,Y,Z] [--combo HITS] [--palette 1|2|3] [--training]"
         );
         std::process::exit(2);
     };
@@ -894,6 +905,20 @@ fn main() -> Result<(), Error> {
             let sprites = counter.sprites(place, (w, h));
             pass.draw(&device, &queue, &mut encoder, &view, (w, h), &sprites);
         }
+    }
+    if training {
+        let cpk = Path::new(cpk_path);
+        let art = training_hud_art(cpk)?;
+        let gamma = COLOR.remove_srgb_suffix();
+        let view = color.create_view(&wgpu::TextureViewDescriptor {
+            format: Some(gamma),
+            ..Default::default()
+        });
+        let mut pass = SpritePass::new(&device, &queue, gamma, &art.textures);
+        let mut displays = TrainingHud::new(art);
+        displays.show_example();
+        let sprites = displays.sprites(TrainingDisplay::All, None, (w, h));
+        pass.draw(&device, &queue, &mut encoder, &view, (w, h), &sprites);
     }
     if show_hud {
         let gamma = COLOR.remove_srgb_suffix();

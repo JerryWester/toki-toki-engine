@@ -21,10 +21,12 @@ use toki_render::Renderer;
 use toki_render::display::Display;
 use toki_render::menu::{Hint, Page};
 use toki_render::select::SelectView;
+use toki_render::training_hud::TrainingDisplay;
 use toki_sim::quest::Presence;
 use toki_sim::{
     BattleCamera, BattleWorld, CameraOptions, CameraStick, CameraSystem, Ending,
-    FIGHTER_HALF_HEIGHT, FlickAssist, HEALTH_SHOWN, PadLayout, interpolate, script,
+    FIGHTER_HALF_HEIGHT, FlickAssist, HEALTH_SHOWN, PadLayout, TrainingSettings, interpolate,
+    script,
 };
 use winit::keyboard::KeyCode;
 
@@ -51,9 +53,10 @@ const SEARCHING: &str = "Searching for an opponent.";
 const SETTLED: u32 = 60;
 
 const USAGE: &str = "usage: toki-battle-snap <data.cpk> <out.png> --script SCRIPT --ticks N[,N...]
-    [--stage CODE] [--size WxH] [--distance M] [--height M] [--eye X,Y,Z --look X,Y,Z] [--menu PRESSES[,...]]
+    [--stage CODE] [--size WxH] [--training DISPLAYS] [--distance M] [--height M] [--eye X,Y,Z --look X,Y,Z] [--menu PRESSES[,...]]
        toki-battle-snap <data.cpk> <out.wav> --script SCRIPT --ticks LAST [...]
 Several ticks save out_N.png each; the sound goes up to the last. --distance puts the target that far ahead,
+--training all, count, input or hidden plays in training mode with those displays.
 --height lifts the first fighter into the air above it. --eye and --look
 place the camera from the first fighter's feet: right, up and towards the target; without them the
 battle camera films. --menu shows the pause menu after these presses: u, d, l and r for the directions,
@@ -99,6 +102,8 @@ struct Options {
     size: (u32, u32),
     distance: Option<f32>,
     height: Option<f32>,
+    /// The battle is in training mode, with these displays.
+    training: Option<TrainingDisplay>,
     /// A match, with this share of the target's health left.
     health: Option<f32>,
     /// A match with so many computer players.
@@ -676,6 +681,7 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Error> {
         size: (1280, 720),
         distance: None,
         height: None,
+        training: None,
         health: None,
         cpus: 0,
         out_first: None,
@@ -703,6 +709,12 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Error> {
             "--size" => {
                 let (w, h) = value.split_once('x').ok_or(USAGE)?;
                 o.size = (w.parse()?, h.parse()?);
+            }
+            "--training" => {
+                let names = ["all", "count", "input", "hidden"];
+                let index = names.iter().position(|name| *name == value);
+                let index = index.ok_or("--training all|count|input|hidden")?;
+                o.training = Some(TrainingDisplay::ALL[index]);
             }
             "--distance" => o.distance = Some(value.parse()?),
             "--height" => o.height = Some(value.parse()?),
@@ -1021,6 +1033,9 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), Error> {
     cameras.set_stage(camera_params, Arc::new(camera_stage));
     cameras.set_scenes(bundle.camera_scenes());
     cameras.reset(&world);
+    if o.training.is_some() {
+        world.set_training(TrainingSettings::default());
+    }
 
     if o.out.ends_with(".wav") {
         return record(&o, &bundle, world, cameras);
@@ -1029,6 +1044,7 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), Error> {
     let (width, height) = o.size;
     let mut renderer = pollster::block_on(Renderer::offscreen(width, height))?;
     upload_bundle(&mut renderer, &bundle, &mut || None);
+    renderer.set_training_display(o.training.unwrap_or_default());
     // Nobody hears it, but the voices move the mouths.
     let (player, mut mixer) = toki_audio::mixer::mixer(SOUND_RATE);
     let mut sound = toki_audio::battle::BattleSound::new(player);
@@ -1105,9 +1121,9 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), Error> {
             }
             // The frames in between only move the effects on. Those can catch up
             // on four ticks at once.
+            renderer.note_vfx_tick(&world);
             let wanted = o.ticks.contains(&ticks);
             if !wanted && ticks % 4 != 0 {
-                renderer.note_vfx_tick(&world);
                 continue;
             }
             let shrink = if wanted { 1 } else { 16 };

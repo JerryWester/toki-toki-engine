@@ -52,6 +52,7 @@ pub mod sub_buffer;
 pub mod team_panel;
 mod texture;
 pub mod title;
+pub mod training_hud;
 pub mod vfx;
 pub mod water_noise;
 
@@ -102,6 +103,7 @@ use crate::sprite::SpritePass;
 use crate::sspl::{SsplPass, has_stage_lights};
 use crate::stage::StageGpu;
 use crate::sub_buffer::{CharaSubBufferParams, CharaSubBufferPass};
+use crate::training_hud::{TrainingDisplay, TrainingHud, TrainingHudArt};
 use crate::vfx::battle::{BattleVfxObserver, ShotEffects, shot_owners};
 use crate::vfx::effect::{VfxCamera, VfxOwnerState, quat_from_basis};
 use crate::vfx::{VfxPackageAsset, VfxSystem};
@@ -171,6 +173,8 @@ pub struct Renderer {
     exact_hud: bool,
     lock_cursor: Option<(LockCursor, SpritePass)>,
     combo_counter: Option<(ComboCounter, SpritePass)>,
+    training_hud: Option<(TrainingHud, SpritePass)>,
+    training_display: TrainingDisplay,
     cut_ins: Option<(CutIns, SpritePass)>,
     demo_text: Option<(DemoTextArt, SpritePass)>,
     /// What casts say in a quest, with the sizes of the textures.
@@ -479,6 +483,8 @@ impl Renderer {
             exact_hud: false,
             lock_cursor: None,
             combo_counter: None,
+            training_hud: None,
+            training_display: TrainingDisplay::default(),
             cut_ins: None,
             demo_text: None,
             talk: None,
@@ -653,6 +659,17 @@ impl Renderer {
         self.combo_counter = Some((ComboCounter::new(art), pass));
     }
 
+    /// Has the damage and input displays of training mode from now on.
+    pub fn set_training_hud_art(&mut self, art: TrainingHudArt) {
+        let pass = SpritePass::new(&self.device, &self.queue, self.gamma_format, &art.textures);
+        self.training_hud = Some((TrainingHud::new(art), pass));
+    }
+
+    /// Which displays of training mode show.
+    pub fn set_training_display(&mut self, display: TrainingDisplay) {
+        self.training_display = display;
+    }
+
     /// Shows the cut-ins of ultimate attacks from now on.
     pub fn set_cut_in_art(&mut self, art: CutInArt) {
         let pass = SpritePass::new(&self.device, &self.queue, self.gamma_format, &art.textures);
@@ -754,6 +771,14 @@ impl Renderer {
     /// even when it covers several ticks.
     pub fn note_vfx_tick(&mut self, world: &BattleWorld) {
         self.vfx_observer.note_tick(world);
+        self.note_training_tick(world);
+    }
+
+    /// The displays of training mode need every tick. A tick may come twice.
+    fn note_training_tick(&mut self, world: &BattleWorld) {
+        if let Some((displays, _)) = &mut self.training_hud {
+            displays.note_tick(world, world.player_index);
+        }
     }
 
     /// The mouths of the fighters that speak, by [`toki_sim::Fighter::id`]
@@ -793,6 +818,9 @@ impl Renderer {
         }
         if let Some((counter, _)) = &mut self.combo_counter {
             counter.restart();
+        }
+        if let Some((displays, _)) = &mut self.training_hud {
+            displays.restart();
         }
         if let Some((cut_ins, _)) = &mut self.cut_ins {
             cut_ins.restart();
@@ -1501,6 +1529,13 @@ impl Renderer {
                     }
                     layers.push((pass, sprites.into()));
                 }
+            }
+            if let Some((displays, pass)) = &mut self.training_hud
+                && world.training.is_some()
+            {
+                let own = self.pad_buttons.as_ref();
+                let sprites = displays.sprites(self.training_display, own, size);
+                layers.push((pass, sprites.into()));
             }
             let mut cut_ins = self.cut_ins.as_mut().map(|(cut_ins, pass)| {
                 cut_ins.update(world, player, view_proj);

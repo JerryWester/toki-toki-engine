@@ -89,6 +89,7 @@ use toki_render::quest_result::QuestResultArt;
 use toki_render::scouter::{self, ScouterArt};
 use toki_render::select::SelectArt;
 use toki_render::skill_palette::SkillPaletteArt;
+use toki_render::training_hud::TrainingHudArt;
 use toki_render::vfx::VfxPackageAsset;
 use toki_render::vfx::battle::STAGE_OBJECT_BANK;
 use toki_render::vfx::loader::{build_vfx_package, package_dependency_paths};
@@ -174,6 +175,7 @@ pub struct BattleBundle {
     pub cut_in_art: Option<CutInArt>,
     pub lock_cursor_art: Option<LockCursorArt>,
     pub combo_counter_art: Option<ComboCounterArt>,
+    pub training_hud_art: Option<TrainingHudArt>,
     pub demo_text_art: Option<DemoTextArt>,
     /// What is said in the quest.
     pub talk_art: Option<TalkArt>,
@@ -752,6 +754,15 @@ fn combo_counter_art(cpk: &Archive) -> Option<ComboCounterArt> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn training_hud_art(cpk: &Archive) -> Option<TrainingHudArt> {
+    let [ems, emb, font] =
+        TrainingHudArt::PATHS.map(|p| cpk.read(p).inspect_err(|e| log::warn!("{p}: {e}")).ok());
+    TrainingHudArt::parse([&ems?, &emb?, &font?])
+        .inspect_err(|e| log::warn!("no training displays: {e}"))
+        .ok()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn cut_in_art(cpk: &Archive) -> Option<CutInArt> {
     let [iggy, iggytex] =
         CutInArt::PATHS.map(|p| cpk.read(p).inspect_err(|e| log::warn!("{p}: {e}")).ok());
@@ -1245,6 +1256,7 @@ pub fn load_battle_from_cpk(
         let shaders = scope.spawn(|| game_shaders(cpk));
         let lock_cursor_art = scope.spawn(|| ui_cpk.and_then(lock_cursor_art));
         let combo_counter_art = scope.spawn(|| ui_cpk.and_then(combo_counter_art));
+        let training_hud_art = scope.spawn(|| ui_cpk.and_then(training_hud_art));
         let demo_text_art = scope.spawn(|| ui_cpk.and_then(demo_text_art));
         let cut_in_art = scope.spawn(|| ui_cpk.and_then(cut_in_art));
         let menu_art = scope.spawn(|| ui_cpk.and_then(menu_art));
@@ -1377,6 +1389,7 @@ pub fn load_battle_from_cpk(
             cut_in_art,
             lock_cursor_art: joined(lock_cursor_art),
             combo_counter_art: joined(combo_counter_art),
+            training_hud_art: joined(training_hud_art),
             demo_text_art: joined(demo_text_art),
             talk_art,
             quest_result_art,
@@ -2023,6 +2036,7 @@ pub async fn load_battle_from_web_file(
         cut_in_art: None,
         lock_cursor_art: None,
         combo_counter_art: None,
+        training_hud_art: None,
         demo_text_art: None,
         talk_art: None,
         quest_result_art: None,

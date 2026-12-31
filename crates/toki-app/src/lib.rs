@@ -1857,6 +1857,9 @@ impl App {
                 && self.is_training
             {
                 self.world.set_training(training);
+                if let Some(renderer) = &mut self.renderer {
+                    renderer.set_training_display(self.settings.training_display);
+                }
             }
             // With the new volumes.
             self.sound.play_menu(menu.take_sounds());
@@ -2921,6 +2924,9 @@ fn upload_bundle(renderer: &mut Renderer, bundle: &BattleBundle, clock: LoadingC
     }
     if let Some(art) = &bundle.combo_counter_art {
         renderer.set_combo_counter_art(art.clone());
+    }
+    if let Some(art) = &bundle.training_hud_art {
+        renderer.set_training_hud_art(art.clone());
     }
     if let Some(art) = &bundle.demo_text_art {
         renderer.set_demo_text_art(art.clone());

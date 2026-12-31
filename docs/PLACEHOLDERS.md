@@ -223,7 +223,8 @@ nobody has compared the result with the running game yet.
   - AI (Festival) is not in the game's menu (Jerry's wish): the mode that the 1-on-1 battles of the Festival of Universes use from the second fight on, 777, or 666 for Hercule and 778 for Gohan Beast.
   - Tried with the game's files: every CPU Status with Goku against Vegeta, and Ultimate Attack 2 with Trunks. Compared with `orig/auto-recovery.mkv` and `orig/guard_from_start.mkv`: the speed of Auto-Recovery, and that Guard From Start begins after the first hit. Not compared with footage: all others.
 - **Guesses:** how long Guard From Start holds its guard (90 ticks after a hit, 60 after a guarded one, counted from the last tick in that state); that Unlimited does not save a fighter from a combo that takes more than its health.
-- **Left out:** Player Controls of CPU Status, and the row Display with the damage and input displays.
+  - Display shows or hides the two displays (`crates/toki-render/src/training_hud.rs`, from `HudSub_07` and `HudSub_08` in the decomp and their callers in `DBXV2.exe`): what the player did as buttons on the left, and damage and hits on the right. They need `data1.cpk`.
+- **Left out:** Player Controls of CPU Status; the buttons of a second branch at 0x140160f0c, for commands that a skill swaps in; and buttons other than an Xbox pad's.
 - **After a KO** the fighter lies down for as long as the last hit says, gets up with 20% health, full stamina and no ki, and staggers for 3 seconds (`MobShareStateDown`, `MobShareStateWakeup`, and `MobExBehaviorDefault` at `0x1400be0e0` and `0x1400be0f0`, which the decomp lacks). It can be hit all that time. That a stamina break and the combo end with it is a guess.
 
 ### 1.9 CPU Opponent (`BattleAI`)

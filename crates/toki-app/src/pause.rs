@@ -713,6 +713,7 @@ mod tests {
 
     #[test]
     fn the_training_settings_count_once_their_page_closes() {
+        use toki_render::training_hud::TrainingDisplay;
         use toki_sim::{AiStrength, CpuStatus, HealthRule};
         let mut menu = pause_menu(true);
         menu.hover(Some(2));
@@ -736,6 +737,13 @@ mod tests {
         // There is no such button here.
         tap(&mut menu, KeyCode::KeyX);
         assert!(!menu.settings.training.cpu_recovery);
+        tap(&mut menu, KeyCode::KeyS);
+        assert_eq!(menu.settings.training_display, TrainingDisplay::All);
+        tap(&mut menu, KeyCode::KeyD);
+        assert_eq!(menu.settings.training_display, TrainingDisplay::Count);
+        tap(&mut menu, KeyCode::KeyA);
+        tap(&mut menu, KeyCode::KeyA);
+        assert_eq!(menu.settings.training_display, TrainingDisplay::Hidden);
 
         assert_eq!(menu.take_training(), None);
         assert_eq!(tap(&mut menu, KeyCode::Escape), None);
