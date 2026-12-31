@@ -468,6 +468,9 @@ impl BattleWorld {
                     .is_some_and(|t| self.fighters[t].statuses.is_sealed())
             })
             .collect();
+        let target_builds: Vec<Option<u8>> = (0..self.fighters.len())
+            .map(|i| Some(self.fighters[self.lock_target_of(i)?].build))
+            .collect();
         let soul_targets: Vec<_> = (0..self.fighters.len())
             .map(|i| self.soul_target_of(i))
             .collect();
@@ -495,6 +498,7 @@ impl BattleWorld {
             fighter.target_air_damage = target_air_damages[i];
             fighter.target_health = target_healths[i];
             fighter.target_sealed = target_seals[i];
+            fighter.target_build = target_builds[i];
             fighter.mob_action.chest_bend = Quat::IDENTITY;
             fighter.update_command_in(&input, targets[i], Some(&ground_terrain));
         }

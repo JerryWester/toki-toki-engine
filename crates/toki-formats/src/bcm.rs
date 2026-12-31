@@ -100,8 +100,9 @@ pub struct BcmEntry {
     pub loop_mode: u16,
     /// Matched against pass/state in `CanExecuteBcmEntry`.
     pub activator_state: u16,
-    /// `+0x12`: only against this character, 0 for any.
-    pub target_chara: u8,
+    /// `+0x12`: only against targets of this
+    /// [build](crate::camera::CharaModelSpec::build), 0 for any.
+    pub target_build: u8,
     /// `+0x13`: the level that its skill needs, if [`extra_flags::LEVEL`] is set.
     pub level: u8,
     /// Required hold duration in 60fps frames.
@@ -242,7 +243,7 @@ impl BcmFile {
                 hold_type: BcmHoldType::from(u16_at(d, o + 0x0C)?),
                 loop_mode: u16_at(d, o + 0x0E)?,
                 activator_state: u16_at(d, o + 0x10)?,
-                target_chara: u8_at(d, o + 0x12)?,
+                target_build: u8_at(d, o + 0x12)?,
                 level: u8_at(d, o + 0x13)?,
                 hold_frames: i16_at(d, o + 0x14)?,
                 max_loop_frames: i16_at(d, o + 0x16)?,
