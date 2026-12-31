@@ -50,6 +50,8 @@ pub struct Settings {
     pub training: TrainingSettings,
     /// The displays of training mode, not saved either.
     pub training_display: TrainingDisplay,
+    /// The damage display also has the frames of attacks. The engine's own.
+    pub frame_data: bool,
 }
 
 impl Settings {
@@ -68,6 +70,7 @@ impl Settings {
             player_name: DEFAULT_NAME.to_owned(),
             training: TrainingSettings::default(),
             training_display: TrainingDisplay::default(),
+            frame_data: false,
         }
     }
 
@@ -129,6 +132,7 @@ impl Default for Settings {
             player_name: DEFAULT_NAME.to_owned(),
             training: TrainingSettings::default(),
             training_display: TrainingDisplay::default(),
+            frame_data: false,
         }
     }
 }
@@ -301,7 +305,7 @@ const ONLINE: [Line; 2] = [
 
 const REFILLS: [&str; 3] = ["Normal", "Unlimited", "Auto-Recovery"];
 
-const TRAINING: [Line; 6] = [
+const TRAINING: [Line; 7] = [
     line(
         "Health",
         "",
@@ -369,6 +373,11 @@ const TRAINING: [Line; 6] = [
             |s| place(&TrainingDisplay::ALL, s.training_display),
             |s, i| s.training_display = TrainingDisplay::ALL[i],
         ),
+    ),
+    line(
+        "Frame Data",
+        "",
+        Setting::Switch(|s| &mut s.frame_data, ["OFF", "ON"]),
     ),
 ];
 

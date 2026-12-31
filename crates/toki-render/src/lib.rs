@@ -13,6 +13,7 @@ pub mod demo_text;
 mod dialog;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod display;
+pub mod frame_data;
 pub mod game_shader;
 pub mod gauge;
 pub mod grip_pictures;
@@ -175,6 +176,7 @@ pub struct Renderer {
     combo_counter: Option<(ComboCounter, SpritePass)>,
     training_hud: Option<(TrainingHud, SpritePass)>,
     training_display: TrainingDisplay,
+    shows_frame_data: bool,
     cut_ins: Option<(CutIns, SpritePass)>,
     demo_text: Option<(DemoTextArt, SpritePass)>,
     /// What casts say in a quest, with the sizes of the textures.
@@ -485,6 +487,7 @@ impl Renderer {
             combo_counter: None,
             training_hud: None,
             training_display: TrainingDisplay::default(),
+            shows_frame_data: false,
             cut_ins: None,
             demo_text: None,
             talk: None,
@@ -665,9 +668,11 @@ impl Renderer {
         self.training_hud = Some((TrainingHud::new(art), pass));
     }
 
-    /// Which displays of training mode show.
-    pub fn set_training_display(&mut self, display: TrainingDisplay) {
+    /// Which displays of training mode show, and whether the damage display has
+    /// the frames of attacks too.
+    pub fn set_training_display(&mut self, display: TrainingDisplay, frame_data: bool) {
         self.training_display = display;
+        self.shows_frame_data = frame_data;
     }
 
     /// Shows the cut-ins of ultimate attacks from now on.
@@ -1534,7 +1539,8 @@ impl Renderer {
                 && world.training.is_some()
             {
                 let own = self.pad_buttons.as_ref();
-                let sprites = displays.sprites(self.training_display, own, size);
+                let sprites =
+                    displays.sprites(self.training_display, self.shows_frame_data, own, size);
                 layers.push((pass, sprites.into()));
             }
             let mut cut_ins = self.cut_ins.as_mut().map(|(cut_ins, pass)| {

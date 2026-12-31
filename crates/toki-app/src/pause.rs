@@ -744,6 +744,9 @@ mod tests {
         tap(&mut menu, KeyCode::KeyA);
         tap(&mut menu, KeyCode::KeyA);
         assert_eq!(menu.settings.training_display, TrainingDisplay::Hidden);
+        tap(&mut menu, KeyCode::KeyS);
+        tap(&mut menu, KeyCode::KeyD);
+        assert!(menu.settings.frame_data);
 
         assert_eq!(menu.take_training(), None);
         assert_eq!(tap(&mut menu, KeyCode::Escape), None);

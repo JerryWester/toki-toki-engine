@@ -917,7 +917,7 @@ fn main() -> Result<(), Error> {
         let mut pass = SpritePass::new(&device, &queue, gamma, &art.textures);
         let mut displays = TrainingHud::new(art);
         displays.show_example();
-        let sprites = displays.sprites(TrainingDisplay::All, None, (w, h));
+        let sprites = displays.sprites(TrainingDisplay::All, true, None, (w, h));
         pass.draw(&device, &queue, &mut encoder, &view, (w, h), &sprites);
     }
     if show_hud {

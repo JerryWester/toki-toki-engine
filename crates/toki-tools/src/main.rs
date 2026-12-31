@@ -84,6 +84,7 @@ use toki_formats::skill::{
 };
 use toki_formats::soul_text::describe;
 use toki_formats::super_soul::SuperSoul;
+use toki_render::frame_data::FrameData;
 use toki_sim::super_soul::supports;
 use toki_sim::{BacSet, BcmSet, Body, FormChara};
 
@@ -2043,7 +2044,8 @@ gives the step's buttons to the target, \"both\" to both, \"full\" fills the ki 
 The camera looks straight at the target; with TOKI_MOVES_CAMERA=1 the stick goes by the battle
 camera instead, whose direction is printed after \"camera\", and the movement's on the screen after
 \"way\". TOKI_MOVES_EVERY_TICK=1 prints every tick,
-TOKI_MOVES_STOPS=1 the hitstop, armour and hits of both fighters in each, and
+TOKI_MOVES_STOPS=1 the hitstop, armour and hits of both fighters in each,
+TOKI_MOVES_FRAMES=1 the frame data of training mode when it changes, and
 TOKI_SUPERS=204,1240 gives both fighters these supers, and TOKI_AWOKEN=20 this awoken skill.
 TOKI_SUPER_SOUL=10 gives the first one this Super Soul, and prints its starts and each hit.
 TOKI_HEALTH=20 starts it with 20% of its health. Codes of races, such as NMC, have the trait of theirs.
@@ -3123,6 +3125,8 @@ fn report_moves(
         c.reset(&world);
         camera = Some(c);
     }
+    let shows_frames = std::env::var_os("TOKI_MOVES_FRAMES").is_some();
+    let mut frame_data = FrameData::default();
     let steps = script::parse(script).map_err(|word| format!("{word}?\n{MOVES_USAGE}"))?;
     for step in steps {
         step.begin(&mut world);
@@ -3137,6 +3141,16 @@ fn report_moves(
             }
             let from = world.fighters[0].position;
             step.tick(&mut world, input);
+            if shows_frames {
+                let before = (frame_data.frames, frame_data.advantage);
+                frame_data.note_tick(&world, 0, Some(1));
+                if (frame_data.frames, frame_data.advantage) != before {
+                    println!(
+                        "  {:4} {:?}, advantage {:?}",
+                        world.tick, frame_data.frames, frame_data.advantage
+                    );
+                }
+            }
             let mut way = String::new();
             if let Some(camera) = &mut camera {
                 let d = world.fighters[0].position - from;
@@ -3153,7 +3167,8 @@ fn report_moves(
             if std::env::var_os("TOKI_MOVES_STOPS").is_some() {
                 for (i, f) in world.fighters.iter().enumerate() {
                     println!(
-                        "  {:4} [{i}] act {} frame {:.2} stop {} rate {} armour {:?} state {:?}",
+                        "  {:4} [{i}] act {} frame {:.2} stop {} rate {} armour {:?} state {:?} \
+                         hits {} acts {}",
                         world.tick,
                         f.mob_action.action_id(),
                         f.mob_action.frame() as f32 / 65536.0,
@@ -3161,6 +3176,8 @@ fn report_moves(
                         f.damage.speed(),
                         f.armor(),
                         f.state.id,
+                        f.has_hitbox_out(),
+                        f.can_act(),
                     );
                 }
                 for h in &world.resolved_hits {

@@ -1858,7 +1858,8 @@ impl App {
             {
                 self.world.set_training(training);
                 if let Some(renderer) = &mut self.renderer {
-                    renderer.set_training_display(self.settings.training_display);
+                    let settings = &self.settings;
+                    renderer.set_training_display(settings.training_display, settings.frame_data);
                 }
             }
             // With the new volumes.
