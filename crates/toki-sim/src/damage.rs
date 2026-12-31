@@ -1792,8 +1792,8 @@ impl Fighter {
         ) && !self.damage.pull_active
             && sub.push_speed.abs() > 1e-5
         {
-            let flat =
-                Vec3::new(self.damage.hit_dir.x, 0.0, self.damage.hit_dir.z).normalize_or_zero();
+            // `Mob::ChangeState`: shorter for a hit from above or below.
+            let flat = self.damage.hit_dir.with_y(0.0);
             let decay = if sub.push_decay > 0.0 {
                 sub.push_decay
             } else {

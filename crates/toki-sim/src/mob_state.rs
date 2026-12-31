@@ -1248,7 +1248,12 @@ impl Fighter {
         !self.air_lock
             && !self.is_on_pole()
             && self.altitude() <= GROUND_CONTACT
-            && !(self.airborne && self.velocity.y > 0.0)
+            && !(self.airborne && self.is_sent_up())
+    }
+
+    /// `Mob +0x1a90` points up: a throw that has not moved the body yet counts too.
+    fn is_sent_up(&self) -> bool {
+        self.move_velocity.y > 0.0 || (self.is_jump_moving() && self.state.jump.velocity().y > 0.0)
     }
 
     /// Height of the body's feet above the floor below.
@@ -2996,17 +3001,15 @@ impl Fighter {
             return Some(MobStateId::WallDown);
         }
 
-        let vel = self.move_velocity;
-        if vel.length_squared() > 1e-6 {
-            let mut p = pitch_of(vel);
-            let cur = self.cur_action();
-            if matches!(cur, 0xa9 | 0x116 | 0x118) {
-                p = -p;
-            } else if matches!(cur, 0x119 | 0x11a) {
-                p = 0.0;
-            }
-            self.pitch = p;
-        }
+        // The body lies along its flight. Its pitch counts from where it faces, which is back
+        // to where it came from, but for the clips that fly face first.
+        let along = pitch_of(self.move_velocity);
+        let pitch = match self.cur_action() {
+            0xa9 | 0x116 | 0x118 => along,
+            0x119 | 0x11a => 0.0,
+            _ => -along,
+        };
+        self.set_pitch(pitch, false);
         None
     }
 
@@ -3938,6 +3941,28 @@ mod tests {
         }
         assert_eq!(f.state.id, MobStateId::ShootingFw);
         assert_eq!(f.pitch_to, 0.0);
+    }
+
+    #[test]
+    fn a_launch_leaves_the_ground_before_it_moves() {
+        let mut f = fighter();
+        f.airborne = true;
+        assert!(f.on_ground());
+        f.move_velocity = Vec3::Y * 0.1;
+        assert!(!f.on_ground());
+        f.move_velocity = Vec3::Y * -0.1;
+        assert!(f.on_ground());
+    }
+
+    #[test]
+    fn a_thrown_body_lies_along_its_flight() {
+        let mut f = fighter();
+        f.airborne = true;
+        f.move_velocity = Vec3::new(0.0, 0.1, -0.2);
+        let along = pitch_of(f.move_velocity);
+        assert!(along != 0.0);
+        f.blow_down_update(FIXED_DT);
+        assert_eq!(f.pitch_to, -along);
     }
 
     #[test]
