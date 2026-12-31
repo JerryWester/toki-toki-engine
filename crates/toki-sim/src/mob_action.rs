@@ -146,9 +146,9 @@ pub struct ClipMotion {
     pub frame_count: u32,
     pub base: Option<KeyframeTrack>,
     /// `b_C_Base` itself, for clips that turn the body.
-    pub base_node: Option<EanNode>,
+    pub base_node: Option<Arc<EanNode>>,
     /// Tracks by [`Rig`] bone index; empty without a rig.
-    pub bones: Vec<(usize, EanNode)>,
+    pub bones: Vec<(usize, Arc<EanNode>)>,
 }
 
 impl ClipMotion {
@@ -197,7 +197,7 @@ impl AnimBank {
                     c.as_ref().map(|c| ClipMotion {
                         frame_count: c.frame_count,
                         base: c.node("b_C_Base").and_then(|n| n.position.clone()),
-                        base_node: c.node("b_C_Base").cloned(),
+                        base_node: c.shared_node("b_C_Base"),
                         bones: rig.map_or_else(Vec::new, |rig| {
                             c.nodes
                                 .iter()

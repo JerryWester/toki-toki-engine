@@ -39,6 +39,7 @@ use toki_formats::costume_item::Wardrobe;
 use toki_formats::cpk::CpkToc;
 #[cfg(not(target_arch = "wasm32"))]
 use toki_formats::dds::{RgbaImage, decode_dds};
+use toki_formats::ean::SharedEans;
 use toki_formats::eepk::EepkFile;
 #[cfg(not(target_arch = "wasm32"))]
 use toki_formats::emb::Emb;
@@ -1505,19 +1506,26 @@ pub fn load_characters(
     wardrobe: &Wardrobe,
     fighters: &[Fighter],
 ) -> Result<Vec<(u32, CharaAsset)>, String> {
-    use toki_formats::chara::build_character;
+    use toki_formats::chara::{COMMON_EANS, build_character_sharing};
 
     let read = |path: &str| cpk.read(path).map_err(|e| e.to_string());
     let models = read(CHARA_MODEL_PATH)?;
     let skills = SkillList::new(read(CUSTOM_SKILL_PATH), &models);
     let skill_names = ui_cpk.map(skill_names).unwrap_or_default();
+    // Those of every character are large, so all of them share one copy.
+    let eans = SharedEans::default();
+    let common = COMMON_EANS.iter().filter(|path| cpk.has(path));
+    let common = required_files(cpk, common.map(|path| path.to_string()).collect())?;
     let load = |fighter: &Fighter| {
         let (code, costume) = (fighter.code.as_str(), fighter.costume);
         let Some(def) = resolve_fighter(cpk, &models, skills.as_ref(), wardrobe, fighter) else {
             return Ok(None);
         };
-        let files = required_files(cpk, def.required_paths())?;
-        match build_character(&def, &|p: &str| files.get(p).map(Vec::as_slice)) {
+        let mut paths = def.required_paths();
+        paths.retain(|path| !common.contains_key(path));
+        let files = required_files(cpk, paths)?;
+        let file = |p: &str| files.get(p).or_else(|| common.get(p)).map(Vec::as_slice);
+        match build_character_sharing(&def, &file, &eans) {
             Ok(mut asset) => {
                 asset.name_skills(&skill_names);
                 Ok(Some(asset))
@@ -1780,7 +1788,7 @@ pub async fn load_battle_from_web_file(
     code: &str,
 ) -> Result<BattleBundle, String> {
     use std::collections::HashMap;
-    use toki_formats::chara::build_character;
+    use toki_formats::chara::build_character_sharing;
     use toki_formats::fmp::Fmp;
     use toki_formats::stage::{StageDef, build_stage, eve_map_path, map_path};
 
@@ -1837,6 +1845,7 @@ pub async fn load_battle_from_web_file(
     let models = read_web_entry(file, &toc, CHARA_MODEL_PATH).await?;
     let skills = SkillList::new(read_web_entry(file, &toc, CUSTOM_SKILL_PATH).await, &models);
     let mut characters = Vec::new();
+    let eans = SharedEans::default();
     for (fighter_id, fighter) in default_fighters().iter().enumerate() {
         let fighter_id = fighter_id as u32;
         let (chara_code, costume) = (fighter.code.as_str(), fighter.costume);
@@ -1875,7 +1884,7 @@ pub async fn load_battle_from_web_file(
             cfiles.insert(path, decoded);
         }
         let clookup = |p: &str| cfiles.get(p).map(Vec::as_slice);
-        match build_character(&cdef, &clookup) {
+        match build_character_sharing(&cdef, &clookup, &eans) {
             Ok(asset) => characters.push((fighter_id, asset)),
             Err(err) => log::warn!("Failed to build {chara_code}_{costume:03}: {err}"),
         }

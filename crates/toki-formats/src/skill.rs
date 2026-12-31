@@ -6,6 +6,8 @@
 //! `DBXV2.exe` (0x140262520 for the folder, 0x140260ba0 to 0x140261310 for the
 //! single files).
 
+use std::sync::Arc;
+
 use crate::Result;
 use crate::ai::AiRules;
 use crate::bac::BacFile;
@@ -771,7 +773,7 @@ impl SkillDef {
             bcm: part(&self.bcm, files, BcmFile::parse, warnings),
             bac: part(&self.bac, files, BacFile::parse, warnings),
             bdm: part(&self.bdm, files, BdmFile::parse, warnings),
-            ean: part(&self.ean, files, Ean::parse, warnings),
+            ean: part(&self.ean, files, |d| Ean::parse(d).map(Arc::new), warnings),
             cam_ean: part(&self.cam_ean, files, Ean::parse, warnings),
             bsa: part(&self.bsa, files, BsaFile::parse, warnings),
             shot_bdm: part(&self.shot_bdm, files, BdmFile::parse, warnings),
@@ -798,7 +800,7 @@ pub struct SkillAsset {
     pub bcm: Option<BcmFile>,
     pub bac: Option<BacFile>,
     pub bdm: Option<BdmFile>,
-    pub ean: Option<Ean>,
+    pub ean: Option<Arc<Ean>>,
     pub cam_ean: Option<Ean>,
     pub bsa: Option<BsaFile>,
     pub shot_bdm: Option<BdmFile>,

@@ -7,6 +7,7 @@
 //! in the decomp).
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use crate::Result;
 use crate::bac::BacFile;
@@ -125,7 +126,7 @@ impl EventScene {
 #[derive(Debug, Clone)]
 pub struct EventMotions {
     pub actions: BacFile,
-    pub poses: Ean,
+    pub poses: Arc<Ean>,
     pub cameras: Ean,
 }
 
@@ -149,7 +150,7 @@ impl EventMotions {
             items.any(|c| c.kind == CAMERA_KIND && usize::from(c.ean_index) == clip)
         };
         Ok(Self {
-            poses: Ean::parse_some(poses, has_pose)?,
+            poses: Arc::new(Ean::parse_some(poses, has_pose)?),
             cameras: Ean::parse_some(cameras, has_camera)?,
             actions,
         })
