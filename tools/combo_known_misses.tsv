@@ -15,3 +15,5 @@ ZMG	352	flat,high	5HLHLH	the target recovers before the ki blasts land
 ZMG	311	flat,high	6HL3H	the target recovers before the ki blasts land
 ZMG	351	flat,high	7HLHL	the target recovers before the ki blasts land
 GTX	340	flat,high	4HL	the target is tossed away, and he hits only right in front of himself
+SD4	350	flat	LHLH	from the front it passes the target; from behind it can hit
+SD4	343	flat,high	5LHL	it hits, but the target was free before: with "Guard From Start" he blocks it
