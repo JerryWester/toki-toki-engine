@@ -29,6 +29,10 @@ use crate::movie::{Drawing, MovieArt, Player, ShownPicture, UNMOVED};
 const ULTIMATE_SLOTS: std::ops::Range<usize> = 4..6;
 /// Ticks until a cut-in leaves by itself: a second.
 const SHOWN_TICKS: u64 = 60;
+/// Ticks until it has left. The burst of its end starts with frame 6 of that
+/// part and plays once, for 15 frames, as a script in the movie stops it. The
+/// player runs no scripts and would repeat it.
+const GONE_TICKS: u64 = SHOWN_TICKS + 6 + 14;
 /// Of the picture in the movie.
 const PICTURE_SIZE: [f32; 2] = [640.0, 360.0];
 /// More ticks than this since the last picture, and there is another battle.
@@ -277,7 +281,9 @@ impl CutIns {
 
     pub(crate) fn draw(&self, size: (u32, u32)) -> Drawing {
         let mut drawing = Drawing::default();
-        let mut shown: Vec<_> = self.shown.iter().collect();
+        let mut shown: Vec<_> = (self.shown.iter())
+            .filter(|(_, cut_in)| !cut_in.is_gone())
+            .collect();
         shown.sort_by_key(|(i, cut_in)| (cut_in.page, **i));
         for (_, cut_in) in shown {
             let mut matrix = UNMOVED;
@@ -289,6 +295,10 @@ impl CutIns {
 }
 
 impl CutIn {
+    fn is_gone(&self) -> bool {
+        self.ticks >= GONE_TICKS
+    }
+
     fn step(&mut self) {
         self.ticks += 1;
         if self.ticks == SHOWN_TICKS {
@@ -396,9 +406,13 @@ mod tests {
         own.update(&world, 1, Mat4::IDENTITY);
         assert!(own.shown.is_empty());
 
-        world.tick += 90;
+        world.tick += 79;
+        shown.update(&world, 0, Mat4::IDENTITY);
+        assert!(!shown.shown[&1].is_gone());
+        world.tick += 11;
         shown.update(&world, 0, Mat4::IDENTITY);
         assert_eq!(shown.shown[&1].ticks, 90);
+        assert!(shown.shown[&1].is_gone());
         world.fighters[1].lock_on = None;
         shown.update(&world, 0, Mat4::IDENTITY);
         assert!(shown.shown.is_empty());
