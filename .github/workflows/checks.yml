@@ -26,10 +26,10 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Install the headers of ALSA and udev
+      - name: Install the headers of ALSA
         run: |
           sudo apt-get update
-          sudo apt-get install -y libasound2-dev libudev-dev
+          sudo apt-get install -y libasound2-dev
 
       - name: Clippy
         run: cargo clippy --workspace --features toki-app/linux-devices --no-deps --all-targets -- -D warnings
@@ -82,3 +82,7 @@ jobs:
 
       - name: Check
         run: cargo check --workspace
+
+      # sdl3-cc-rs has its own code for each system.
+      - name: Gamepad tests
+        run: cargo test -p toki-app --lib pad
