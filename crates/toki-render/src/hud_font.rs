@@ -8,7 +8,6 @@
 use std::collections::HashMap;
 
 use fontdue::{Font, FontSettings};
-use toki_formats::dds::RgbaImage;
 
 /// The Latin letters of Zen Kaku Gothic New Bold.
 const FONT: &[u8] = include_bytes!("../assets/ZenKakuGothicNew-Bold-Latin.ttf");
@@ -237,96 +236,6 @@ pub(crate) fn blurred(inside: &[f32], width: usize, reach: usize, sigma: f32) ->
     };
     let rows = blur(inside, 1, &|i| (i % width, width));
     blur(&rows, width, &|i| (i / width, height))
-}
-
-/// Texels of [`lettering`] for one pixel of the layout.
-pub(crate) const LETTERING_SCALE: usize = 2;
-/// The room around its letters, in pixels of the layout.
-pub(crate) const LETTERING_MARGIN: f32 = 4.0;
-const LETTERING_HEIGHT: usize = 24;
-
-/// White, slanted letters with a black edge, like the words in the pictures of
-/// the game's training panel. The capitals are in the middle of the height. The
-/// proportions are measured there.
-pub(crate) fn lettering(text: &str) -> RgbaImage {
-    const SIZE: f32 = 13.6;
-    const WIDTH: f32 = 1.2;
-    const SLANT: f32 = 0.2;
-    /// The strokes are this much thicker on each side.
-    const BOLD: f32 = 0.5;
-    const EDGE: f32 = 0.8;
-    const EDGE_STRENGTH: f32 = 4.0;
-    /// The letters are drawn this much larger and then averaged.
-    const FINE: usize = 4;
-
-    let font = Font::from_bytes(FONT, FontSettings::default()).expect("the font is readable");
-    let fine = (LETTERING_SCALE * FINE) as f32;
-    let size = SIZE * fine;
-    let letters: Vec<_> = text.chars().map(|c| font.rasterize(c, size)).collect();
-    let advance: f32 = letters.iter().map(|(m, _)| m.advance_width).sum();
-    let slanted = SLANT * CAPITALS * SIZE;
-    let long = advance * WIDTH / fine + slanted + 2.0 * LETTERING_MARGIN;
-    let width = long.ceil() as usize * LETTERING_SCALE;
-    let height = LETTERING_HEIGHT * LETTERING_SCALE;
-
-    // The capitals stand on this line, in fine texels like all that follows.
-    let line = (LETTERING_HEIGHT as f32 + CAPITALS * SIZE) / 2.0 * fine;
-    let mut covered = vec![0.0; width * height];
-    let bold = BOLD * fine;
-    let reach = bold.ceil() as i32;
-    let around: Vec<[f32; 2]> = (-reach..=reach)
-        .flat_map(|y| (-reach..=reach).map(move |x| [x as f32, y as f32]))
-        .filter(|[x, y]| x.hypot(*y) <= bold)
-        .collect();
-    let share = 1.0 / (255 * FINE * FINE) as f32;
-    let mut start = LETTERING_MARGIN * fine;
-    for (metrics, letter) in &letters {
-        let (left, top) = (
-            metrics.xmin as f32,
-            metrics.ymin as f32 + metrics.height as f32,
-        );
-        // How much the letter covers at this place of the picture.
-        let inside = |x: f32, y: f32| {
-            let up = line - y;
-            let column = ((x - start - SLANT * up) / WIDTH - left).floor();
-            let row = (top - up).floor();
-            let is_in = (0.0..metrics.width as f32).contains(&column)
-                && (0.0..metrics.height as f32).contains(&row);
-            if is_in {
-                letter[row as usize * metrics.width + column as usize]
-            } else {
-                0
-            }
-        };
-        let end = start + metrics.advance_width * WIDTH;
-        let spread = slanted * fine + fine;
-        let columns = (start - spread).max(0.0) as usize..(end + spread) as usize;
-        for y in 0..height * FINE {
-            for x in columns.clone().take_while(|x| *x < width * FINE) {
-                let most = around
-                    .iter()
-                    .map(|[dx, dy]| inside(x as f32 + dx, y as f32 + dy))
-                    .max();
-                covered[y / FINE * width + x / FINE] += f32::from(most.unwrap_or(0)) * share;
-            }
-        }
-        start = end;
-    }
-
-    let sigma = EDGE * LETTERING_SCALE as f32;
-    let edge = blurred(&covered, width, (3.0 * sigma).ceil() as usize, sigma);
-    let texels = covered.iter().zip(edge).flat_map(|(inside, edge)| {
-        let inside = inside.min(1.0);
-        let edge = (edge * EDGE_STRENGTH).min(1.0);
-        let alpha = inside + (1.0 - inside) * edge;
-        let white = if alpha > 0.0 { inside / alpha } else { 0.0 };
-        [white, white, white, alpha].map(|v| (v * 255.0).round() as u8)
-    });
-    RgbaImage {
-        width: width as u32,
-        height: height as u32,
-        mips: vec![texels.collect()],
-    }
 }
 
 /// How dark the blurred letter makes its surroundings.

@@ -919,6 +919,12 @@ fn main() -> Result<(), Error> {
         displays.show_example();
         let sprites = displays.sprites(TrainingDisplay::All, true, None, (w, h));
         pass.draw(&device, &queue, &mut encoder, &view, (w, h), &sprites);
+        let text = displays.text(TrainingDisplay::All, true);
+        let mut pass = HudPass::new(&device, gamma);
+        if let Some(font) = own_font(cpk) {
+            pass.set_font(font);
+        }
+        pass.draw(&device, &queue, &mut encoder, &view, (w, h), &text);
     }
     if show_hud {
         let gamma = COLOR.remove_srgb_suffix();

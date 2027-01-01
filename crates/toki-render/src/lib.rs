@@ -1535,13 +1535,14 @@ impl Renderer {
                     layers.push((pass, sprites.into()));
                 }
             }
+            let mut training_text = Vec::new();
             if let Some((displays, pass)) = &mut self.training_hud
                 && world.training.is_some()
             {
+                let (shown, frame_data) = (self.training_display, self.shows_frame_data);
                 let own = self.pad_buttons.as_ref();
-                let sprites =
-                    displays.sprites(self.training_display, self.shows_frame_data, own, size);
-                layers.push((pass, sprites.into()));
+                layers.push((pass, displays.sprites(shown, frame_data, own, size).into()));
+                training_text = displays.text(shown, frame_data);
             }
             let mut cut_ins = self.cut_ins.as_mut().map(|(cut_ins, pass)| {
                 cut_ins.update(world, player, view_proj);
@@ -1557,6 +1558,7 @@ impl Renderer {
             } else {
                 hud::battle_text(world, player)
             };
+            text.extend(training_text);
             if let Some((palette, pass)) = &mut self.skill_palette {
                 palette.update(world, player, self.pad_buttons.as_ref());
                 layers.push((pass, palette.sprites(size).into()));

@@ -8,8 +8,10 @@
 //! (0x1401b99c4), the buttons of each line (0x1401ce4f0), what makes a move
 //! count again (0x1400f5790), and the choice of displays (0x140191fe0).
 //!
-//! The rows with the frames of an attack are the engine's own. They make the
-//! game's panel longer, and only show on request.
+//! The game's names and digits on the right are pictures. Here they are text,
+//! so that they look the same as the rows with the frames of an attack, which
+//! are the engine's own (Jerry's wish). Those make the panel longer, and only
+//! show on request.
 
 use std::collections::{HashMap, VecDeque};
 
@@ -21,8 +23,7 @@ use toki_sim::{BattleWorld, ButtonMap, Fighter, HEALTH_SHOWN};
 use crate::button_text::{ButtonSet, Control, PLUS, Way, font_pictures};
 use crate::frame_data::{FrameData, Frames};
 use crate::grip_pictures;
-use crate::hud::{self, Side};
-use crate::hud_font;
+use crate::hud::{self, Align, HudPlace, HudText, Side};
 use crate::menu::movie_textures;
 
 /// Which of the displays show, in the order of the game's setting.
@@ -59,8 +60,6 @@ const FIRST_ICON: [f32; 2] = [44.0, 192.0];
 const ICON_SIZE: f32 = 32.0;
 
 const MOST_DAMAGE: u32 = 99_999;
-/// Above this many hits, one picture takes the place of the digits.
-const MOST_HITS: u32 = 99;
 
 /// The texture of the panel, without the names of its rows.
 const PANEL: usize = 1;
@@ -68,36 +67,29 @@ const PANEL: usize = 1;
 const ROW_HEIGHT: f32 = 26.67;
 /// Where new rows are put in, with the part above again for each of them.
 const PANEL_ROW_END: f32 = 292.8;
-/// The texture with the names, and where it has the line over the fifth row.
+/// The texture with the game's names, of which only the lines between the rows
+/// are shown, and where it has the one over the fifth row.
 const NAMES: usize = 5;
 const LINE: [f32; 2] = [289.5, 295.5];
-/// The middle of the first row, and of the first new one.
-const FIRST_ROW: f32 = 204.0;
-const NEW_ROW: f32 = 337.3;
-const NEW_ROWS: [&str; 2] = ["S/A/R Frames", "Frame Advantage"];
-/// Where the names of the new rows end. The game's end at 1138, which leaves
-/// too little room for three numbers.
-const NAMES_END: f32 = 1111.0;
-/// The middle of the last digit, the way to the next one, and the room for all.
-const LAST_DIGIT: f32 = 1205.3;
-const DIGIT_WIDTH: f32 = 11.33;
-const SLASH_WIDTH: f32 = 9.0;
-const VALUE_WIDTH: f32 = 95.0;
-/// The signs that the game's digits lack.
-const SIGNS: [char; 3] = ['/', '+', '-'];
+/// The rows of the game.
+const ROWS: usize = 5;
+/// The middle of the first row.
+const FIRST_ROW: f32 = 203.5;
+const TEXT_SIZE: f32 = 17.0;
+/// Where the names and the values end.
+const NAMES_END: f32 = 1115.0;
+const VALUES_END: f32 = 1216.0;
+const NAME_WIDTH: f32 = 176.0;
+const VALUE_WIDTH: f32 = 92.0;
+/// How much wider than the game's the panel is, to the left, for the longest
+/// name. The part between these places is stretched.
+const WIDER: f32 = 44.0;
+const STRETCHED: [f32; 2] = [1060.0, 1140.0];
+/// Of the names of the damage rows.
+const YELLOW: [f32; 4] = [1.0, 0.92, 0.0, 1.0];
 
 /// More ticks than this since the last one, and the displays start afresh.
 const LONGEST_GAP: u64 = 120;
-
-/// A number of the damage display: its digits from the ones on.
-type Digits = Vec<usize>;
-
-/// The hits: ones, tens, and the picture for more than [`MOST_HITS`].
-#[derive(Debug, Clone, Copy)]
-struct HitNodes {
-    digits: [usize; 2],
-    many: usize,
-}
 
 /// The sprite tree and textures of both displays.
 #[derive(Debug, Clone)]
@@ -106,16 +98,8 @@ pub struct TrainingHudArt {
     pub textures: Vec<RgbaImage>,
     count_plate: usize,
     input_plate: usize,
-    damage: Digits,
-    combo_damage: Digits,
-    best_damage: Digits,
-    hits: HitNodes,
-    best_hits: HitNodes,
     /// The textures of the buttons, by the numbers of [`button_text`](crate::button_text).
     icons: HashMap<u16, usize>,
-    /// The textures of [`NEW_ROWS`] and [`SIGNS`].
-    names: [usize; 2],
-    signs: [usize; 3],
 }
 
 impl TrainingHudArt {
@@ -154,45 +138,17 @@ impl TrainingHudArt {
         Self::new(ems, textures, icons)
     }
 
-    fn new(
-        ems: Ems,
-        mut textures: Vec<RgbaImage>,
-        icons: HashMap<u16, usize>,
-    ) -> Result<Self, String> {
-        let mut add = |text: &str| {
-            textures.push(hud_font::lettering(text));
-            textures.len() - 1
-        };
-        let names = NEW_ROWS.map(&mut add);
-        let signs = SIGNS.map(|sign| add(sign.encode_utf8(&mut [0; 4])));
+    fn new(ems: Ems, textures: Vec<RgbaImage>, icons: HashMap<u16, usize>) -> Result<Self, String> {
         let find = |name: &str| {
             ems.find(name)
                 .ok_or_else(|| format!("{}: no node {name}", Self::PATHS[0]))
         };
-        let number = |name: &str| -> Result<Digits, String> {
-            let places = ["1", "10", "100", "1000", "10000"];
-            let nodes = places.iter().map(|place| find(&format!("{name}_{place}")));
-            nodes.collect()
-        };
-        let hits = |name: &str| -> Result<HitNodes, String> {
-            Ok(HitNodes {
-                digits: [find(&format!("{name}_1"))?, find(&format!("{name}_10"))?],
-                many: find(&format!("{name}_Z"))?,
-            })
-        };
         Ok(Self {
             count_plate: find("plt")?,
             input_plate: find("tra_plt0")?,
-            damage: number("DA")?,
-            combo_damage: number("DA_C")?,
-            best_damage: number("DA_MAX")?,
-            hits: hits("CMB")?,
-            best_hits: hits("CMB_MAX")?,
             ems,
             textures,
             icons,
-            names,
-            signs,
         })
     }
 }
@@ -600,108 +556,66 @@ impl TrainingHud {
         all
     }
 
+    /// The panel of the damage display, without its text.
     fn count_sprites(&self, frame_data: bool, size: (u32, u32)) -> Vec<Sprite> {
         let mut all = Vec::new();
-        let (art, count) = (&self.art, &self.count);
-        let mut draw = |node, pose: &Pose| art.ems.draw(node, pose, &self.sizes, &mut all);
-        draw(art.count_plate, &Pose::default());
-        let mut number = |nodes: &[usize], value: u32| {
-            let mut rest = value;
-            for (place, &node) in nodes.iter().enumerate() {
-                if place > 0 && rest == 0 {
-                    break;
-                }
-                let digit = Some((rest % 10) as f32);
-                rest /= 10;
-                draw(
-                    node,
-                    &Pose {
-                        cell_frame: digit,
-                        ..Pose::default()
-                    },
-                );
-            }
-        };
-        number(&art.damage, count.damage);
-        number(&art.combo_damage, count.combo_damage);
-        number(&art.best_damage, count.best_damage);
-        for (nodes, hits) in [(art.hits, count.hits), (art.best_hits, count.best_hits)] {
-            if hits > MOST_HITS {
-                number(&[nodes.many], 0);
-            } else {
-                number(&nodes.digits, hits);
-            }
-        }
+        let art = &self.art;
+        (art.ems).draw(art.count_plate, &Pose::default(), &self.sizes, &mut all);
         sort_sprites(&mut all);
-        if frame_data {
-            all = with_more_rows(all, NEW_ROWS.len());
-            self.frame_data_sprites(&mut all);
-        }
+        let all = with_rows(all, if frame_data { 2 } else { 0 });
+        let mut all: Vec<_> = all.iter().flat_map(widened).collect();
         on_screen(&mut all, Side::Right, size);
         all
     }
 
-    fn frame_data_sprites(&self, all: &mut Vec<Sprite>) {
-        let FrameData {
-            frames, advantage, ..
-        } = &self.frame_data;
-        let number = |n: Option<u32>| n.map_or("-".to_owned(), |n| n.to_string());
-        let frames = frames.map_or("-".to_owned(), |f| {
-            let recovery = number(f.recovery);
-            format!("{}/{}/{recovery}", f.startup, f.active)
-        });
-        let advantage = match advantage {
-            None => "-".to_owned(),
-            Some(0) => "0".to_owned(),
-            Some(n) => format!("{n:+}"),
+    /// The names and values of the damage display, which go over its panel.
+    pub fn text(&self, shown: TrainingDisplay, frame_data: bool) -> Vec<HudText> {
+        if !shown.shows_count() {
+            return Vec::new();
+        }
+        let count = &self.count;
+        let mut rows = vec![
+            ("Damage", count.damage.to_string()),
+            ("Combo Damage", count.combo_damage.to_string()),
+            ("Max Combo Damage", count.best_damage.to_string()),
+            ("Combos", count.hits.to_string()),
+            ("Max Combos", count.best_hits.to_string()),
+        ];
+        if frame_data {
+            let none = || "-".to_owned();
+            let frames = self.frame_data.frames.map_or_else(none, |f| {
+                let recovery = f.recovery.map_or_else(none, |n| n.to_string());
+                format!("{}/{}/{recovery}", f.startup, f.active)
+            });
+            let advantage = self.frame_data.advantage.map_or_else(none, |n| match n {
+                0 => "0".to_owned(),
+                _ => format!("{n:+}"),
+            });
+            rows.extend([("S/A/R Frames", frames), ("Frame Advantage", advantage)]);
+        }
+        let line = |text: String, row: usize, x, width, color| HudText {
+            place: HudPlace::Layout {
+                side: Side::Right,
+                x,
+                y: FIRST_ROW + row as f32 * ROW_HEIGHT,
+                align: Align::Right,
+            },
+            lines: vec![text],
+            size: TEXT_SIZE,
+            color,
+            has_outline: true,
+            max_width: Some(width),
+            accent: None,
         };
-        for (row, value) in [frames, advantage].iter().enumerate() {
-            let middle = NEW_ROW + row as f32 * ROW_HEIGHT;
-            let name = self.art.names[row];
-            let [width, height] = self.lettering_size(name);
-            let left = NAMES_END + hud_font::LETTERING_MARGIN - width;
-            all.push(picture(
-                name,
-                [left, middle - height / 2.0],
-                [width, height],
-            ));
-            self.value_sprites(value, middle, all);
-        }
-    }
-
-    /// A value in the game's digits, whose end is where those of the other rows
-    /// are. Long ones are squeezed.
-    fn value_sprites(&self, value: &str, middle: f32, all: &mut Vec<Sprite>) {
-        let advance = |c: char| if c == '/' { SLASH_WIDTH } else { DIGIT_WIDTH };
-        let first = all.len();
-        let end = LAST_DIGIT + DIGIT_WIDTH / 2.0;
-        let mut place = end;
-        for c in value.chars().rev() {
-            let center = place - advance(c) / 2.0;
-            place -= advance(c);
-            if let Some(digit) = c.to_digit(10) {
-                let pose = Pose {
-                    cell_frame: Some(digit as f32),
-                    offset: [center - LAST_DIGIT, middle - FIRST_ROW],
-                    ..Pose::default()
-                };
-                (self.art.ems).draw(self.art.damage[0], &pose, &self.sizes, all);
-            } else if let Some(sign) = SIGNS.iter().position(|sign| *sign == c) {
-                let texture = self.art.signs[sign];
-                let [width, height] = self.lettering_size(texture);
-                let corner = [center - width / 2.0, middle - height / 2.0];
-                all.push(picture(texture, corner, [width, height]));
-            }
-        }
-        let squeeze = (VALUE_WIDTH / (end - place)).min(1.0);
-        for [x, _] in all[first..].iter_mut().flat_map(|s| &mut s.corners) {
-            *x = end + (*x - end) * squeeze;
-        }
-    }
-
-    /// In pixels of the game's layout.
-    fn lettering_size(&self, texture: usize) -> [f32; 2] {
-        self.sizes[texture].map(|v| v as f32 / hud_font::LETTERING_SCALE as f32)
+        let rows = rows.into_iter().enumerate();
+        rows.flat_map(|(row, (name, value))| {
+            let color = if row < 3 { YELLOW } else { hud::WHITE };
+            [
+                line(name.to_owned(), row, NAMES_END, NAME_WIDTH, color),
+                line(value, row, VALUES_END, VALUE_WIDTH, hud::WHITE),
+            ]
+        })
+        .collect()
     }
 
     /// Shows these numbers and one line for each kind of move, for pictures
@@ -750,26 +664,23 @@ fn picture(texture: usize, [left, top]: [f32; 2], [width, height]: [f32; 2]) -> 
     }
 }
 
-/// Makes the panel this many rows longer, by showing one of its rows and the
-/// line between two rows again.
-fn with_more_rows(sprites: Vec<Sprite>, rows: usize) -> Vec<Sprite> {
-    let mut all = Vec::with_capacity(sprites.len() + 2 * rows + 1);
-    let downs = (1..=rows).map(|row| row as f32 * ROW_HEIGHT);
+/// Makes the panel this many rows longer, by showing one of its rows again, and
+/// puts a line between all rows.
+fn with_rows(sprites: Vec<Sprite>, more: usize) -> Vec<Sprite> {
+    let mut all = Vec::with_capacity(sprites.len() + ROWS + 2 * more);
     for sprite in sprites {
-        let bottom = sprite.corners[2][1];
+        let [top, bottom] = [sprite.corners[0][1], sprite.corners[2][1]];
         match sprite.texture {
             Some(PANEL) => {
-                all.push(strip(&sprite, [sprite.corners[0][1], PANEL_ROW_END], 0.0));
+                all.push(strip(&sprite, [top, PANEL_ROW_END], 0.0));
                 let row = [PANEL_ROW_END - ROW_HEIGHT, PANEL_ROW_END];
-                all.extend(downs.clone().map(|down| strip(&sprite, row, down)));
-                let last = rows as f32 * ROW_HEIGHT;
-                all.push(strip(&sprite, [PANEL_ROW_END, bottom], last));
+                let down = |row: usize| row as f32 * ROW_HEIGHT;
+                all.extend((1..=more).map(|i| strip(&sprite, row, down(i))));
+                all.push(strip(&sprite, [PANEL_ROW_END, bottom], down(more)));
             }
             Some(NAMES) => {
-                let lines = downs.clone().map(|down| strip(&sprite, LINE, down));
-                let lines: Vec<_> = lines.collect();
-                all.push(sprite);
-                all.extend(lines);
+                let down = |row: usize| (row as f32 - (ROWS - 1) as f32) * ROW_HEIGHT;
+                all.extend((1..ROWS + more).map(|i| strip(&sprite, LINE, down(i))));
             }
             _ => all.push(sprite),
         }
@@ -792,6 +703,30 @@ fn strip(sprite: &Sprite, [from, to]: [f32; 2], down: f32) -> Sprite {
     part
 }
 
+/// An upright sprite in three parts, the left one moved and the middle one
+/// stretched.
+fn widened(sprite: &Sprite) -> [Sprite; 3] {
+    let [left, right] = [sprite.corners[0][0], sprite.corners[1][0]];
+    let u = |x: f32| {
+        let share = (x - left) / (right - left);
+        sprite.uv[0] + (sprite.uv[2] - sprite.uv[0]) * share
+    };
+    let part = |[from, to]: [f32; 2], [new_from, new_to]: [f32; 2]| {
+        let mut part = sprite.clone();
+        (part.uv[0], part.uv[2]) = (u(from), u(to));
+        for (corner, x) in (part.corners.iter_mut()).zip([new_from, new_to, new_from, new_to]) {
+            corner[0] = x;
+        }
+        part
+    };
+    let [from, to] = STRETCHED;
+    [
+        part([left, from], [left - WIDER, from - WIDER]),
+        part([from, to], [from - WIDER, to]),
+        part([to, right], [to, right]),
+    ]
+}
+
 fn on_screen(sprites: &mut [Sprite], side: Side, size: (u32, u32)) {
     for corner in sprites.iter_mut().flat_map(|s| &mut s.corners) {
         *corner = hud::to_screen(*corner, side, size);
@@ -803,16 +738,11 @@ mod tests {
     use toki_sim::{PlayerInput, TrainingSettings};
 
     use super::*;
+    use crate::hud_font::HudFont;
 
     /// Art with the nodes of the displays and nothing on them.
     fn empty_art() -> TrainingHudArt {
-        let mut names = vec!["plt".to_owned(), "tra_plt0".to_owned()];
-        for name in ["DA", "DA_C", "DA_MAX"] {
-            names.extend(["1", "10", "100", "1000", "10000"].map(|n| format!("{name}_{n}")));
-        }
-        for name in ["CMB", "CMB_MAX"] {
-            names.extend(["1", "10", "Z"].map(|n| format!("{name}_{n}")));
-        }
+        let names = ["plt", "tra_plt0"];
         let mut file = vec![0u8; 0x20];
         file[..4].copy_from_slice(b"#EMS");
         file[0xC] = names.len() as u8;
@@ -1002,40 +932,75 @@ mod tests {
     fn frame_data_goes_below_the_hits() {
         let mut hud = TrainingHud::new(empty_art());
         hud.show_example();
-        let count =
-            |hud: &TrainingHud| hud.sprites(TrainingDisplay::Count, true, None, (1280, 720));
-        // The names, two slashes and a plus sign. The empty nodes draw no digits.
-        assert_eq!(count(&hud).len(), 5);
+        let lines = |hud: &TrainingHud, shown, frame_data| {
+            let text = hud.text(shown, frame_data);
+            text.iter().map(|t| t.lines.concat()).collect::<Vec<_>>()
+        };
+        let all = lines(&hud, TrainingDisplay::Count, true);
+        assert_eq!(all[..2], ["Damage", "2550"]);
+        assert_eq!(
+            all[8..],
+            [
+                "Max Combos",
+                "24",
+                "S/A/R Frames",
+                "12/3/25",
+                "Frame Advantage",
+                "+4"
+            ]
+        );
+        assert_eq!(lines(&hud, TrainingDisplay::All, false), all[..10]);
         hud.frame_data = FrameData::default();
-        // The names, and a dash for each value.
-        let sprites = count(&hud);
-        assert_eq!(sprites.len(), 4);
-        assert!(sprites[0].corners[1][0] < sprites[1].corners[0][0]);
-        assert!(sprites[2].corners[0][1] > sprites[0].corners[0][1]);
-        let hidden = hud.sprites(TrainingDisplay::Hidden, true, None, (1280, 720));
-        assert!(hidden.is_empty());
-    }
-
-    #[test]
-    fn long_values_do_not_run_into_the_names() {
-        let hud = TrainingHud::new(empty_art());
-        let mut sprites = Vec::new();
-        hud.value_sprites("-------------------", 0.0, &mut sprites);
-        assert_eq!(sprites.len(), 19);
-        assert!(sprites.iter().all(|s| s.corners[0][0] > NAMES_END));
+        assert_eq!(lines(&hud, TrainingDisplay::All, true)[11], "-");
+        for hidden in [TrainingDisplay::Input, TrainingDisplay::Hidden] {
+            assert!(hud.text(hidden, true).is_empty());
+        }
     }
 
     #[test]
     fn the_longer_panel_has_no_gaps() {
         let mut panel = picture(PANEL, [930.7, 171.3], [341.3, 170.7]);
         panel.z = 100.0;
-        let parts = with_more_rows(vec![panel, picture(NAMES, [0.0; 2], [1.0; 2])], 2);
-        // The names have two more lines.
-        assert_eq!(parts.len(), 7);
-        for pair in parts[..4].windows(2) {
+        let parts = with_rows(vec![panel.clone()], 2);
+        assert_eq!(parts.len(), 4);
+        for pair in parts.windows(2) {
             assert!((pair[0].corners[2][1] - pair[1].corners[0][1]).abs() < 0.01);
         }
         assert!((parts[3].corners[2][1] - 342.0 - 2.0 * ROW_HEIGHT).abs() < 0.1);
         assert_eq!((parts[0].uv[1], parts[3].uv[3]), (0.0, 1.0));
+        // Of the names, only the lines between the seven rows are left.
+        panel.texture = Some(NAMES);
+        assert_eq!(with_rows(vec![panel], 2).len(), 6);
+    }
+
+    #[test]
+    fn the_wider_panel_ends_where_the_games_does() {
+        let [left, middle, right] = widened(&picture(PANEL, [930.7, 171.3], [341.3, 170.7]));
+        assert_eq!(left.corners[1], middle.corners[0]);
+        assert_eq!(middle.corners[1], right.corners[0]);
+        assert_eq!((left.uv[2], middle.uv[2]), (middle.uv[0], right.uv[0]));
+        assert!((left.corners[0][0] - 930.7 + WIDER).abs() < 0.01);
+        assert!((right.corners[1][0] - 1272.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn no_name_is_squeezed() {
+        let hud = TrainingHud::new(empty_art());
+        let font = HudFont::new();
+        for [name, value] in hud
+            .text(TrainingDisplay::All, true)
+            .chunks(2)
+            .map(|row| [&row[0], &row[1]])
+        {
+            assert!(font.width(&name.lines[0], TEXT_SIZE as u32) <= NAME_WIDTH);
+            // All end at the same place.
+            assert!(matches!(name.place, HudPlace::Layout { x: NAMES_END, .. }));
+            assert!(matches!(
+                value.place,
+                HudPlace::Layout { x: VALUES_END, .. }
+            ));
+        }
+        // Long frames fit too.
+        assert!(font.width("100/20/50", TEXT_SIZE as u32) <= VALUE_WIDTH);
     }
 }
