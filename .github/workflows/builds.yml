@@ -70,10 +70,10 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Install the headers of ALSA and udev
+      - name: Install the headers of ALSA
         run: |
           sudo apt-get update
-          sudo apt-get install -y libasound2-dev libudev-dev
+          sudo apt-get install -y libasound2-dev
 
       - name: Build toki-desktop
         run: cargo build --release --locked -p toki-app --features linux-devices --bin toki-desktop
@@ -104,7 +104,6 @@ jobs:
           test -x try/toki-desktop
           ldd try/toki-desktop | tee libraries.txt
           grep -q libasound libraries.txt
-          grep -q libudev libraries.txt
           if grep 'not found' libraries.txt; then exit 1; fi
           code=0
           timeout 3 try/toki-matchmaker 127.0.0.1:7777 || code=$?

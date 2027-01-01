@@ -6,13 +6,12 @@ Input goes through two layers:
    mouse buttons and pad buttons are bound to functions such as "jump". This
    is the layer you change, in the options or in `controls.cfg`. It is local to
    your machine and can change in the middle of a battle, also online.
-   On Windows, [sdl3-cc-rs](https://github.com/JerryWester/sdl3-cc-rs) reads
-   8BitDo and Xbox pads, with [grip buttons](#grip-buttons) where a pad has them,
-   and gilrs reads all others (`gamepads.rs`). Other systems only have gilrs. The
-   log names the pad in use and what reads it. A game started from Steam reads
-   Steam's virtual Xbox pad through XInput first (`xinput.rs`): Windows Gaming
-   Input, which gilrs uses, can still list the real controller there, and a
-   Steam Controller's buttons mean nothing to it.
+   [sdl3-cc-rs](https://github.com/JerryWester/sdl3-cc-rs) reads the pads on all
+   systems, with [grip buttons](#grip-buttons) where a pad has them
+   (`gamepads.rs`). The log names the pad in use. On Windows, a game started from
+   Steam reads Steam's virtual Xbox pad through XInput first (`xinput.rs`). What
+   each system can't do, such as Xbox pads with a cable on macOS, is in the
+   [port's README](https://github.com/JerryWester/sdl3-cc-rs#what-works).
 2. **Function to game** (`crates/toki-sim/src/pad.rs`). Each function has a fixed
    *pad* bit (`toki_sim::input::pad`), and only these bits go into `PlayerInput`,
    which is what rollback netcode sends. A `PadLayout`, the same for everyone,
@@ -118,14 +117,18 @@ controller page. Nothing is on them at first. The menu calls them `L4`, `R4`,
 
 | Controller | L4, R4 | L5, R5 | What it needs |
 | --- | --- | --- | --- |
-| 8BitDo Ultimate 2 | L4, R4 beside the bumpers | PL, PR on the back | The Windows build and Bluetooth, or DInput mode: hold B and Home while turning it on. In XInput mode Windows does not see them. |
-| 8BitDo Pro 3 | The upper pair | The lower pair | The Windows build. Not tried. |
-| 8BitDo Ultimate 2C, Pro 2 | The only pair | | The Windows build. Not tried. |
+| 8BitDo Ultimate 2 | L4, R4 beside the bumpers | PL, PR on the back | Bluetooth, or DInput mode: hold B and Home while turning it on. In XInput mode the system does not see them. |
+| 8BitDo Pro 3 | The upper pair | The lower pair | Not in XInput mode. Not tried. |
+| 8BitDo Ultimate 2C, Pro 2 | The only pair | | Not in XInput mode. Not tried. |
 
 The game has no pictures of these buttons, so the menu and the skill list show
 [our own drawings](../crates/toki-render/assets/buttons/README.md).
 
-Other controllers get their grip buttons once sdl3-cc-rs knows them.
+Only the Ultimate 2 on Windows was tried. Many others that sdl3-cc-rs knows have
+them too, such as the Steam Controllers and the DualSense Edge. On Linux the
+system may have to allow reading such a controller directly, with the udev rules
+that come with Steam (often a package called `steam-devices`); without them it
+works, but may lack its grip buttons.
 
 For the Steam Deck, and for any other controller that Steam knows, put a keyboard
 key on the grip button in Steam's controller layout for the engine, and bind that

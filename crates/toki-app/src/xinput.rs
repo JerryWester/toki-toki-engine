@@ -1,11 +1,10 @@
 //! Gamepads through XInput, for a game that runs under Steam on Windows.
 //!
 //! With Steam Input, Steam puts a virtual Xbox pad in front of the player's
-//! controller by hooking the input functions of Windows. In Windows Gaming
-//! Input, which gilrs uses, the real controller can still be listed first, and
-//! Windows has no meaning for the buttons of one such as the Steam Controller.
-//! In XInput every pad is an Xbox pad, so nothing has to be guessed. sdl3-cc-rs
-//! has XInput too, but would list the real pad beside Steam's.
+//! controller by hooking the input functions of Windows. In XInput every pad is
+//! an Xbox pad, so the real one can't get in its way. sdl3-cc-rs leaves a pad
+//! that Steam takes care of to Steam too, but this way is the one that was
+//! tried with a Steam Controller.
 
 use crate::controls::DeviceState;
 use crate::gamepads::is_pulled;

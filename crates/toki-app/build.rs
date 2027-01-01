@@ -19,7 +19,7 @@ fn main() {
         "cargo::rustc-env=TOKI_SOURCE_CHECKSUM={}",
         source_checksum()
     );
-    // Whether there is a way to play sound and read gamepads.
+    // Whether there is a way to play sound.
     println!("cargo::rustc-check-cfg=cfg(has_devices)");
     let is_linux = std::env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "linux");
     if !is_linux || std::env::var_os("CARGO_FEATURE_LINUX_DEVICES").is_some() {
