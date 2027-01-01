@@ -82,9 +82,24 @@ const NEUTRAL_KELVIN: f32 = 6500.0;
 /// The matrix the game applies to the tone mapped image, for column vectors
 /// with 1 in the fourth component (`sub_1800706d0` in `render_pass_x64.dll`).
 pub fn color_correction(c: &SpmColorCorrection) -> Mat4 {
+    fade(c) * grading(c)
+}
+
+/// [`color_correction`] with the filter of a screen effect behind that of the stage. Both fades
+/// come last (`applyColorFilter` in `PostFxInterface.cpp`).
+pub fn color_correction_with(stage: &SpmColorCorrection, effect: &SpmColorCorrection) -> Mat4 {
+    fade(effect) * fade(stage) * grading(effect) * grading(stage)
+}
+
+/// Blends every pixel towards the tint by its alpha.
+fn fade(c: &SpmColorCorrection) -> Mat4 {
+    let tint = Vec4::from(c.tint);
+    Mat4::from_translation(tint.truncate() * tint.w) * Mat4::from_scale(Vec3::splat(1.0 - tint.w))
+}
+
+fn grading(c: &SpmColorCorrection) -> Mat4 {
     let scale = |s: Vec3| Mat4::from_scale(s);
     let contrast = Vec3::from(c.contrast);
-    let tint = Vec4::from(c.tint);
     // In the order the game multiplies them: each applies to the result of the
     // ones before it.
     [
@@ -93,8 +108,6 @@ pub fn color_correction(c: &SpmColorCorrection) -> Mat4 {
         Mat4::from_translation((Vec3::ONE - contrast) * 0.5) * scale(contrast),
         Mat4::from_translation(c.offset.into()),
         scale(white_balance(c.temperature, c.intensity)),
-        // Blends every pixel towards the tint by its alpha.
-        Mat4::from_translation(tint.truncate() * tint.w) * scale(Vec3::splat(1.0 - tint.w)),
     ]
     .into_iter()
     .fold(Mat4::IDENTITY, |all, step| step * all)
@@ -691,6 +704,24 @@ mod tests {
         };
         // ((0.5 * 0.5) * 0.8 + 0.1 + 0.1) * 2
         assert_close(apply(&c, [0.5, 0.2, 0.3]), Vec3::new(0.8, 0.4, 0.6));
+    }
+
+    #[test]
+    fn a_screen_effect_comes_after_the_stage_and_before_its_tint() {
+        let stage = SpmColorCorrection {
+            offset: [0.1; 3],
+            tint: [1.0, 1.0, 1.0, 0.5],
+            ..Default::default()
+        };
+        let effect = SpmColorCorrection {
+            scale: [0.5; 3],
+            ..Default::default()
+        };
+        let color = color_correction_with(&stage, &effect).transform_point3(Vec3::splat(0.3));
+        // (0.3 + 0.1) * 0.5, and half way to white
+        assert_close(color, Vec3::splat(0.6));
+        let same = color_correction_with(&stage, &SpmColorCorrection::default());
+        assert!(same.abs_diff_eq(color_correction(&stage), 1e-6));
     }
 
     #[test]

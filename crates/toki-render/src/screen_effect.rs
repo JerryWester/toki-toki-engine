@@ -1,15 +1,20 @@
 //! The screen effects of moves (`XG::Game::Pe`), such as the darkening while an awoken skill
-//! begins. Of their tracks two are drawn: the fills, one color over the stage and the fighters
-//! below the effects (the task "BG Fill" in `GameRenderPassTasks.cpp` of `dbxv2_slop_decomp`), and
-//! the outlines of fighters (see `chara_edge.rs`).
+//! begins. Of their tracks these are drawn: the fills, one color over the stage behind fighters and
+//! effects (the task "BG Fill" in `GameRenderPassTasks.cpp` of `dbxv2_slop_decomp`), the color
+//! filters and fades of the whole picture (see `post.rs`), and the outlines of fighters (see
+//! `chara_edge.rs`).
 
 use std::collections::HashMap;
 
-use toki_formats::bpe::{BpeFile, EdgeKey, EdgeTrack, FillKey, FillTrack, ScreenEffect};
+use toki_formats::bpe::{
+    BpeFile, EdgeKey, EdgeTrack, FadeKey, FillKey, FillTrack, FilterKey, ScreenEffect, Track,
+};
+use toki_formats::spm::SpmColorCorrection;
 use wgpu::util::DeviceExt;
 
 use crate::DEPTH_FORMAT;
 use crate::post::SCENE_FORMAT;
+use crate::sspl::CHARA_STENCIL_BIT;
 
 /// What covers the picture (`BgFillParam`).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -87,6 +92,46 @@ impl Actor {
     }
 }
 
+/// The keys around a frame and how far it is from the first to the second, if the track is on.
+fn keys_at<Key>(
+    track: &Track<Key>,
+    time: f32,
+    frame_of: impl Fn(&Key) -> u16,
+) -> Option<(&Key, &Key, f32)> {
+    let frame = time as u16;
+    if frame < track.start || frame >= track.end {
+        return None;
+    }
+    let reached = track.keys.iter().take_while(|k| frame_of(k) <= frame);
+    let index = reached.count().saturating_sub(1);
+    let first = track.keys.get(index)?;
+    let second = track.keys.get(index + 1).unwrap_or(first);
+    let rate = rate_between(frame_of(first), frame_of(second), frame);
+    Some((first, second, rate))
+}
+
+fn mix_all<const N: usize>(a: [f32; N], b: [f32; N], rate: f32) -> [f32; N] {
+    std::array::from_fn(|i| a[i] * (1.0 - rate) + b[i] * rate)
+}
+
+/// `Pe::Player::UpdateColorFilter`.
+fn filter_picture(track: &Track<FilterKey>, time: f32, colors: &mut SpmColorCorrection) {
+    let Some((a, b, rate)) = keys_at(track, time, |k| k.frame) else {
+        return;
+    };
+    [colors.saturation] = mix_all([a.saturation], [b.saturation], rate);
+    colors.scale = mix_all(a.scale, b.scale, rate);
+    colors.contrast = mix_all(a.contrast, b.contrast, rate);
+    colors.offset = mix_all(a.offset, b.offset, rate);
+}
+
+/// `Pe::Player::UpdateColorFilter40`.
+fn fade_picture(track: &Track<FadeKey>, time: f32, colors: &mut SpmColorCorrection) {
+    if let Some((a, b, rate)) = keys_at(track, time, |k| k.frame) {
+        colors.tint = mix_all(a.color, b.color, rate);
+    }
+}
+
 /// How far `frame` is from one key to the next.
 fn rate_between(from: u16, to: u16, frame: u16) -> f32 {
     if from < to {
@@ -122,6 +167,7 @@ pub struct ScreenEffects {
     file: Option<BpeFile>,
     actors: Vec<Actor>,
     fill: Option<Fill>,
+    filter: SpmColorCorrection,
     /// By fighter.
     edges: HashMap<u32, Edge>,
 }
@@ -135,6 +181,7 @@ impl ScreenEffects {
     pub fn reset(&mut self) {
         self.actors.clear();
         self.fill = None;
+        self.filter = SpmColorCorrection::default();
         self.edges.clear();
     }
 
@@ -161,7 +208,9 @@ impl ScreenEffects {
 
     fn start(&mut self, id: usize, owner: u32, is_aura: bool) {
         let Some(is_loop) = (self.effect(id))
-            .filter(|e| e.fill.is_some() || e.edge.is_some())
+            .filter(|e| {
+                e.fill.is_some() || e.filter.is_some() || e.fade.is_some() || e.edge.is_some()
+            })
             .map(|e| e.is_loop)
         else {
             return;
@@ -215,13 +264,21 @@ impl ScreenEffects {
             self.fill = None;
         }
         // The one that started last wins. What was set stays when a track is over, so a loop has
-        // no gap in the frame before it starts again.
+        // no gap in the frame before it starts again. Only the colors of the picture go back in
+        // every frame (`Pe::Runtime::RestoreStates`).
+        self.filter = SpmColorCorrection::default();
         for actor in &mut self.actors {
             let Some(effect) = file.effect(actor.effect) else {
                 continue;
             };
             if let Some(fill) = effect.fill.as_ref().and_then(|t| actor.fill(t)) {
                 self.fill = Some(fill);
+            }
+            if let Some(track) = &effect.filter {
+                filter_picture(track, actor.time, &mut self.filter);
+            }
+            if let Some(track) = &effect.fade {
+                fade_picture(track, actor.time, &mut self.filter);
             }
             if let Some(edge) = effect.edge.as_ref().and_then(|t| actor.edge(t)) {
                 self.edges.insert(actor.owner, edge);
@@ -231,6 +288,11 @@ impl ScreenEffects {
 
     pub fn fill(&self) -> Option<Fill> {
         self.fill
+    }
+
+    /// What happens to the colors of the whole picture, after the stage's own correction.
+    pub fn filter(&self) -> &SpmColorCorrection {
+        &self.filter
     }
 
     /// The outline of this fighter.
@@ -269,6 +331,17 @@ pub struct ScreenFillPass {
 impl ScreenFillPass {
     pub fn new(device: &wgpu::Device) -> Self {
         let shader = device.create_shader_module(wgpu::include_wgsl!("shaders/screen_fill.wgsl"));
+        // Everywhere but on fighters.
+        let face = wgpu::StencilFaceState {
+            compare: wgpu::CompareFunction::NotEqual,
+            ..wgpu::StencilFaceState::IGNORE
+        };
+        let stencil = wgpu::StencilState {
+            front: face,
+            back: face,
+            read_mask: CHARA_STENCIL_BIT,
+            write_mask: 0,
+        };
         let pipeline = |blend| {
             let target = |blend, write_mask| {
                 Some(wgpu::ColorTargetState {
@@ -300,7 +373,7 @@ impl ScreenFillPass {
                     format: DEPTH_FORMAT,
                     depth_write_enabled: Some(false),
                     depth_compare: Some(wgpu::CompareFunction::Always),
-                    stencil: wgpu::StencilState::default(),
+                    stencil: stencil.clone(),
                     bias: wgpu::DepthBiasState::default(),
                 }),
                 multisample: wgpu::MultisampleState::default(),
@@ -313,7 +386,7 @@ impl ScreenFillPass {
         }
     }
 
-    /// Draws into the main pass.
+    /// Draws into the main pass, once the fighters are in its stencil buffer.
     pub fn draw(&self, device: &wgpu::Device, pass: &mut wgpu::RenderPass<'_>, fill: Fill) {
         let Some(pipeline) = self.pipelines.get(fill.blend as usize) else {
             return;
@@ -333,6 +406,7 @@ impl ScreenFillPass {
         });
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &group, &[]);
+        pass.set_stencil_reference(CHARA_STENCIL_BIT);
         pass.draw(0..3, 0..1);
     }
 }
@@ -396,6 +470,33 @@ mod tests {
         assert_eq!(stopped.time, 60.0);
         stopped.time = 80.0;
         assert!((alpha(&mut stopped) - 0.2).abs() < 1e-5);
+    }
+
+    /// The flash in the middle of Beast (effect 307).
+    #[test]
+    fn a_filter_acts_within_its_track() {
+        let key = |frame, saturation, contrast| FilterKey {
+            frame,
+            saturation,
+            scale: [0.6; 3],
+            contrast: [contrast; 3],
+            offset: [0.2; 3],
+        };
+        let track = Track {
+            start: 90,
+            end: 150,
+            keys: vec![key(90, 1.0, 1.0), key(110, 0.0, 3.0)],
+        };
+        let at = |time| {
+            let mut colors = SpmColorCorrection::default();
+            filter_picture(&track, time, &mut colors);
+            colors
+        };
+        assert_eq!(at(89.0), SpmColorCorrection::default());
+        assert_eq!(at(150.0), SpmColorCorrection::default());
+        let middle = at(100.0);
+        assert_eq!((middle.saturation, middle.contrast), (0.5, [2.0; 3]));
+        assert_eq!((at(149.0).saturation, at(149.0).offset), (0.0, [0.2; 3]));
     }
 
     #[test]
