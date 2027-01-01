@@ -17,6 +17,8 @@ pub const SERVER: &str = "matchmaking_server";
 pub const PLAYER_NAME: &str = "player_name";
 /// Whether the bars of the battle HUD have numbers.
 pub const EXACT_HUD: &str = "exact_hud_values";
+/// Whether hair and cloth swing.
+pub const PHYSICS: &str = "physics_effects";
 /// Whether matches are recorded.
 pub const RECORD_REPLAYS: &str = "record_replays";
 /// Whether the gamepad shakes.
@@ -76,6 +78,11 @@ impl SavedSettings {
         self.is_on(EXACT_HUD)
     }
 
+    /// On unless it was switched off.
+    pub fn physics(&self) -> bool {
+        !self.has(PHYSICS, "no")
+    }
+
     pub fn record_replays(&self) -> bool {
         self.is_on(RECORD_REPLAYS)
     }
@@ -105,7 +112,7 @@ impl SavedSettings {
                 "voice_volume" => &mut volumes.voices,
                 // Neither a control nor a volume.
                 SERVER | PLAYER_NAME => continue,
-                EXACT_HUD | RECORD_REPLAYS | VIBRATION => {
+                EXACT_HUD | PHYSICS | RECORD_REPLAYS | VIBRATION => {
                     if !self.has(name, "yes") && !self.has(name, "no") {
                         errors.push(format!("{name} is `yes` or `no`, not `{value}`"));
                     }
@@ -247,6 +254,7 @@ mod tests {
         let errors = saved.apply(&mut controls, &mut volumes);
         let settings = Settings {
             exact_hud: saved.exact_hud(),
+            physics: saved.physics(),
             record_replays: saved.record_replays(),
             vibration: saved.vibration(),
             ..Settings::new(&controls, volumes)
@@ -272,6 +280,7 @@ mod tests {
             voices: 3,
             flick_assist: FlickAssist::Off,
             exact_hud: true,
+            physics: false,
             record_replays: true,
             vibration: false,
             bindings,

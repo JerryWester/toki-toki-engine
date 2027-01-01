@@ -24,6 +24,11 @@ const FAST: f32 = 3.0;
 /// moves farther than this in one. Both are the engine's own.
 const MAX_STEPS: u64 = 10;
 const MAX_MOVE: f32 = 3.0;
+/// How hard the joints hold, in radians a second, and how often an update works
+/// on them. The engine's own: with the library's (1e6 and 4), 47 of the game's
+/// 269 parts kept shaking at rest.
+const JOINT_FREQUENCY: f32 = 300.0;
+const ITERATIONS: usize = 16;
 /// Which layers collide, from the table that all stages share. All others only
 /// meet the stage or nothing, and those of hair and belts meet nothing.
 const COLLIDING_LAYERS: [(i32, u32, u32); 3] = [
@@ -31,19 +36,6 @@ const COLLIDING_LAYERS: [(i32, u32, u32); 3] = [
     (18, 1 << 18, 1 << 16 | 1 << 19),
     (19, 1 << 19, 1 << 18 | 1 << 19),
 ];
-
-/// The parts that were looked at with Rapier so far. The others hang still.
-const TRIED: [&str; 2] = ["GOK_000_hair_scd", "GOK_000_obi_scd"];
-
-/// Whether a part swings. `TOKI_CLOTH=all` has all of them swing, and
-/// `TOKI_CLOTH=0` none.
-pub fn is_on(part: &str) -> bool {
-    match std::env::var("TOKI_CLOTH").as_deref() {
-        Ok("all") => true,
-        Ok("0") => false,
-        _ => TRIED.iter().any(|name| name.eq_ignore_ascii_case(part)),
-    }
-}
 
 /// The bodies of one part, such as a belt.
 pub struct Secondary {
@@ -335,6 +327,7 @@ impl Sim {
         let mut world = rapier::PhysicsWorld::new();
         world.gravity = to_rapier(Vec3::Y * GRAVITY);
         world.integration_parameters.dt = 1.0 / RATE;
+        world.integration_parameters.num_solver_iterations = ITERATIONS;
         let bodies: Vec<_> = (scd.bodies.iter().zip(&bones))
             .map(|(body, bone)| Some(add_body(&mut world, body, scale, bone.as_ref()?)))
             .collect();
@@ -572,6 +565,7 @@ fn joint_data(joint: &Joint, scale: f32) -> rapier::GenericJoint {
     data.set_local_frame1(frame(1));
     data.set_local_frame2(frame(0));
     data.set_contacts_enabled(false);
+    data.softness.natural_frequency = JOINT_FREQUENCY;
     data.set_limits(AngX, limits(joint.min_angle, joint.max_angle));
     let mut axes = vec![AngX];
     if let Some(swing) = joint.swing {
@@ -971,6 +965,6 @@ mod tests {
             );
         }
         println!("{parts} parts, {restless} do not come to rest");
-        assert!(parts > 0);
+        assert!(parts > 0 && restless == 0);
     }
 }

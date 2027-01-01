@@ -44,7 +44,7 @@ pub(crate) fn shader_draws(
 
 use crate::camera::{SceneTargets, SceneView};
 use crate::lighting::{CharaDynToonLight, KeyLight};
-use crate::secondary::{self, Secondary};
+use crate::secondary::Secondary;
 use crate::shadow::ShadowMap;
 use crate::stage::address_mode;
 use crate::sub_buffer::CharaSubBufferParams;
@@ -889,7 +889,6 @@ impl CharaGpu {
             model: Mat4::IDENTITY,
             skin: Vec::new(),
             swinging: (asset.swinging.iter())
-                .filter(|part| secondary::is_on(&part.name))
                 .filter_map(|part| Secondary::new(&part.scd, &asset.skeleton, &part.bone))
                 .collect(),
             tick: None,
@@ -1317,9 +1316,10 @@ impl CharaGpu {
         model
     }
 
-    /// The update (of 60 a second) that the next pose is for.
-    pub fn set_tick(&mut self, tick: u64) {
-        self.tick = Some(tick);
+    /// The update (of 60 a second) that the next pose is for, or `None` to
+    /// have hair and cloth hang still.
+    pub fn set_tick(&mut self, tick: Option<u64>) {
+        self.tick = tick;
     }
 
     /// The clips of the face that a voice moves the mouth with, each with its

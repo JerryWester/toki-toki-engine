@@ -3,9 +3,8 @@
 How the game moves hair, belts, skirts and capes, what is known about its
 `.scd` files, and what is still missing. The files are read
 (`crates/toki-formats/src/scd.rs`), and a first port with Rapier
-(`crates/toki-render/src/secondary.rs`) moves Goku's belt and hair. All other
-parts still hang as the animation has them. Findings come from
-`DBXV2.exe` (Steam v1.27.00), every `.scd` file in `data.cpk`, and the decomp,
+(`crates/toki-render/src/secondary.rs`) swings every part in battles. Findings
+come from `DBXV2.exe` (Steam v1.27.00), every `.scd` file in `data.cpk`, and the decomp,
 which has the loader, the physics model and the joints (written, not all
 byte-exact).
 
@@ -106,13 +105,16 @@ motion that the bodies get from the model, and how a body turns its bone. Rapier
 solves the joints and moves the bodies, one update for each of the battle, 60 a
 second. After a rollback it waits until the battle is past where it was.
 
-`TOKI_CLOTH=all` has all parts swing, to try them, and `TOKI_CLOTH=0` none.
+**Physics Effects** in the Game Settings turns it on and off for all parts, also
+during a battle. It is on at first.
 
 What differs from the game or is not known:
 
-- How stiff the joints are and how fast they settle is up to Rapier. The fields
-  for that (`stabilization`, `limit_strength`) and the time factor of some bodies
-  are not used.
+- How hard the joints hold is the engine's own (`JOINT_FREQUENCY`, `ITERATIONS`),
+  chosen so that every part comes to rest: with Rapier's own values 47 of 269
+  kept shaking, one by 23 degrees an update. The file's fields for it
+  (`stabilization`, `limit_strength`) and the time factor of some bodies are not
+  used.
 - A ragdoll joint's cone is a pyramid here, since Rapier has no cone.
 - Springs count the speed after the update, or strong ones would shake.
 - The bodies start anew if the model moves more than 3 m in an update, or after
@@ -123,11 +125,11 @@ What differs from the game or is not known:
 
 Checked with every file that has a skeleton beside it (269 parts), standing,
 running, dashing and turning around in the pose of the skeleton
-(`parts_of_the_game_come_to_rest` in `secondary.rs`): none goes wrong. 47 do not
-come fully to rest: most shake by about a degree an update, the worst
-(`GHS_010_obi`) by 23. Goku's belt and hair shake by less than a third of a
-degree. An update took about 0.05 ms for each part, 0.15 ms at most, on Jerry's
-PC. None of it was compared with footage of the game.
+(`parts_of_the_game_come_to_rest` in `secondary.rs`): none goes wrong, and all
+come to rest. An update took about 0.09 ms for each part, 0.35 ms at most, on
+Jerry's PC. Goku's belt and hair, Piccolo's cape, Whis' robe and Vegeta's armor
+look right in pictures, running, stopping and standing. None of it was compared
+with footage of the game.
 
 Rapier makes the web version's `.wasm` 2.1 MB larger (7.6 to 9.7 MB), or 0.7 MB
 when compressed (2.1 to 2.8 MB), before `wasm-opt`.
@@ -162,11 +164,9 @@ In this engine, `bcs.rs` reads each part's `.scd` name, `scd.rs` reads the file,
 
 1. Done: the `.scd` reader and `toki-cpk scd`.
 2. Done: gravity, time step and the layer table.
-3. Done, not compared with footage: Goku's belt and hair (`GOK_000_obi.scd`,
-   `GOK_000_hair.scd`).
-4. Find out why 47 parts do not come to rest.
-5. Look at other hair and belts, then skirts, capes and coats, and compare them
-   with footage. Add each to `TRIED` in `secondary.rs`, or drop that list.
+3. Done: all parts swing, with a switch in the options.
+4. Compare hair, belts, skirts, capes and coats with footage of the game.
+5. Find the wind, if battles have any.
 
 This is visual only: keep it out of `toki-sim` and the rollback state.
 

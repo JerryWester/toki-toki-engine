@@ -3,7 +3,7 @@
 //!
 //! The pages, rows and texts are those of the game's options in training. What the
 //! engine has nothing for is left out. The game has no rows for the stamina
-//! breaks, for exact HUD values and for replays, and can't leave a function without a button.
+//! breaks, exact HUD values, physics and replays, and can't leave a function without a button.
 
 use toki_audio::battle::MenuSound;
 use toki_audio::mixer::Volumes;
@@ -18,7 +18,7 @@ use winit::keyboard::KeyCode;
 use crate::address::{self, DEFAULT_NAME, DEFAULT_SERVER, Of, server_address};
 use crate::controls::{Bindings, ControlSettings, Function, Input, PAD_NAMES, flick_name};
 use crate::pause::Press;
-use crate::saved_settings::{EXACT_HUD, PLAYER_NAME, RECORD_REPLAYS, SERVER, VIBRATION};
+use crate::saved_settings::{EXACT_HUD, PHYSICS, PLAYER_NAME, RECORD_REPLAYS, SERVER, VIBRATION};
 
 /// Steps of a volume. The game has 5, and starts at the loudest.
 const VOLUME_STEPS: u8 = 10;
@@ -39,6 +39,8 @@ pub struct Settings {
     pub flick_assist: FlickAssist,
     /// Numbers on the bars of the battle HUD.
     pub exact_hud: bool,
+    /// Hair and cloth swing.
+    pub physics: bool,
     /// Matches are recorded, from the next one on.
     pub record_replays: bool,
     /// The gamepad shakes.
@@ -64,6 +66,7 @@ impl Settings {
             bindings: controls.bindings.clone(),
             flick_assist: controls.flick_assist,
             exact_hud: false,
+            physics: true,
             record_replays: false,
             vibration: true,
             music: steps(volumes.music),
@@ -102,6 +105,7 @@ impl Settings {
                 ("voice_volume", percent(s.voices)),
                 ("flick_assist", flick_name(s.flick_assist).to_owned()),
                 (EXACT_HUD, yes_no(s.exact_hud)),
+                (PHYSICS, yes_no(s.physics)),
                 (RECORD_REPLAYS, yes_no(s.record_replays)),
                 (VIBRATION, yes_no(s.vibration)),
                 (SERVER, s.server.clone()),
@@ -124,6 +128,7 @@ impl Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            physics: true,
             camera: CameraOptions::default(),
             music: DEFAULT_VOLUME,
             effects: DEFAULT_VOLUME,
@@ -262,7 +267,7 @@ const CAMERA: [Line; 3] = [
     ),
 ];
 
-const GAME: [Line; 7] = [
+const GAME: [Line; 8] = [
     line(
         "Music Volume",
         "Adjust the volume of the background music that plays during the game.",
@@ -292,6 +297,11 @@ const GAME: [Line; 7] = [
         "Exact HUD Values",
         "Show health, ki and stamina as numbers on their bars.",
         Setting::Switch(|s| &mut s.exact_hud, ["OFF", "ON"]),
+    ),
+    line(
+        "Physics Effects",
+        "Have hair, belts, skirts, capes and the like swing with the movement.",
+        Setting::Switch(|s| &mut s.physics, ["OFF", "ON"]),
     ),
     line(
         "Record Replays",
@@ -1218,7 +1228,7 @@ mod tests {
     #[test]
     fn switches_are_off_until_switched_on() {
         type IsOn = fn(&Settings) -> bool;
-        let switches: [(usize, IsOn); 2] = [(5, |s| s.exact_hud), (6, |s| s.record_replays)];
+        let switches: [(usize, IsOn); 2] = [(5, |s| s.exact_hud), (7, |s| s.record_replays)];
         for (row, is_on) in switches {
             let (mut menu, mut settings) = open(Page::Game);
             for _ in 0..row {
