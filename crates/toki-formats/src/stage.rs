@@ -17,7 +17,7 @@ use std::sync::Arc;
 use glam::{Mat4, Quat, Vec3};
 
 use crate::Result;
-use crate::collision::CollisionMesh;
+use crate::collision::{CollisionMesh, LooseBody};
 use crate::cpk::CpkToc;
 use crate::dds::{self, DdsImage};
 use crate::emb::{Emb, Emm, EmmMaterial};
@@ -116,6 +116,26 @@ pub struct StageInstanceDef {
     pub role: StageRole,
 }
 
+/// A rock that can lie loose on one kind of ground. The game makes copies of it.
+#[derive(Debug, Clone)]
+pub struct StageRockDef {
+    /// The material of the ground ([`crate::collision::CollisionTriangle::material`]).
+    pub ground: u32,
+    /// 0 to 2, see [`crate::fmp::FmpRock::number`].
+    pub number: usize,
+    pub model: StageInstanceDef,
+    pub body: LooseBody,
+}
+
+/// [`StageRockDef`] with its model, which is around its own origin.
+#[derive(Debug, Clone)]
+pub struct StageRock {
+    pub ground: u32,
+    pub number: usize,
+    pub body: LooseBody,
+    pub draws: Vec<StageDraw>,
+}
+
 /// Archive path of the blades of grass that blow through a stage
 /// (`MassiveParticlesInterface::Initialize`).
 const GRASS_PATH: &str = "data/vfx/cmn/grass_tile.emb";
@@ -156,6 +176,7 @@ pub struct StageDef {
     pub collision: Arc<CollisionMesh>,
     pub particles: Option<StageParticlesDef>,
     pub effects: Vec<StageEffectDef>,
+    pub rocks: Vec<StageRockDef>,
 }
 
 impl StageDef {
@@ -195,8 +216,30 @@ impl StageDef {
             });
         }
 
+        // Rocks past the third only fly when something hits the ground, which the engine has not.
+        let rocks = (fmp.rocks.iter().filter(|rock| rock.number < 3))
+            .filter_map(|rock| {
+                let object = fmp.objects.get(rock.object)?;
+                let entity = object.entities.first()?;
+                Some(StageRockDef {
+                    ground: rock.ground,
+                    number: rock.number,
+                    model: StageInstanceDef {
+                        name: object.name.clone(),
+                        nsk: entity.visual.nsk.clone()?,
+                        emm: entity.visual.emm.clone(),
+                        emb: entity.visual.emb.clone(),
+                        transform: entity.transform,
+                        role: StageRole::Scenery,
+                    },
+                    body: rock.body.clone(),
+                })
+            })
+            .collect();
+
         let mut def = Self {
             code: code.to_owned(),
+            rocks,
             instances,
             markers: HashMap::new(),
             collision: Arc::clone(&fmp.collision),
@@ -280,13 +323,14 @@ impl StageDef {
             collision: Arc::default(),
             particles: None,
             effects: Vec::new(),
+            rocks: Vec::new(),
         })
     }
 
     /// Unique archive paths to read, in a stable order.
     pub fn required_paths(&self) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
-        for inst in &self.instances {
+        for inst in (self.instances.iter()).chain(self.rocks.iter().map(|r| &r.model)) {
             for p in [Some(&inst.nsk), inst.emm.as_ref(), inst.emb.as_ref()]
                 .into_iter()
                 .flatten()
@@ -424,6 +468,7 @@ pub struct StageAsset {
     pub collision: Arc<CollisionMesh>,
     pub particles: Option<StageParticlesAsset>,
     pub effects: Vec<StageEffectDef>,
+    pub rocks: Vec<StageRock>,
     pub warnings: Vec<String>,
 }
 
@@ -733,9 +778,8 @@ pub fn build_stage<'a>(
     };
     let mut parsed_nsks: HashMap<String, Option<Nsk>> = HashMap::new();
     let mut parsed_emms: HashMap<String, Option<Emm>> = HashMap::new();
-    let mut draws = Vec::new();
-
-    for inst in &def.instances {
+    let mut build_model = |inst: &StageInstanceDef| {
+        let mut draws = Vec::new();
         let nsk = parsed_nsks.entry(inst.nsk.clone()).or_insert_with(|| {
             let Some(bytes) = files(&inst.nsk) else {
                 cache.warnings.push(format!("missing {}", inst.nsk));
@@ -750,7 +794,7 @@ pub fn build_stage<'a>(
             }
         });
         let Some(nsk) = nsk.as_ref() else {
-            continue;
+            return draws;
         };
 
         let emm = inst.emm.as_ref().and_then(|emm_path| {
@@ -793,7 +837,17 @@ pub fn build_stage<'a>(
                 }
             }
         }
-    }
+        draws
+    };
+    let draws: Vec<StageDraw> = def.instances.iter().flat_map(&mut build_model).collect();
+    let rocks = (def.rocks.iter())
+        .map(|rock| StageRock {
+            ground: rock.ground,
+            number: rock.number,
+            body: rock.body.clone(),
+            draws: build_model(&rock.model),
+        })
+        .collect();
 
     let mut warnings = cache.warnings;
     let lighting = build_lighting(&def.code, files, &mut warnings);
@@ -818,6 +872,7 @@ pub fn build_stage<'a>(
             texture: grass.flatten(),
         }),
         effects: def.effects.clone(),
+        rocks,
         warnings,
     })
 }
@@ -1051,6 +1106,7 @@ mod tests {
             emb_paths: Vec::new(),
             emm_paths: Vec::new(),
             ema_paths: Vec::new(),
+            rocks: Vec::new(),
             collision: Arc::default(),
         };
         let def = StageDef::from_fmp("BFcel", &fmp);

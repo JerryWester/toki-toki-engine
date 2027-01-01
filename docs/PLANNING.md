@@ -122,8 +122,8 @@ These touch code that most later items build on.
 Small and independent of each other. Details in `PLACEHOLDERS.md` 1.1, 1.2 and 4.1.
 - Done: blend times, EAN types 21 and 22, the root motion flags, the
   `ShootingFw` idle, and the type 0x0f functions that Goku and Vegeta use in a
-  1v1, apart from two.
-- Left: the loose rocks around charging fighters and the wind on them (functions 0x23 and 0x24), once the physics engine is in.
+  1v1.
+- Done: the loose rocks around charging fighters and the wind on them (functions 0x23 and 0x24).
 - Guard dash and guard run turned out to belong to one transformation: see 2H.
 - **Done when** Jerry has seen idling in the air and side steps in play.
 

@@ -77,7 +77,7 @@ All hints at the bottom right can be clicked.
   default), the flick for a
   [stamina break](#stamina-break), **Exact HUD Values** (numbers on the
   health, ki and stamina bars, off by default) and **Physics Effects** (hair,
-  belts, skirts and capes swing, on by default) work at once and are saved
+  belts, skirts and capes swing and rocks fly around charging fighters, on by default) work at once and are saved
   (see [Saved options](#saved-options)). **Record Replays** (off by default, not
   in the browser) is saved too and counts from the next match on. It writes each
   match to [a file](REPLAYS.md). For the controls, see
