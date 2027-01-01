@@ -1,15 +1,16 @@
 //! The screen effects of moves (`XG::Game::Pe`), such as the darkening while an awoken skill
 //! begins. Of their tracks these are drawn: the fills, one color over the stage behind fighters and
 //! effects (the task "BG Fill" in `GameRenderPassTasks.cpp` of `dbxv2_slop_decomp`), the color
-//! filters and fades of the whole picture (see `post.rs`), its blurs (see `radial_blur.rs`), and the
-//! outlines of fighters (see `chara_edge.rs`).
+//! filters, fades and flashes of the whole picture (see `post.rs`), its blurs (see
+//! `radial_blur.rs`), the rings and waves that bend it (see `distortion.rs`), and the outlines of
+//! fighters (see `chara_edge.rs`).
 
 use std::collections::HashMap;
 
 use glam::Vec3;
 use toki_formats::bpe::{
-    BlurTrack, BpeFile, EdgeKey, EdgeTrack, FadeKey, FillKey, FillTrack, FilterKey, ScreenEffect,
-    Track,
+    BlurTrack, BpeFile, EdgeKey, EdgeTrack, ExposureKey, FadeKey, FillKey, FillTrack, FilterKey,
+    ScreenEffect, ShapeKind, ShapeTrack, Track,
 };
 use toki_formats::spm::SpmColorCorrection;
 use wgpu::util::DeviceExt;
@@ -33,6 +34,31 @@ pub struct Blur {
     pub center: Vec3,
     /// In radians, see [`crate::radial_blur`].
     pub angle: f32,
+}
+
+/// How much light the picture has.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Exposure {
+    /// Times the light of the picture, 1 leaves it alone.
+    pub scale: f32,
+    /// How much light is white.
+    pub white: f32,
+}
+
+/// A ring or wave that bends the picture, see [`crate::distortion`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Shape {
+    pub kind: ShapeKind,
+    /// How it meets the picture ([`ShapeTrack::blend`]).
+    pub blend: u8,
+    /// In the world, and how far it is moved from there towards the camera.
+    pub center: Vec3,
+    pub depth: f32,
+    /// In frames.
+    pub time: f32,
+    pub radius: f32,
+    pub color: [f32; 4],
+    pub params: [f32; 5],
 }
 
 /// Where on its fighter an effect plays (`Pe::ActorParam`).
@@ -74,9 +100,36 @@ struct Actor {
     is_stopping: bool,
     /// It belongs to the fighter's aura, not to a move.
     is_aura: bool,
+    /// How long its ring or wave has been there.
+    shape_time: Option<f32>,
 }
 
 impl Actor {
+    /// `Pe::Player::UpdateShape` and `Shape::Update`. A shape that is over begins again while
+    /// its track is on.
+    fn update_shape(&mut self, shape: &ShapeTrack, step: f32) {
+        let frame = self.time as u16;
+        let is_on = frame >= shape.track.start && frame < shape.track.end;
+        let time = self.shape_time.or(is_on.then_some(0.0)).map(|t| t + step);
+        self.shape_time = time.filter(|&t| t <= f32::from(shape.life));
+    }
+
+    fn shape(&self, shape: &ShapeTrack) -> Option<Shape> {
+        let time = self.shape_time?;
+        let (a, b, rate) = keys_around(&shape.track.keys, time as u16, |k| k.frame)?;
+        let [radius] = mix_all([a.radius], [b.radius], rate);
+        Some(Shape {
+            kind: shape.kind,
+            blend: shape.blend,
+            center: self.place,
+            depth: shape.depth,
+            time,
+            radius,
+            color: mix_all(a.color, b.color, rate).map(|c| c.clamp(0.0, 1.0)),
+            params: mix_all(a.params, b.params, rate),
+        })
+    }
+
     /// `Pe::Player::UpdateEdge`.
     fn edge(&self, track: &EdgeTrack) -> Option<Edge> {
         let frame = self.time as u16;
@@ -125,10 +178,18 @@ fn keys_at<Key>(
     if frame < track.start || frame >= track.end {
         return None;
     }
-    let reached = track.keys.iter().take_while(|k| frame_of(k) <= frame);
+    keys_around(&track.keys, frame, frame_of)
+}
+
+fn keys_around<Key>(
+    keys: &[Key],
+    frame: u16,
+    frame_of: impl Fn(&Key) -> u16,
+) -> Option<(&Key, &Key, f32)> {
+    let reached = keys.iter().take_while(|k| frame_of(k) <= frame);
     let index = reached.count().saturating_sub(1);
-    let first = track.keys.get(index)?;
-    let second = track.keys.get(index + 1).unwrap_or(first);
+    let first = keys.get(index)?;
+    let second = keys.get(index + 1).unwrap_or(first);
     let rate = rate_between(frame_of(first), frame_of(second), frame);
     Some((first, second, rate))
 }
@@ -153,6 +214,13 @@ fn fade_picture(track: &Track<FadeKey>, time: f32, colors: &mut SpmColorCorrecti
     if let Some((a, b, rate)) = keys_at(track, time, |k| k.frame) {
         colors.tint = mix_all(a.color, b.color, rate);
     }
+}
+
+/// `Pe::Player::UpdateState64`.
+fn expose_picture(track: &Track<ExposureKey>, time: f32) -> Option<Exposure> {
+    let (a, b, rate) = keys_at(track, time, |k| k.frame)?;
+    let [scale, white] = mix_all([a.exposure, a.white], [b.exposure, b.white], rate);
+    Some(Exposure { scale, white })
 }
 
 /// `Pe::Player::UpdateState60`.
@@ -202,6 +270,7 @@ pub struct ScreenEffects {
     fill: Option<Fill>,
     filter: SpmColorCorrection,
     blur: Option<Blur>,
+    exposure: Option<Exposure>,
     /// By fighter.
     edges: HashMap<u32, Edge>,
 }
@@ -217,6 +286,7 @@ impl ScreenEffects {
         self.fill = None;
         self.filter = SpmColorCorrection::default();
         self.blur = None;
+        self.exposure = None;
         self.edges.clear();
     }
 
@@ -248,10 +318,13 @@ impl ScreenEffects {
                 || e.filter.is_some()
                 || e.fade.is_some()
                 || e.edge.is_some()
+                || e.exposure.is_some()
+                || e.shape.is_some()
         };
         let Some(is_loop) = (self.effect(id)).filter(is_drawn).map(|e| e.is_loop) else {
             return;
         };
+        log::debug!("Screen effect {id} of fighter {owner}");
         self.actors.push(Actor {
             effect: id,
             owner,
@@ -262,6 +335,8 @@ impl ScreenEffects {
             is_loop,
             is_stopping: false,
             is_aura,
+            // At once, even if the track is not on yet (`Pe::Player::Start`).
+            shape_time: Some(0.0),
         });
     }
 
@@ -285,8 +360,9 @@ impl ScreenEffects {
         self.actors.retain_mut(|actor| {
             let owner = owners.get(&actor.owner);
             let is_new = std::mem::take(&mut actor.is_new);
+            let step = step * owner.map_or(1.0, |o| o.time_scale);
             if !is_new {
-                actor.time += step * owner.map_or(1.0, |o| o.time_scale);
+                actor.time += step;
             }
             if let Some(owner) = owner
                 && (is_new || effect(actor).is_some_and(|e| e.follows))
@@ -296,6 +372,9 @@ impl ScreenEffects {
             let length = effect(actor).map_or(0.0, |e| f32::from(e.length));
             if actor.time > length && actor.is_loop {
                 actor.time = 0.0;
+            }
+            if let Some(shape) = effect(actor).and_then(|e| e.shape.as_ref()) {
+                actor.update_shape(shape, step);
             }
             let plays = actor.time <= length;
             if !plays {
@@ -309,10 +388,11 @@ impl ScreenEffects {
             self.fill = None;
         }
         // The one that started last wins. What was set stays when a track is over, so a loop has
-        // no gap in the frame before it starts again. Only the colors and the blur of the
+        // no gap in the frame before it starts again. Only the colors, light and blur of the
         // picture go back in every frame (`Pe::Runtime::RestoreStates`).
         self.filter = SpmColorCorrection::default();
         self.blur = None;
+        self.exposure = None;
         for actor in &mut self.actors {
             let Some(effect) = file.effect(actor.effect) else {
                 continue;
@@ -322,6 +402,9 @@ impl ScreenEffects {
             }
             if let Some(track) = &effect.blur {
                 self.blur = blur_picture(track, actor.place, actor.time).or(self.blur);
+            }
+            if let Some(track) = &effect.exposure {
+                self.exposure = expose_picture(track, actor.time).or(self.exposure);
             }
             if let Some(track) = &effect.filter {
                 filter_picture(track, actor.time, &mut self.filter);
@@ -346,6 +429,18 @@ impl ScreenEffects {
 
     pub fn blur(&self) -> Option<Blur> {
         self.blur
+    }
+
+    pub fn exposure(&self) -> Option<Exposure> {
+        self.exposure
+    }
+
+    /// The rings and waves over the finished picture.
+    pub fn shapes(&self) -> impl Iterator<Item = Shape> {
+        self.actors.iter().filter_map(|actor| {
+            let track = self.effect(actor.effect)?.shape.as_ref()?;
+            actor.shape(track)
+        })
     }
 
     /// The outline of this fighter.
@@ -466,7 +561,7 @@ impl ScreenFillPass {
 
 #[cfg(test)]
 mod tests {
-    use toki_formats::bpe::BlurKey;
+    use toki_formats::bpe::{BlurKey, ShapeKey};
 
     use super::*;
 
@@ -495,6 +590,7 @@ mod tests {
             is_loop,
             is_stopping,
             is_aura: false,
+            shape_time: Some(0.0),
         }
     }
 
@@ -575,6 +671,60 @@ mod tests {
         assert!((angle(3.0) - 0.09).abs() < 1e-6);
         assert!((angle(9.0) - 0.01).abs() < 1e-6);
         assert_eq!(at(10.0), None);
+    }
+
+    /// Solar Flare (effect 3).
+    #[test]
+    fn a_flash_goes_from_bright_to_dark() {
+        let key = |frame, exposure, white| ExposureKey {
+            frame,
+            exposure,
+            white,
+        };
+        let track = Track {
+            start: 0,
+            end: 6,
+            keys: vec![key(0, 5.0, 10.0), key(6, 0.0, 32.0)],
+        };
+        let at = |time| expose_picture(&track, time).map(|e| (e.scale, e.white));
+        assert_eq!(at(0.0), Some((5.0, 10.0)));
+        assert_eq!(at(3.0), Some((2.5, 21.0)));
+        assert_eq!(at(6.0), None);
+    }
+
+    #[test]
+    fn a_ring_outlives_its_track_and_begins_again_while_it_is_on() {
+        let key = |frame, radius| ShapeKey {
+            frame,
+            radius,
+            color: [2.0; 4],
+            params: [0.5; 5],
+        };
+        let shape = |end, life| ShapeTrack {
+            kind: ShapeKind::Ring,
+            life,
+            blend: 0,
+            depth: 0.0,
+            track: Track {
+                start: 0,
+                end,
+                keys: vec![key(0, 1.0), key(10, 2.0)],
+            },
+        };
+        let radii = |track: &ShapeTrack| {
+            let mut actor = actor(0.0, false, false);
+            let mut step = |i| {
+                actor.time = i as f32;
+                actor.update_shape(track, 1.0);
+                actor.shape(track).map(|s| s.radius)
+            };
+            (0..12).map(&mut step).collect::<Vec<_>>()
+        };
+        let once = radii(&shape(1, 10));
+        assert_eq!(once[4], Some(1.5));
+        assert_eq!(once[9..], [Some(2.0), None, None]);
+        let again = radii(&shape(12, 5));
+        assert_eq!(again[4..7], [Some(1.5), None, Some(1.1)]);
     }
 
     #[test]

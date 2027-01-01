@@ -1,8 +1,8 @@
 //! `#BPE` (`data/pe/cmn.bpe`): the screen effects that moves start, such as the darkening of an
-//! awoken skill. An effect has tracks of several types. Only the blurs, the fills, the color
-//! filters and the outlines of fighters are read (`Pe::Track`, `TYPE_STATE60`, `TYPE_FILL`,
-//! `TYPE_COLOR_FILTER`, `TYPE_COLOR_FILTER40` and `TYPE_EDGE`); their layout is that of
-//! `Game/Pe/EffectData.h` and `Player.cpp` in `dbxv2_slop_decomp`.
+//! awoken skill. An effect has tracks of several types. Not read are the particles, the feedback
+//! and the gradients (`Pe::Track`, `TYPE_EMITTER`, `TYPE_FEEDBACK` and `TYPE_GRADIENT`) and type 7.
+//! The layout of the others is that of `Game/Pe/EffectData.h` and `Player.cpp` in
+//! `dbxv2_slop_decomp`.
 
 use crate::Result;
 use crate::bin_util::*;
@@ -12,10 +12,14 @@ const MAGIC: [u8; 4] = *b"#BPE";
 const TRACK_SIZE: usize = 0x30;
 const TRACK_BLUR: u16 = 0;
 const BLUR_KEY_SIZE: usize = 8;
+const TRACK_EXPOSURE: u16 = 1;
+const EXPOSURE_KEY_SIZE: usize = 0x10;
 const TRACK_FILTER: u16 = 2;
 const FILTER_KEY_SIZE: usize = 0x34;
 const TRACK_FADE: u16 = 3;
 const FADE_KEY_SIZE: usize = 0x18;
+const TRACK_SHAPE: u16 = 6;
+const SHAPE_KEY_SIZE: usize = 0x30;
 const TRACK_FILL: u16 = 8;
 const FILL_KEY_SIZE: usize = 0x1C;
 const TRACK_EDGE: u16 = 9;
@@ -80,6 +84,47 @@ pub struct BlurTrack {
     pub track: Track<BlurKey>,
 }
 
+/// How bright the picture is at one time (`State64Key`). The switch at +4 is off everywhere.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ExposureKey {
+    pub frame: u16,
+    /// Times the light of the picture, 1 leaves it alone.
+    pub exposure: f32,
+    /// How much light is white.
+    pub white: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShapeKind {
+    Ring,
+    Wave,
+}
+
+/// A shape at one time (`KeyFrame`), with `frame` counted from its own start.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShapeKey {
+    pub frame: u16,
+    /// In metres.
+    pub radius: f32,
+    pub color: [f32; 4],
+    /// They depend on the kind of the shape.
+    pub params: [f32; 5],
+}
+
+/// A flat shape in front of the effect's place through which the picture looks bent
+/// (`ShapeData`). It begins with the effect, and again when it is over before the track is.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShapeTrack {
+    pub kind: ShapeKind,
+    /// In frames.
+    pub life: i16,
+    /// How it meets the picture: 0 covers it, 1 adds and 2 subtracts.
+    pub blend: u8,
+    /// How far it is moved towards the camera.
+    pub depth: f32,
+    pub track: Track<ShapeKey>,
+}
+
 /// What a track does from `start` until before `end`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Track<Key> {
@@ -119,6 +164,8 @@ pub struct ScreenEffect {
     pub filter: Option<Track<FilterKey>>,
     pub fade: Option<Track<FadeKey>>,
     pub edge: Option<EdgeTrack>,
+    pub exposure: Option<Track<ExposureKey>>,
+    pub shape: Option<ShapeTrack>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -149,6 +196,7 @@ fn parse_effect(d: &[u8], at: usize) -> Result<ScreenEffect> {
     let tracks = at + u32_at(d, at + 0x0C)? as usize;
     let (mut blur, mut fill, mut edge) = (None, None, None);
     let (mut filter, mut fade) = (None, None);
+    let (mut exposure, mut shape) = (None, None);
     for i in 0..usize::from(u16_at(d, at + 0x0A)?) {
         let track = tracks + i * TRACK_SIZE;
         // The game takes the first track of each type.
@@ -167,6 +215,15 @@ fn parse_effect(d: &[u8], at: usize) -> Result<ScreenEffect> {
             TRACK_FADE if fade.is_none() => {
                 fade = Some(parse_track(d, track, FADE_KEY_SIZE, parse_fade_key)?);
             }
+            TRACK_EXPOSURE if exposure.is_none() => {
+                exposure = Some(parse_track(
+                    d,
+                    track,
+                    EXPOSURE_KEY_SIZE,
+                    parse_exposure_key,
+                )?);
+            }
+            TRACK_SHAPE if shape.is_none() => shape = parse_shape(d, track)?,
             _ => {}
         }
     }
@@ -180,6 +237,8 @@ fn parse_effect(d: &[u8], at: usize) -> Result<ScreenEffect> {
         filter,
         fade,
         edge,
+        exposure,
+        shape,
     })
 }
 
@@ -203,6 +262,40 @@ fn parse_blur_key(d: &[u8], key: usize) -> Result<BlurKey> {
     Ok(BlurKey {
         frame: u16_at(d, key)?,
         angle: f32_at(d, key + 4)?,
+    })
+}
+
+fn parse_exposure_key(d: &[u8], key: usize) -> Result<ExposureKey> {
+    Ok(ExposureKey {
+        frame: u16_at(d, key)?,
+        exposure: f32_at(d, key + 8)?,
+        white: f32_at(d, key + 0x0C)?,
+    })
+}
+
+/// `None` for a kind that the game does not draw.
+fn parse_shape(d: &[u8], at: usize) -> Result<Option<ShapeTrack>> {
+    let [kind, blend] = u16_at(d, at + 0x0A)?.to_le_bytes();
+    let kind = match kind {
+        0 => ShapeKind::Ring,
+        1 => ShapeKind::Wave,
+        _ => return Ok(None),
+    };
+    Ok(Some(ShapeTrack {
+        kind,
+        life: i16_at(d, at + 8)?,
+        blend,
+        depth: f32_at(d, at + 0x18)?,
+        track: parse_track(d, at, SHAPE_KEY_SIZE, parse_shape_key)?,
+    }))
+}
+
+fn parse_shape_key(d: &[u8], key: usize) -> Result<ShapeKey> {
+    Ok(ShapeKey {
+        frame: u16_at(d, key)?,
+        radius: f32_at(d, key + 4)?,
+        color: f32s_at(d, key + 8)?,
+        params: f32s_at(d, key + 0x18)?,
     })
 }
 
@@ -395,6 +488,69 @@ mod tests {
             },
         };
         assert_eq!(effect.blur, Some(blur));
+    }
+
+    #[test]
+    fn reads_a_flash_and_a_ring() {
+        let keys = 0x1C + 0x10 + 2 * TRACK_SIZE;
+        let mut d = vec![0u8; keys + EXPOSURE_KEY_SIZE + SHAPE_KEY_SIZE];
+        let mut put = |at: usize, bytes: &[u8]| d[at..at + bytes.len()].copy_from_slice(bytes);
+        put(0, &MAGIC);
+        put(0x12, &1u16.to_le_bytes());
+        put(0x14, &0x18u32.to_le_bytes());
+        put(0x18, &0x1Cu32.to_le_bytes());
+        put(0x1C + 0x0A, &2u16.to_le_bytes());
+        put(0x1C + 0x0C, &0x10u32.to_le_bytes());
+        let flash = 0x2C;
+        put(flash, &TRACK_EXPOSURE.to_le_bytes());
+        put(flash + 6, &6u16.to_le_bytes());
+        put(flash + 0x2A, &1u16.to_le_bytes());
+        put(flash + 0x2C, &(2 * TRACK_SIZE as u32).to_le_bytes());
+        put(keys + 8, &5f32.to_le_bytes());
+        put(keys + 0x0C, &10f32.to_le_bytes());
+        let ring = flash + TRACK_SIZE;
+        put(ring, &TRACK_SHAPE.to_le_bytes());
+        put(ring + 6, &20u16.to_le_bytes());
+        put(ring + 8, &100i16.to_le_bytes());
+        put(ring + 0x0B, &[2]);
+        put(ring + 0x18, &0.1f32.to_le_bytes());
+        put(ring + 0x2A, &1u16.to_le_bytes());
+        let key = keys + EXPOSURE_KEY_SIZE;
+        put(ring + 0x2C, &((key - ring) as u32).to_le_bytes());
+        put(key, &3u16.to_le_bytes());
+        for i in 0..11 {
+            put(key + 4 + i * 4, &(i as f32).to_le_bytes());
+        }
+
+        let file = BpeFile::parse(&d).unwrap();
+        let effect = file.effect(0).unwrap();
+        let exposure = Track {
+            start: 0,
+            end: 6,
+            keys: vec![ExposureKey {
+                frame: 0,
+                exposure: 5.0,
+                white: 10.0,
+            }],
+        };
+        assert_eq!(effect.exposure, Some(exposure));
+        let shape = ShapeTrack {
+            kind: ShapeKind::Ring,
+            life: 100,
+            blend: 2,
+            depth: 0.1,
+            track: Track {
+                start: 0,
+                end: 20,
+                keys: vec![ShapeKey {
+                    frame: 3,
+                    radius: 0.0,
+                    color: [1.0, 2.0, 3.0, 4.0],
+                    params: [5.0, 6.0, 7.0, 8.0, 9.0],
+                }],
+            },
+        };
+        assert_eq!(effect.shape, Some(shape));
     }
 
     #[test]

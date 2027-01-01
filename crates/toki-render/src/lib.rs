@@ -13,6 +13,7 @@ pub mod demo_text;
 mod dialog;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod display;
+pub mod distortion;
 pub mod frame_data;
 pub mod game_shader;
 pub mod gauge;
@@ -80,6 +81,7 @@ use crate::chara_edge::{CharaEdgePass, stencil_reference};
 use crate::combo_counter::{ComboCounter, ComboCounterArt};
 use crate::cut_in::{CutInArt, CutIns};
 use crate::demo_text::DemoTextArt;
+use crate::distortion::DistortionPass;
 use crate::game_shader::GameShaderCache;
 use crate::gauge::{GaugeArt, Gauges};
 use crate::hud::HudPass;
@@ -159,6 +161,7 @@ pub struct Renderer {
     low_rez: LowRezPass,
     chara_edge: CharaEdgePass,
     screen_fill: ScreenFillPass,
+    distortion: DistortionPass,
     hud: HudPass,
     menu_pass: MenuPass,
     /// The character and stage select, once its art is there.
@@ -442,6 +445,7 @@ impl Renderer {
         let sub_buffer = CharaSubBufferPass::new(&device, width, height);
         let low_rez = LowRezPass::new(&device, width, height, &depth_only_view);
         let screen_fill = ScreenFillPass::new(&device);
+        let distortion = DistortionPass::new(&device, config.format, gamma_format);
         let chara_edge = CharaEdgePass::new(&device);
 
         Self {
@@ -475,6 +479,7 @@ impl Renderer {
             low_rez,
             chara_edge,
             screen_fill,
+            distortion,
             hud,
             menu_pass,
             select: None,
@@ -1275,6 +1280,8 @@ impl Renderer {
             let blur = (self.vfx_observer.screen.blur())
                 .and_then(|blur| radial_blur::blur_matrix(blur, view_matrix, projection));
             self.post.set_blur(&self.queue, blur);
+            let exposure = self.vfx_observer.screen.exposure();
+            self.post.set_exposure(&self.queue, exposure);
 
             let dyn_lights: Vec<DynamicPointLight> = self
                 .vfx
@@ -1506,7 +1513,25 @@ impl Renderer {
                 self.sub_buffer.merge(&mut encoder, color, glare, true);
             }
 
-            self.post.draw(&mut encoder, view);
+            let shapes: Vec<_> = self.vfx_observer.screen.shapes().collect();
+            if shapes.is_empty() {
+                self.post.draw(&mut encoder, view);
+            } else {
+                let size = (self.config.width, self.config.height);
+                let picture = self.distortion.picture(&self.device, size);
+                self.post.draw(&mut encoder, picture);
+                let gamma_view = target.create_view(&wgpu::TextureViewDescriptor {
+                    format: Some(self.gamma_format),
+                    ..Default::default()
+                });
+                self.distortion.draw(
+                    &self.device,
+                    &mut encoder,
+                    &gamma_view,
+                    &vfx_camera,
+                    &shapes,
+                );
+            }
             if self.is_bare {
                 self.queue.submit([encoder.finish()]);
                 return;
