@@ -19,3 +19,4 @@ SD4	350	flat	LHLH	from the front it passes the target; from behind it can hit
 SD4	343	flat,high	5LHL	it hits, but the target was free before: with "Guard From Start" he blocks it
 VDS	340	flat,high	4HL	misses in the game
 FRZ	340	flat	4HL	misses in the game
+NMC	341	flat	5L2HL	misses in the game (seen with the tallest height)
