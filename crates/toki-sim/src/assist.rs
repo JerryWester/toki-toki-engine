@@ -261,6 +261,21 @@ mod tests {
     }
 
     #[test]
+    fn marks_of_a_beating_come_with_low_health_and_go_with_recovery() {
+        let mut world = one_is_out(Assist::Ki(1.0));
+        let fighter = &mut world.fighters[1];
+        let mut marks_at = |share: f32| {
+            fighter.health = fighter.max_health * share;
+            fighter.battle_damage()
+        };
+        assert_eq!(marks_at(0.51), [false, false]);
+        assert_eq!(marks_at(0.5), [true, false]);
+        assert_eq!(marks_at(0.29), [true, true]);
+        assert_eq!(marks_at(0.4), [true, false]);
+        assert_eq!(marks_at(1.0), [false, false]);
+    }
+
+    #[test]
     fn health_and_stamina_go_no_higher_than_full() {
         for assist in [Assist::Health(5.0), Assist::Stamina(5.0)] {
             let mut world = one_is_out(assist);

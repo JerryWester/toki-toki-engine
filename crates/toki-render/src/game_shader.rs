@@ -958,6 +958,20 @@ pub struct DrawMaterial {
     pub tint: Option<toki_formats::chara::Tint>,
     /// Animated `.mat.ema` color/UV overrides.
     pub anim: MaterialAnimOverrides,
+    /// Which marks of a beating show, on the materials of a fighter that have
+    /// some. Set by [`GameDraw::set_battle_damage`].
+    pub battle_damage: Option<[bool; 2]>,
+}
+
+/// Whether the toon shader `name` paints scuffs and blood
+/// (`Chara::FindStainTechniques`, `0x1402896b0`). Red and green of its DATA
+/// map say where, `MatCol1` and `MatCol2` in which colours, and red and green
+/// of `MatCol3` how much of each.
+fn has_battle_damage(name: &str) -> bool {
+    let is_stained = [["TOON", "STAIN"], ["TOON", "STN"], ["TN", "STN"]]
+        .iter()
+        .any(|parts| parts.iter().all(|part| name.contains(part)));
+    is_stained && !name.contains("STAIN1") && !name.contains("STN1")
 }
 
 /// A draw that uses a translated game technique.
@@ -1146,8 +1160,12 @@ impl GameDraw {
         Some(Self {
             pipeline: technique.pipeline(device, state),
             bind_group,
+            material: DrawMaterial {
+                battle_damage: (material.fighter && has_battle_damage(&technique.name))
+                    .then_some([false; 2]),
+                ..material
+            },
             technique,
-            material,
             own,
         })
     }
@@ -1170,6 +1188,17 @@ impl GameDraw {
     pub fn update(&mut self, queue: &wgpu::Queue, frame: &FrameConstants) {
         for slot in &mut self.own {
             slot.update(queue, &self.technique, frame, Some(&self.material));
+        }
+    }
+
+    /// Shows or hides the marks of a beating (`Chara::vf91`, `0x140283c30`), if
+    /// the material has any.
+    pub fn set_battle_damage(&mut self, marks: [bool; 2]) {
+        if (self.material.battle_damage).is_some_and(|shown| shown != marks) {
+            self.material.battle_damage = Some(marks);
+            for slot in &mut self.own {
+                slot.material = None;
+            }
         }
     }
 
@@ -1400,7 +1429,13 @@ fn material_value(name: &str, frame: &FrameConstants, material: &DrawMaterial) -
                 ),
             ] {
                 if let Some(index) = base.strip_prefix(prefix) {
-                    return Some(emm_indexed(emm, emm_prefix, index, suffixes, default).to_vec());
+                    let mut values = emm_indexed(emm, emm_prefix, index, suffixes, default);
+                    if let Some(marks) = material.battle_damage
+                        && base == "g_MaterialCol3"
+                    {
+                        [values[0], values[1]] = marks.map(|shown| f32::from(u8::from(shown)));
+                    }
+                    return Some(values.to_vec());
                 }
             }
             None
@@ -1805,6 +1840,7 @@ mod tests {
             fighter: false,
             tint: None,
             anim: MaterialAnimOverrides::default(),
+            battle_damage: None,
         }
     }
 
@@ -2047,6 +2083,35 @@ mod tests {
             Some(StageTextureRole::Reflection)
         );
         assert_eq!(stage_texture_role(None), None);
+    }
+
+    #[test]
+    fn marks_of_a_beating_show_only_when_asked_for() {
+        assert!(has_battle_damage("TOON_UNIF_STAIN3_DFD"));
+        assert!(has_battle_damage("AGE_TOON_UNIF_STAIN2_DFD"));
+        assert!(has_battle_damage("TOON_UNIF_STN3D2_XVM_DFD_NRP"));
+        assert!(!has_battle_damage("TOON_UNIF_STAIN1_DFD"));
+        assert!(!has_battle_damage("TOON_UNIF_DFD"));
+
+        let lighting = SceneLighting::default();
+        let cb = cbuffer(vec![var("g_MaterialCol3_PS", 0, 16)]);
+        let amounts = |battle_damage| {
+            let material = DrawMaterial {
+                battle_damage,
+                ..material(&[("MatCol3R", 0.5), ("MatCol3B", 0.25)])
+            };
+            floats(&fill_cbuffer(
+                &cb,
+                16,
+                &frame(&lighting, &[]),
+                Some(&material),
+            ))
+        };
+        assert_eq!(amounts(Some([false; 2])), [0.0, 0.0, 0.25, 1.0]);
+        assert_eq!(amounts(Some([true, false])), [1.0, 0.0, 0.25, 1.0]);
+        assert_eq!(amounts(Some([true; 2])), [1.0, 1.0, 0.25, 1.0]);
+        // Effects and stages keep what their material says.
+        assert_eq!(amounts(None), [0.5, 1.0, 0.25, 1.0]);
     }
 
     #[test]

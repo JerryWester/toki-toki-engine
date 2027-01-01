@@ -7,8 +7,11 @@
 //!           [--eye X,Y,Z] [--look X,Y,Z] [--at X,Y,Z] [--time SECONDS]
 //!           [--shader-cache FILE] [--no-color-correction] [--no-shadows] [--mod DIR]
 //!           [--no-culling] [--profile FRAMES] [--hud] [--hud-state H,K,S] [--hud-exact]
-//!           [--hud-buff] [--lock-on X,Y,Z] [--combo HITS] [--palette 1|2|3] [--training]
+//!           [--hud-buff] [--health SHARE] [--lock-on X,Y,Z] [--combo HITS] [--palette 1|2|3] [--training]
 //! ```
+//!
+//! `--health 0.3` shows the character as beaten up as it is in battle with that share of
+//! its health.
 //!
 //! `--hud` adds the battle HUD of a new training battle, with the game's bars
 //! from the `data1.cpk` beside the CPK, and `--hud-exact` the numbers on them. `--hud-state 0.4,0.6,0.3`
@@ -261,6 +264,7 @@ fn main() -> Result<(), Error> {
     let mut show_hud = false;
     let mut hud_state: Option<Vec3> = None;
     let mut hud_exact = false;
+    let mut health = 1.0;
     let mut hud_buff = false;
     let mut lock_target: Option<Vec3> = None;
     let mut combo = 0;
@@ -293,6 +297,7 @@ fn main() -> Result<(), Error> {
                 show_hud = true;
                 hud_state = Some(vec3(&args.next().ok_or("--hud-state H,K,S")?)?);
             }
+            "--health" => health = args.next().ok_or("--health SHARE")?.parse()?,
             "--hud-exact" => (show_hud, hud_exact) = (true, true),
             "--hud-buff" => (show_hud, hud_buff) = (true, true),
             "--lock-on" => {
@@ -715,6 +720,7 @@ fn main() -> Result<(), Error> {
             chara_light,
             dyn_toon,
             sub_buffer_params,
+            toki_sim::battle_damage(health),
         );
         if let Some(s) = &mut stage_gpu {
             s.update_game_constants(&queue, &scene);

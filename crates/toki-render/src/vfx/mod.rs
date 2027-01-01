@@ -1633,6 +1633,7 @@ fn build_cached_draw(
                 fighter: false,
                 tint: None,
                 anim: MaterialAnimOverrides::default(),
+                battle_damage: None,
             };
             GameDraw::new(
                 device,

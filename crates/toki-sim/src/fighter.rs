@@ -608,7 +608,18 @@ impl CommandMob for FighterMobView<'_> {
     }
 }
 
+/// Which marks of a beating a body shows with this share of its health: scuffs from half of
+/// it down, and blood besides from 30% (`Mob::vf37`, `0x1400da910`).
+pub fn battle_damage(health: f32) -> [bool; 2] {
+    [health <= 0.5, health <= 0.3]
+}
+
 impl Fighter {
+    /// See [`battle_damage`]. Recovered health takes the marks away again.
+    pub fn battle_damage(&self) -> [bool; 2] {
+        battle_damage(self.health / self.max_health)
+    }
+
     /// Gives the fighter the stats of its character (`SpecParamSystem::SetupStats`),
     /// with full health and stamina and no ki. `SetupStats` fills the ki too, but
     /// battles in the game mostly start without any.

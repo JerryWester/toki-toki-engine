@@ -198,7 +198,8 @@ pub struct Renderer {
     hud_edge: HudEdgePass,
     /// The format of the views that the bars are drawn on.
     gamma_format: wgpu::TextureFormat,
-    /// Leaves out everything that lies over the battle.
+    /// For a battle inside of a menu: leaves out everything that lies over it,
+    /// and the marks of a beating on the fighters.
     is_bare: bool,
 }
 
@@ -1299,6 +1300,12 @@ impl Renderer {
                         chara.chest_position().unwrap_or(fighter.position),
                         &dyn_lights,
                     );
+                    // Characters in menus stay clean, even in the battles of a demonstration.
+                    let battle_damage = if self.is_bare {
+                        [false; 2]
+                    } else {
+                        fighter.battle_damage()
+                    };
                     chara.update_game_constants_with_effects(
                         &self.queue,
                         &scene,
@@ -1306,6 +1313,7 @@ impl Renderer {
                         light,
                         dyn_toon,
                         CharaSubBufferParams::from(&fighter.sub_buffer),
+                        battle_damage,
                     );
                 }
             }
