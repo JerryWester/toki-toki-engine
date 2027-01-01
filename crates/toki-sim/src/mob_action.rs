@@ -281,6 +281,12 @@ pub mod functions {
     pub const UNTRACKED: u16 = 0x17;
     /// The same, but once the button is up the rest of the part is skipped.
     pub const HOLD_LOOP_SKIP: u16 = 0x22;
+    /// Lifts loose rocks around the fighter.
+    pub const LIFT_ROCKS: u16 = 0x23;
+    /// Blows them away.
+    pub const BLOW_ROCKS: u16 = 0x24;
+    /// The first again, with a chance, a life time and a way to go of its own.
+    pub const LIFT_ROCKS_AS: u16 = 0x4b;
     /// Hides the other fighters while the recorded camera runs.
     pub const ALONE: u16 = 0x28;
     /// Dodges basic attacks for some stamina.
@@ -289,6 +295,27 @@ pub mod functions {
     pub const DODGE_LOW_HEALTH: u16 = 0x5f;
     /// The same in one kind of form.
     pub const DODGE_IN_FORM: u16 = 0x65;
+}
+
+/// How rocks come loose around a fighter.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LooseRocks {
+    /// A factor for the game's usual chances.
+    pub chance: f32,
+    /// In seconds.
+    pub life: f32,
+    /// Whether they may go while they are in view.
+    pub may_vanish: bool,
+}
+
+impl Default for LooseRocks {
+    fn default() -> Self {
+        Self {
+            chance: 1.0,
+            life: 10.0,
+            may_vanish: false,
+        }
+    }
 }
 
 /// Codes of the ki blast skills whose throws `Mob::vf71` lets through.
@@ -2098,6 +2125,38 @@ impl MobAction {
     /// shows it.
     pub fn wants_to_be_alone(&self) -> bool {
         self.runs_function(functions::ALONE)
+    }
+
+    /// The rocks that the action has come loose around the fighter, and lifts.
+    pub fn lifts_rocks(&self) -> Option<LooseRocks> {
+        // The game asks for a flag of the fighter (`Mob +0xb0 & 0x10`) if this parameter is 1.
+        // Only one stance has it, and what the flag says is not known.
+        let is_plain = |f: &&BacFunction, condition: usize| f.params[condition] < 1.0;
+        let own = (self.running_functions(functions::LIFT_ROCKS_AS))
+            .find(|f| is_plain(f, 3))
+            .map(|f| LooseRocks {
+                chance: if (0.0..=1.0).contains(&f.params[0]) {
+                    f.params[0]
+                } else {
+                    1.0
+                },
+                life: if f.params[1] > 0.0 {
+                    f.params[1]
+                } else {
+                    LooseRocks::default().life
+                },
+                may_vanish: f.params[2] > 0.0,
+            });
+        own.or_else(|| {
+            (self.running_functions(functions::LIFT_ROCKS))
+                .find(|f| is_plain(f, 0))
+                .map(|_| LooseRocks::default())
+        })
+    }
+
+    /// Whether the action is where it blows loose rocks away.
+    pub fn blows_rocks(&self) -> bool {
+        self.runs_function(functions::BLOW_ROCKS)
     }
 
     /// Whether the action is inside a type 0x0f item of this function.

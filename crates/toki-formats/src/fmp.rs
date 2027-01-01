@@ -11,7 +11,7 @@ use glam::{Mat4, Vec4};
 
 use crate::Result;
 use crate::bin_util::*;
-use crate::collision::CollisionMesh;
+use crate::collision::{CollisionMesh, LooseBody};
 
 const OBJECT_STRIDE: usize = 0x54;
 const ENTITY_STRIDE: usize = 0x38;
@@ -94,6 +94,18 @@ pub(crate) fn is_debris_template(name: &str) -> bool {
     name.starts_with("FragmentsF")
 }
 
+/// A rock that the game throws copies of around ([`is_debris_template`]).
+#[derive(Debug, Clone)]
+pub struct FmpRock {
+    /// The ground that it lies on ([`crate::collision::CollisionTriangle::material`]).
+    pub ground: u32,
+    /// Its size, from 0. Those of 3 and more are only for blows against the ground.
+    pub number: usize,
+    /// In [`Fmp::objects`].
+    pub object: usize,
+    pub body: LooseBody,
+}
+
 /// Decoded `#FMP` map file.
 #[derive(Debug, Clone)]
 pub struct Fmp {
@@ -105,6 +117,8 @@ pub struct Fmp {
     /// Solid surfaces. A collision section that cannot be read leaves this
     /// empty, with a warning.
     pub collision: Arc<CollisionMesh>,
+    /// The rocks of each ground. One can be there for more than one ground.
+    pub rocks: Vec<FmpRock>,
 }
 
 pub(crate) fn read_mat3x4(d: &[u8], off: usize) -> Result<Mat4> {
@@ -117,6 +131,34 @@ pub(crate) fn read_mat3x4(d: &[u8], off: usize) -> Result<Mat4> {
         Vec4::new(m[6], m[7], m[8], 0.0),
         Vec4::new(m[9], m[10], m[11], 1.0),
     ))
+}
+
+/// The members of the object groups `Fragments_<ground>`. A group that reads otherwise has none.
+fn read_rocks(d: &[u8], object_offset: usize) -> Result<Vec<FmpRock>> {
+    const GROUP_STRIDE: usize = 0x0C;
+    let mut rocks = Vec::new();
+    for i in 0..u32_at(d, 0x28)? as usize {
+        let group = u32_at(d, 0x2C)? as usize + i * GROUP_STRIDE;
+        let name = cstr_at(d, u32_at(d, group)? as usize)?;
+        let ground = name.strip_prefix("Fragments_").map(str::parse);
+        let Some(Ok(ground)) = ground else {
+            continue;
+        };
+        let members = u32_at(d, group + 8)? as usize;
+        for number in 0..u32_at(d, group + 4)? as usize {
+            let object = u16_at(d, members + number * 2)? as usize;
+            let record = object_offset + object * OBJECT_STRIDE;
+            if let Some(body) = LooseBody::of_object(d, record)? {
+                rocks.push(FmpRock {
+                    ground,
+                    number,
+                    object,
+                    body,
+                });
+            }
+        }
+    }
+    Ok(rocks)
 }
 
 fn read_string_table(d: &[u8], count_off: usize, table_off: usize) -> Result<Vec<String>> {
@@ -267,7 +309,7 @@ impl Fmp {
         }
 
         let placed = objects.iter().enumerate();
-        let collision = CollisionMesh::from_fmp(
+        let mut collision = CollisionMesh::from_fmp(
             d,
             placed.map(|(i, o): (usize, &FmpObject)| {
                 (o.name.as_str(), obj_offset + i * OBJECT_STRIDE, o.transform)
@@ -278,6 +320,11 @@ impl Fmp {
             warnings: vec![format!("collision: {e}")],
         });
 
+        let rocks = read_rocks(d, obj_offset).unwrap_or_else(|e| {
+            collision.warnings.push(format!("no loose rocks: {e}"));
+            Vec::new()
+        });
+
         Ok(Self {
             objects,
             nsk_paths,
@@ -285,6 +332,7 @@ impl Fmp {
             emm_paths,
             ema_paths,
             collision: Arc::new(collision),
+            rocks,
         })
     }
 

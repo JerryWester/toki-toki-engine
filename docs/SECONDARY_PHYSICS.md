@@ -106,7 +106,8 @@ solves the joints and moves the bodies, one update for each of the battle, 60 a
 second. After a rollback it waits until the battle is past where it was.
 
 **Physics Effects** in the Game Settings turns it on and off for all parts, also
-during a battle. It is on at first.
+during a battle, and the loose rocks around charging fighters with them (by
+Jerry's wish). It is on at first.
 
 What differs from the game or is not known:
 

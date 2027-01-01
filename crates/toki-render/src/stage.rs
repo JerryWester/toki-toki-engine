@@ -110,17 +110,101 @@ impl Layer {
     }
 }
 
+/// The draws of the stage's loose rocks, each with the index of its rock.
+fn rock_draws(stage: &StageAsset) -> impl Iterator<Item = (usize, &StageDraw)> {
+    (stage.rocks.iter().enumerate()).flat_map(|(i, rock)| rock.draws.iter().map(move |d| (i, d)))
+}
+
 /// What of the game's shaders a stage is drawn with.
 pub(crate) fn shader_draws(
     stage: &StageAsset,
 ) -> impl Iterator<Item = (&str, VertexSource, MaterialState)> {
-    stage.draws.iter().filter_map(|d| {
+    (stage.draws.iter().chain(rock_draws(stage).map(|(_, d)| d))).filter_map(|d| {
         let emm = &d.game.as_ref()?.emm;
         let state = MaterialState {
             mirrored: d.material.role == StageRole::Reflected,
             ..MaterialState::on(VertexSource::Stage, Some(emm))
         };
         Some((emm.shader.as_str(), VertexSource::Stage, state))
+    })
+}
+
+/// The loose rocks of a stage ([`crate::rocks`]). All copies of a rock are one draw, whose
+/// geometry is made anew for each frame.
+struct RockDraws {
+    /// One for each of `sources`.
+    draws: Vec<DrawCall>,
+    sources: Vec<RockSource>,
+    vertex_buffer: wgpu::Buffer,
+    index_buffer: wgpu::Buffer,
+}
+
+/// A part of a rock's model.
+struct RockSource {
+    /// In [`StageAsset::rocks`].
+    rock: usize,
+    vertices: Vec<GpuVertex>,
+    indices: Vec<u32>,
+}
+
+impl RockDraws {
+    /// Puts copies of the rocks at `places`, each with its index in [`StageAsset::rocks`].
+    fn place(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, places: &[(usize, Mat4)]) {
+        let mut vertices: Vec<GpuVertex> = Vec::new();
+        let mut indices: Vec<u32> = Vec::new();
+        for (source, draw) in self.sources.iter().zip(&mut self.draws) {
+            (draw.first_index, draw.base_vertex) = (indices.len() as u32, vertices.len() as i32);
+            let (mut low, mut high) = (Vec3::MAX, Vec3::MIN);
+            let copies = places.iter().filter(|(rock, _)| *rock == source.rock);
+            for (copy, (_, place)) in copies.enumerate() {
+                let first = (copy * source.vertices.len()) as u32;
+                indices.extend(source.indices.iter().map(|i| first + i));
+                vertices.extend(source.vertices.iter().map(|v| {
+                    let turn = |n: [f32; 3]| place.transform_vector3(n.into()).into();
+                    let position = place.transform_point3(v.position.into());
+                    (low, high) = (low.min(position), high.max(position));
+                    GpuVertex {
+                        position: position.into(),
+                        normal: turn(v.normal),
+                        tangent: turn(v.tangent),
+                        ..*v
+                    }
+                }));
+            }
+            draw.index_count = indices.len() as u32 - draw.first_index;
+            draw.bounds = (low, high);
+            draw.center = (low + high) * 0.5;
+        }
+        let (vertices, indices) = (
+            bytemuck::cast_slice(&vertices),
+            bytemuck::cast_slice(&indices),
+        );
+        for (buffer, bytes, usage) in [
+            (
+                &mut self.vertex_buffer,
+                vertices,
+                wgpu::BufferUsages::VERTEX,
+            ),
+            (&mut self.index_buffer, indices, wgpu::BufferUsages::INDEX),
+        ] {
+            if buffer.size() < bytes.len() as u64 {
+                *buffer = rock_buffer(device, usage, bytes.len().next_power_of_two());
+            }
+            queue.write_buffer(buffer, 0, bytes);
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.draws.iter().all(|d| d.index_count == 0)
+    }
+}
+
+fn rock_buffer(device: &wgpu::Device, usage: wgpu::BufferUsages, size: usize) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("stage-rocks"),
+        size: size as u64,
+        usage: usage | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
     })
 }
 
@@ -162,6 +246,7 @@ pub struct StageGpu {
     draws: Vec<DrawCall>,
     /// `REF*` objects, drawn only into the floor reflection.
     reflected: Vec<DrawCall>,
+    rocks: RockDraws,
     has_water: bool,
     /// Snow, embers, confetti or grass.
     particles: Option<StageParticles>,
@@ -351,9 +436,8 @@ impl StageGpu {
 
         let sampler = stage_sampler(device, TextureAddress::Wrap, TextureAddress::Wrap);
         let mut samplers: HashMap<(TextureAddress, TextureAddress), wgpu::Sampler> = HashMap::new();
-        for slot in stage
-            .draws
-            .iter()
+        let all_draws = || (stage.draws.iter()).chain(rock_draws(stage).map(|(_, d)| d));
+        for slot in all_draws()
             .filter_map(|d| d.game.as_ref())
             .flat_map(|g| &g.slots)
         {
@@ -368,18 +452,31 @@ impl StageGpu {
         let mut reflected = Vec::new();
         let mut buffers = Vec::with_capacity(stage.draws.len());
 
-        for d in &stage.draws {
+        let mut rock_calls = Vec::new();
+        let mut rock_sources = Vec::new();
+
+        let rocks = rock_draws(stage).map(|(rock, d)| (Some(rock), d));
+        for (rock, d) in (stage.draws.iter().map(|d| (None, d))).chain(rocks) {
             let base_vertex = vertices.len() as i32;
             let first_index = indices.len() as u32;
-            vertices.extend(d.vertices.iter().map(|v| GpuVertex {
+            let own_vertices = d.vertices.iter().map(|v| GpuVertex {
                 position: v.position,
                 normal: v.normal,
                 uv: v.uv,
                 uv2: v.uv2,
                 color: v.color,
                 tangent: v.tangent,
-            }));
-            indices.extend_from_slice(&d.indices);
+            });
+            if let Some(rock) = rock {
+                rock_sources.push(RockSource {
+                    rock,
+                    vertices: own_vertices.collect(),
+                    indices: d.indices.clone(),
+                });
+            } else {
+                vertices.extend(own_vertices);
+                indices.extend_from_slice(&d.indices);
+            }
 
             let mut reads_scene_depth = false;
             let mut reads_reflection = false;
@@ -502,7 +599,11 @@ impl StageGpu {
             });
             buffers.push(buffer);
 
-            let list = if mirrored { &mut reflected } else { &mut draws };
+            let list = match rock {
+                Some(_) => &mut rock_calls,
+                None if mirrored => &mut reflected,
+                None => &mut draws,
+            };
             let bounds = (Vec3::from(d.bounds_min), Vec3::from(d.bounds_max));
             list.push(DrawCall {
                 layer,
@@ -510,7 +611,11 @@ impl StageGpu {
                 game,
                 bind_group,
                 first_index,
-                index_count: d.indices.len() as u32,
+                index_count: match rock {
+                    // Until there are copies of it.
+                    Some(_) => 0,
+                    None => d.indices.len() as u32,
+                },
                 base_vertex,
                 center: (bounds.0 + bounds.1) * 0.5,
                 bounds,
@@ -561,6 +666,12 @@ impl StageGpu {
             index_buffer,
             draws,
             reflected,
+            rocks: RockDraws {
+                draws: rock_calls,
+                sources: rock_sources,
+                vertex_buffer: rock_buffer(device, wgpu::BufferUsages::VERTEX, 4),
+                index_buffer: rock_buffer(device, wgpu::BufferUsages::INDEX, 4),
+            },
             cull: true,
             has_water: stage
                 .draws
@@ -597,6 +708,11 @@ impl StageGpu {
             self.cull,
             GlareTarget::Stage,
         );
+        if !self.rocks.is_empty() {
+            let (shared, draws) = (&mut self.shared_cbuffers, &mut self.rocks.draws);
+            // Those without a copy have bounds that nothing can see.
+            fill_constants(queue, view, shared, draws, true, GlareTarget::Stage);
+        }
         if self.needs_reflection() {
             let lighting = reflection::lighting(view.lighting);
             fill_constants(
@@ -607,6 +723,19 @@ impl StageGpu {
                 self.cull,
                 GlareTarget::None,
             );
+        }
+    }
+
+    /// Puts the stage's loose rocks at `places`, each with its index in [`StageAsset::rocks`].
+    /// Before [`Self::update_game_constants`].
+    pub fn place_rocks(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        places: &[(usize, Mat4)],
+    ) {
+        if !(places.is_empty() && self.rocks.is_empty()) {
+            self.rocks.place(device, queue, places);
         }
     }
 
@@ -651,6 +780,11 @@ impl StageGpu {
         self.draw_sorted(&mut pass, camera, list, Layer::MainBlend, scene.eye, false);
         self.draw_layer(&mut pass, camera, list, Layer::MainAdditive, false);
         self.draw_layer(&mut pass, camera, list, Layer::MainSubtract, false);
+    }
+
+    fn bind_rocks(&self, pass: &mut wgpu::RenderPass) {
+        pass.set_vertex_buffer(0, self.rocks.vertex_buffer.slice(..));
+        pass.set_index_buffer(self.rocks.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
     }
 
     fn bind_geometry(&self, pass: &mut wgpu::RenderPass) {
@@ -741,12 +875,20 @@ impl StageGpu {
     /// are light shafts and painted-on shadows.
     pub fn draw_shadow(&self, pass: &mut wgpu::RenderPass) {
         self.bind_geometry(pass);
+        self.draw_shadows_of(pass, &self.draws);
+        if !self.rocks.is_empty() {
+            self.bind_rocks(pass);
+            self.draw_shadows_of(pass, &self.rocks.draws);
+        }
+    }
+
+    fn draw_shadows_of(&self, pass: &mut wgpu::RenderPass, draws: &[DrawCall]) {
         for (cutout, pipeline) in [
             (false, &self.shadow_pipeline),
             (true, &self.shadow_cutout_pipeline),
         ] {
             pass.set_pipeline(pipeline);
-            for d in &self.draws {
+            for d in draws {
                 if d.casts_shadow && d.layer == Layer::MainOpaque && d.cutout == cutout {
                     pass.set_bind_group(1, &d.bind_group, &[]);
                     pass.draw_indexed(
@@ -763,6 +905,10 @@ impl StageGpu {
     pub fn draw_opaque(&self, pass: &mut wgpu::RenderPass, camera_bg: &wgpu::BindGroup) {
         self.bind_geometry(pass);
         self.draw_layer(pass, camera_bg, &self.draws, Layer::MainOpaque, true);
+        if !self.rocks.is_empty() {
+            self.bind_rocks(pass);
+            self.draw_layer(pass, camera_bg, &self.rocks.draws, Layer::MainOpaque, true);
+        }
     }
 
     /// Draws water.

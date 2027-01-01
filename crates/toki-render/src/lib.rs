@@ -39,6 +39,7 @@ pub mod quest_menu;
 pub mod quest_result;
 mod radial_blur;
 pub mod reflection;
+mod rocks;
 pub mod room_list;
 pub mod scene_depth;
 pub mod scouter;
@@ -182,6 +183,8 @@ pub struct Renderer {
     exact_hud: bool,
     /// Whether hair and cloth swing.
     has_physics: bool,
+    /// Those that come loose around fighters; some stages have none.
+    rocks: Option<rocks::Rocks>,
     lock_cursor: Option<(LockCursor, SpritePass)>,
     combo_counter: Option<(ComboCounter, SpritePass)>,
     training_hud: Option<(TrainingHud, SpritePass)>,
@@ -499,6 +502,7 @@ impl Renderer {
             gauges: None,
             exact_hud: false,
             has_physics: true,
+            rocks: None,
             lock_cursor: None,
             combo_counter: None,
             training_hud: None,
@@ -537,6 +541,7 @@ impl Renderer {
         self.environment_toon = stage.lighting.environment_toon.clone();
         (self.vfx).set_environment_toon(&self.device, &self.queue, self.environment_toon.as_ref());
         self.dyn_toon_light = stage.lighting.dyn_toon_light.clone();
+        self.rocks = rocks::Rocks::new(stage, rocks::Limits::chosen());
         self.stage = Some(StageGpu::new(
             &self.device,
             &self.queue,
@@ -650,9 +655,18 @@ impl Renderer {
         self.gauges = Some((Gauges::new(art), pass));
     }
 
-    /// Whether hair, belts, skirts and capes swing in battles.
+    /// Whether hair, belts, skirts and capes swing in battles, and rocks come loose.
     pub fn set_physics(&mut self, is_on: bool) {
         self.has_physics = is_on;
+        if !is_on {
+            self.clear_rocks();
+        }
+    }
+
+    fn clear_rocks(&mut self) {
+        if let Some(rocks) = &mut self.rocks {
+            rocks.clear();
+        }
     }
 
     /// Whether the bars show their exact numbers. Without the game's art there
@@ -797,6 +811,9 @@ impl Renderer {
     /// even when it covers several ticks.
     pub fn note_vfx_tick(&mut self, world: &BattleWorld) {
         self.vfx_observer.note_tick(world);
+        if let Some(rocks) = self.rocks.as_mut().filter(|_| self.has_physics) {
+            rocks.note_tick(world);
+        }
         self.note_training_tick(world);
     }
 
@@ -818,6 +835,7 @@ impl Renderer {
     /// Sets the active stage's code and VFX ID (in `vfx_spec.ers` group `1`) and resets active VFX.
     pub fn reset_vfx_for_stage(&mut self, stage_code: &str, stage_vfx_id: i32) {
         self.vfx.clear_active();
+        self.clear_rocks();
         self.vfx_observer.reset();
         self.vfx_observer.set_stage(stage_code, stage_vfx_id);
     }
@@ -827,6 +845,7 @@ impl Renderer {
     /// `shots`, the [`Self::shot_effects`] of that time.
     pub fn restart_vfx(&mut self, shots: ShotEffects) {
         self.vfx.clear_active();
+        self.clear_rocks();
         self.vfx_observer.jump(shots);
     }
 
@@ -1201,6 +1220,11 @@ impl Renderer {
             let cam_uniform = CameraUniform::new(&scene);
             self.queue
                 .write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&cam_uniform));
+            if let Some(rocks) = &mut self.rocks {
+                rocks.retire(projection * view_matrix);
+                let places: Vec<_> = rocks.places().collect();
+                stage.place_rocks(&self.device, &self.queue, &places);
+            }
             stage.update_game_constants(&self.queue, &scene);
             stage.update_particles(&self.queue, &mut encoder, &scene, world.tick);
 

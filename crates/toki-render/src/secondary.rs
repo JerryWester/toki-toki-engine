@@ -14,9 +14,9 @@ use toki_formats::esk::Esk;
 use toki_formats::scd::{Body, Joint, Motion, Scd, Shape, Spring, Turn};
 
 /// Updates a second.
-const RATE: f32 = 60.0;
+pub(crate) const RATE: f32 = 60.0;
 /// `m_gravity` in the settings of the stages (`#FMP`).
-const GRAVITY: f32 = -9.8;
+pub(crate) const GRAVITY: f32 = -9.8;
 /// From this speed of the model on the drag works against it, not against that
 /// of the body.
 const FAST: f32 = 3.0;
@@ -162,11 +162,11 @@ impl Place {
 }
 
 // Rapier has another version of glam.
-fn to_rapier(v: Vec3) -> rapier::Vector {
+pub(crate) fn to_rapier(v: Vec3) -> rapier::Vector {
     rapier::Vector::from_array(v.to_array())
 }
 
-fn from_rapier(v: rapier::Vector) -> Vec3 {
+pub(crate) fn from_rapier(v: rapier::Vector) -> Vec3 {
     Vec3::from_array(v.to_array())
 }
 

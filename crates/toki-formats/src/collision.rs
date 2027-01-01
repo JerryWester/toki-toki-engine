@@ -9,7 +9,7 @@
 //! world-space triangles.
 //! Only the intact state of destructible objects is read.
 
-use glam::{Mat4, Vec3};
+use glam::{Mat4, Quat, Vec3};
 
 use crate::bin_util::*;
 use crate::fmp::{is_quest_object, read_mat3x4};
@@ -268,6 +268,75 @@ impl ColliderTree<'_> {
     }
 }
 
+/// What a loose piece of the stage is as a body.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LooseBody {
+    /// The corners of its convex shape.
+    pub points: Vec<Vec3>,
+    /// In kilograms.
+    pub mass: f32,
+    pub center_of_mass: Vec3,
+    /// Around the axes of `inertia_rotation`, for a mass of one.
+    pub unit_inertia: Vec3,
+    pub inertia_rotation: Quat,
+    pub friction: f32,
+    pub restitution: f32,
+    pub linear_damping: f32,
+    pub angular_damping: f32,
+}
+
+impl LooseBody {
+    /// The body of the object whose record is at `record`, if its first collider has one.
+    pub(crate) fn of_object(d: &[u8], record: usize) -> Result<Option<Self>> {
+        const MATERIAL_STRIDE: usize = 0x18;
+        const MOTION_STRIDE: usize = 0x1C;
+
+        let offset_at = |at: usize| u32_at(d, at).map(|v| v as usize);
+        if u32_at(d, 4)? != VERSION {
+            return Err(FormatError::Unsupported("#FMP collision version"));
+        }
+        let (group, instance) = (u16_at(d, record + 0x08)?, offset_at(record + 0x0C)?);
+        if group == u16::MAX || instance == 0 {
+            return Ok(None);
+        }
+        let group = offset_at(0x3C)? + group as usize * GROUP_STRIDE;
+        let body = offset_at(instance + 0x08)?;
+        if u32_at(d, group + 4)? == 0 || body == 0 {
+            return Ok(None);
+        }
+        let collider = offset_at(group + 8)?;
+        let (shapes, count) = (offset_at(collider + 0x10)?, u32_at(d, collider + 0x0C)?);
+        if count == 0 || u32_at(d, shapes)? == 0 {
+            return Ok(None);
+        }
+        let points = read_part(d, offset_at(shapes + 4)?)?.vertices;
+
+        let material = offset_at(0x1C)? + u16_at(d, body)? as usize * MATERIAL_STRIDE;
+        let [friction, _, restitution] = f32s_at::<3>(d, material + 0x08)?;
+        let [linear_damping, angular_damping] = match u16_at(d, body + 2)? {
+            u16::MAX => [0.0; 2],
+            motion => f32s_at(d, offset_at(0x24)? + motion as usize * MOTION_STRIDE + 0x14)?,
+        };
+        let [mass] = f32s_at(d, body + 0x0C)?;
+        let center_of_mass = Vec3::from(f32s_at::<3>(d, body + 0x28)?);
+        let unit_inertia = Vec3::from(f32s_at::<3>(d, body + 0x38)?);
+        // The three numbers of a unit quaternion whose fourth is positive.
+        let turn = Vec3::from(f32s_at::<3>(d, body + 0x44)?);
+        let w = (1.0 - turn.length_squared()).max(0.0).sqrt();
+        Ok(Some(Self {
+            points,
+            mass,
+            center_of_mass,
+            unit_inertia,
+            inertia_rotation: Quat::from_xyzw(turn.x, turn.y, turn.z, w).normalize(),
+            friction,
+            restitution,
+            linear_damping,
+            angular_damping,
+        }))
+    }
+}
+
 fn read_part(d: &[u8], part: usize) -> Result<ShapeMesh> {
     let primitive = u32_at(d, part + 0x04)? as usize;
     if primitive != 0 {
@@ -374,7 +443,7 @@ mod tests {
         let mut b = Builder(vec![0; 0x100]);
         b.0[..4].copy_from_slice(b"#FMP");
         b.put(4, VERSION);
-        let text = b.alloc(16);
+        let text = b.alloc(name.len() + 1);
         b.0[text..text + name.len()].copy_from_slice(name.as_bytes());
 
         let object = b.alloc(0x54);
@@ -490,5 +559,61 @@ mod tests {
         let fmp = Fmp::parse(&d).unwrap();
         assert_eq!(fmp.objects.len(), 1);
         assert_eq!(fmp.collision.warnings.len(), 1);
+    }
+
+    #[test]
+    fn reads_the_rocks_of_a_ground() {
+        let mut b = Builder(map("FragmentsF00_soil00", None));
+        let at = |b: &Builder, o: usize| u32_at(&b.0, o).unwrap() as usize;
+        // The third collider has the box. It stands for the only one.
+        let (group, object) = (at(&b, 0x3C), at(&b, 0x34));
+        let collider = at(&b, group + 8) + 2 * COLLIDER_STRIDE;
+        let instance = at(&b, object + 0x0C) + 2 * INSTANCE_STRIDE;
+        b.put(group + 4, 1);
+        b.put(group + 8, collider as u32);
+        b.put(object + 0x0C, instance as u32);
+
+        let body = b.alloc(0x50);
+        b.put(instance + 0x08, body as u32);
+        for (o, v) in [(0x0C, 20.0), (0x2C, 0.5), (0x38, 0.1), (0x48, 0.6)] {
+            b.put_f(body + o, v);
+        }
+        let material = b.alloc(0x18);
+        b.put(0x1C, material as u32);
+        for (o, v) in [(0x08, 0.5), (0x0C, 0.6), (0x10, 0.4)] {
+            b.put_f(material + o, v);
+        }
+        let motion = b.alloc(0x1C);
+        b.put(0x24, motion as u32);
+        b.put_f(motion + 0x18, 0.05);
+
+        let text = b.alloc(16);
+        b.0[text..text + 12].copy_from_slice(b"Fragments_10");
+        // Two members, which are both the one object.
+        let members = b.alloc(4);
+        let table = b.alloc(12);
+        b.put(0x28, 1);
+        b.put(0x2C, table as u32);
+        b.put(table, text as u32);
+        b.put(table + 4, 2);
+        b.put(table + 8, members as u32);
+
+        let fmp = Fmp::parse(&b.0).unwrap();
+        assert_eq!(fmp.collision.warnings, [""; 0]);
+        let found: Vec<_> = (fmp.rocks.iter())
+            .map(|r| (r.ground, r.number, r.object))
+            .collect();
+        assert_eq!(found, [(10, 0, 0), (10, 1, 0)]);
+        let body = &fmp.rocks[0].body;
+        let high = body.points.iter().copied().fold(Vec3::MIN, Vec3::max);
+        assert_eq!(high, Vec3::new(1.0, 2.0, 3.0));
+        assert_eq!((body.mass, body.center_of_mass.y), (20.0, 0.5));
+        assert_eq!((body.friction, body.restitution), (0.5, 0.4));
+        assert_eq!((body.linear_damping, body.angular_damping), (0.0, 0.05));
+        assert!((body.inertia_rotation.w - 0.8).abs() < 1e-5);
+
+        // A group named otherwise has none.
+        b.0[text] = b'X';
+        assert!(Fmp::parse(&b.0).unwrap().rocks.is_empty());
     }
 }

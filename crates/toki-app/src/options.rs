@@ -300,7 +300,7 @@ const GAME: [Line; 8] = [
     ),
     line(
         "Physics Effects",
-        "Have hair, belts, skirts, capes and the like swing with the movement.",
+        "Have hair, clothes and the like swing, and rocks fly around charging fighters.",
         Setting::Switch(|s| &mut s.physics, ["OFF", "ON"]),
     ),
     line(
