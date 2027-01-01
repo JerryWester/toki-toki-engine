@@ -39,13 +39,16 @@ use crate::archive::Archive;
 use crate::catalog::Catalog;
 use crate::select::Fighter;
 use crate::stage_loader::{self, CameraFiles};
+use toki_formats::avatar::{BUILDS, HEIGHTS};
 
 type Error = Box<dyn std::error::Error>;
 
 const USAGE: &str = "usage: toki-combo-sweep <data.cpk> <out.tsv> [--only CODE,...] [--distance M]
-    [--stages CODE,...] [--seeds N,...] [--part N/OF] [--trace STRING]
+    [--stages CODE,...] [--seeds N,...] [--part N/OF] [--heights N,...]
+    [--trace STRING]
 Plays every light and heavy combo string of every character on Goku, and writes a line for each string.
 --only takes the codes of characters, HUM and so on for the created ones. --part 1/4 plays a fourth of them.
+--heights 1,2,3,4 plays the created ones in these heights, as SYM-1 and so on, not in the one they begin with.
 --trace prints each tick of one string, such as 5L3H, with the timing that the sweep finds.";
 
 /// The Hyperbolic Time Chamber is flat; the Time Rift has its floor 43 m below
@@ -777,9 +780,16 @@ fn place(world: &mut BattleWorld, distance: f32) {
     }
 }
 
+/// Who plays, and what the file calls them.
+struct Player {
+    fighter: Fighter,
+    code: String,
+    name: String,
+}
+
 /// Everyone on the character screen, once each, and a new character of each
-/// race, with their names.
-fn roster(path: &Path) -> Result<Vec<(Fighter, String)>, String> {
+/// race in each of these heights (from 1), or in the one it begins with.
+fn roster(path: &Path, heights: &[u32]) -> Result<Vec<Player>, String> {
     let cpk = Archive::open(path).map_err(|e| e.to_string())?;
     let ui = stage_loader::open_ui_cpk(path).ok_or("data1.cpk is missing")?;
     let read = |cpk: &Archive, path: &str| cpk.read(path).map_err(|e| format!("{path}: {e}"));
@@ -815,14 +825,31 @@ fn roster(path: &Path) -> Result<Vec<(Fighter, String)>, String> {
             1 => (fighter, name),
             _ => (fighter, format!("{name}, costume {costume}")),
         })
+        .map(|(fighter, name)| Player {
+            code: fighter.code.clone(),
+            fighter,
+            name,
+        })
         .collect();
     let owned = stage_loader::owned_dlc(path);
     let catalog = Catalog::load(|path| read(&cpk, path), |path| read(&ui, path), owned)?;
     for race in Race::ALL {
-        let character = catalog.fresh("Created", race);
         let gender = if race.is_female() { "female" } else { "male" };
-        let name = format!("Created {race:?} ({gender})");
-        all.push((Fighter::created(Arc::new(character), 0), name));
+        let fresh = catalog.fresh("Created", race);
+        let usual = [fresh.body / BUILDS + 1];
+        for &height in if heights.is_empty() { &usual } else { heights } {
+            let mut character = fresh.clone();
+            character.body = (height - 1) * BUILDS + fresh.body % BUILDS;
+            let fighter = Fighter::created(Arc::new(character), 0);
+            all.push(Player {
+                code: match heights {
+                    [] => fighter.code.clone(),
+                    _ => format!("{}-{height}", fighter.code),
+                },
+                name: format!("Created {race:?} ({gender}, height {height})"),
+                fighter,
+            });
+        }
     }
     Ok(all)
 }
@@ -900,13 +927,17 @@ fn threads() -> usize {
 fn sweep(
     loader: &Loader,
     arenas: &[Arena],
-    (who, name): &(Fighter, String),
+    player: &Player,
     distance: f32,
     seeds: &[u32],
     trace: Option<&str>,
 ) -> Result<String, String> {
     let mut worlds: Vec<_> = arenas.iter().map(|a| a.world.clone()).collect();
-    loader.set_up(&mut worlds.iter_mut().collect::<Vec<_>>(), USER, who)?;
+    loader.set_up(
+        &mut worlds.iter_mut().collect::<Vec<_>>(),
+        USER,
+        &player.fighter,
+    )?;
     let mut lines = String::new();
     for (arena, mut world) in arenas.iter().zip(worlds) {
         for f in &mut world.fighters {
@@ -954,7 +985,7 @@ fn sweep(
                     start.trace = Some(Vec::new());
                     let end = play(&start, &one.presses, &one.delays);
                     let ticks = end.and_then(|end| end.trace).unwrap_or_default();
-                    println!("{name}, {}, {wanted}, from {from} m", arena.code);
+                    println!("{}, {}, {wanted}, from {from} m", player.name, arena.code);
                     println!("{}", ticks.join("\n"));
                 }
                 continue;
@@ -963,8 +994,8 @@ fn sweep(
             for (one, (verdict, delays)) in played.iter().zip(judged) {
                 let delays: Vec<_> = delays.iter().map(u32::to_string).collect();
                 let row = [
-                    who.code.clone(),
-                    name.clone(),
+                    player.code.clone(),
+                    player.name.clone(),
                     arena.code.clone(),
                     seed.to_string(),
                     one.end.name(),
@@ -991,12 +1022,19 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), Error> {
     let (mut only, mut distance, mut seeds, mut part) = (Vec::new(), 3.0, vec![1], (1, 1));
     let mut stages = STAGES.to_owned();
     let mut trace = None;
+    let mut heights = Vec::new();
     while let Some(arg) = args.next() {
         let value = args.next().ok_or(USAGE)?;
         match arg.as_str() {
             "--only" => only = value.split(',').map(str::to_owned).collect(),
             "--distance" => distance = value.parse()?,
             "--stages" => stages = value,
+            "--heights" => {
+                heights = value.split(',').map(str::parse).collect::<Result<_, _>>()?;
+                if heights.iter().any(|h| !(1..=HEIGHTS).contains(h)) {
+                    return Err(USAGE.into());
+                }
+            }
             "--trace" => trace = Some(value),
             "--seeds" => seeds = value.split(',').map(str::parse).collect::<Result<_, _>>()?,
             "--part" => {
@@ -1008,8 +1046,8 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), Error> {
     }
     let path = Path::new(&cpk);
     let start = std::time::Instant::now();
-    let mut who = roster(path)?;
-    who.retain(|(f, _)| only.is_empty() || only.contains(&f.code));
+    let mut who = roster(path, &heights)?;
+    who.retain(|p| only.is_empty() || only.contains(&p.code) || only.contains(&p.fighter.code));
     let who: Vec<_> = (0..)
         .zip(who)
         .filter(|(i, _)| i % part.1 == part.0 - 1)
@@ -1036,7 +1074,10 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), Error> {
                 while let Some(one) = who.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let lines = sweep(&loader, &arenas, one, distance, &seeds, trace.as_deref());
                     let lines = lines.unwrap_or_else(|e| {
-                        format!("{}\t{}\t\t\t\tNOT-PLAYED\t{e}\t\t\t\t\n", one.0.code, one.1)
+                        format!(
+                            "{}\t{}\t\t\t\tNOT-PLAYED\t{e}\t\t\t\t\n",
+                            one.code, one.name
+                        )
                     });
                     let mut file = file.lock().expect("no panic");
                     file.write_all(lines.as_bytes())

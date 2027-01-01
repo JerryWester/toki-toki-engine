@@ -15,6 +15,12 @@ steps of the battles. `--only GOK,VGT` plays
 some of it (the created characters have codes such as `HUM`), and `--part 1/16`
 a sixteenth.
 
+Created characters play in the height that their race begins with in the creator.
+`--heights 1,2,3,4` plays each of them in all four, which changes the size of their
+hitboxes, their reach and their speed. They are then called `SYM-1` to `SYM-4`;
+`--only SYM` plays all four. A line in `tools/combo_known_misses.tsv` for `SYM` is
+for every height, and one for `SYM-4` only for that one.
+
 ## What it does
 
 - Nothing is drawn. Each step covers 1/60 second of battle time, as in the game,

@@ -58,7 +58,8 @@ def main():
                 as_known = [
                     why
                     for who_, action_, stages, ending, why in misses
-                    if (who_, action_) == (code, action.split(">")[-1])
+                    if who_ in (code, code.split("-")[0])
+                    and action_ == action.split(">")[-1]
                     and STAGES.get(stage) in stages
                     and "".join(runs(cut)).endswith(ending)
                 ]
