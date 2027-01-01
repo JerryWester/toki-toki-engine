@@ -123,7 +123,7 @@ Small and independent of each other. Details in `PLACEHOLDERS.md` 1.1, 1.2 and 4
 - Done: blend times, EAN types 21 and 22, the root motion flags, the
   `ShootingFw` idle, and the type 0x0f functions that Goku and Vegeta use in a
   1v1, apart from two.
-- Left: darkening the stage (functions 0x23 and 0x24).
+- Left: the wind on loose rocks (functions 0x23 and 0x24), once 3F throws rocks.
 - Guard dash and guard run turned out to belong to one transformation: see 2H.
 - **Done when** Jerry has seen idling in the air and side steps in play.
 
@@ -290,6 +290,7 @@ in `DBXV2.exe` unless noted. Search the claims before starting.
 | `0x14016caf0`, `0x14016cd30` | Loading the files of skills (2B-1) |
 | `0x1400f5790` | Special case for some actions of the skills `HPE` and `HPC` (not in the engine) |
 | `0x1402775e0`, `0x140275b10`, `0x140274e80`, `0x140277850` | Debris chunks (3F) |
+| `0x140277aa0`, `0x140276940`, `0x140274b20` | Wind of moves on debris chunks (3F). `MobAction.cpp` calls it `MobDarkness` by mistake |
 | `0x140268590`, `0x140267030`, `0x14026ce10`, `0x14026ceb0`, `0x14026c850`, `0x14026c9a0`, `0x14026ae80`, `0x14026d850` | Movable props and what happens when an object breaks (3F) |
 | `0x140268640`, `0x1402680c0` | When map objects are drawn, such as the mirror scenery |
 | `0x1400cfe80`, `Mob::vf44` | Which flags hide the effects of a fighter. The engine follows the exe already |
