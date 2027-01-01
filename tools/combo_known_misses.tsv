@@ -1,0 +1,25 @@
+# Misses that the real game has too: they are no fault of the engine.
+# code	action	stages	ending	why
+R17	340	flat,high	2HL	he slides under the target
+G17	340	flat	2HL	the target bounces, and the attack goes under it
+GHF	340	high	3HL	misses in the game
+RSB	343	flat,high	H2L	the attack before launches the target, and this one does not follow
+CLJ	343	flat,high	5LHL	it hits, but the target was free before: the game's hit counter starts again at 1
+SBM	343	flat,high	LH2L	the attack before knocks the target away, and the headbutt does not reach it
+SBM	350	flat	LHLH	the third attack passes under the target, and the fourth can still catch it as it falls; if the third comes later and hits, the fourth misses
+SD4	311	flat,high	3LH	the attack before sends the target flying, and this one hits only right in front of him
+SD4	335	flat,high	L2H	the attack before sends the target flying, and this one hits only right in front of him
+GBR	350	flat	2LH	it passes under the target
+WIS	310	flat	LH3LH	the target goes up, and he goes under it
+ZMG	352	flat,high	5HLHLH	the target recovers before the ki blasts land
+ZMG	311	flat,high	6HL3H	the target recovers before the ki blasts land
+ZMG	351	flat,high	7HLHL	the target recovers before the ki blasts land
+GTX	340	flat,high	4HL	the target is tossed away, and he hits only right in front of himself
+SD4	343	flat,high	5LHL	it hits, but the target was free before: with "Guard From Start" he blocks it
+VDS	340	flat,high	4HL	misses in the game
+FRZ	340	flat	4HL	misses in the game
+NMC	341	flat	5L2HL	misses in the game (seen with the tallest height)
+SYM-4	320	flat	3HLH	it whiffs in the game nearly every time; Jerry landed it once
+SYM-1	301	flat	3HL	assumed: in the game even the tallest barely lands it
+SYM-2	301	flat	3HL	assumed: in the game even the tallest barely lands it
+SYM-3	301	flat	3HL	assumed: in the game even the tallest barely lands it

@@ -95,6 +95,8 @@ pub struct Fighter {
     pub phys_mass: f32,
     /// Size the battle camera follows the fighter by (`.bcs` header `+0x34`).
     pub view_height: f32,
+    /// How high above the feet its middle is (`.bcs` header `+0x38`): see [`Self::middle`].
+    pub center_height: f32,
     /// The other size of the `.bcs` header (`+0x30`), which decides who leads
     /// in some grabs, and how much shared clips raise the body
     /// ([`Self::raise`]).
@@ -165,6 +167,10 @@ pub struct Fighter {
     /// The body's pitch, up positive, and the one it eases toward.
     pub pitch: f32,
     pub pitch_to: f32,
+    /// `Mob +0x1ce4`: the last movement item keeps the body upright whatever its pitch.
+    pub(crate) level: bool,
+    /// Where it last was while not right above or below its target (`MobAction +0x160`).
+    pub(crate) tracked_from: Option<Vec3>,
     /// How far the body leans to its left into a turn (`Mob +0x1cc0`), in
     /// radians, and the most the playing action allows (`+0x1cc8`). Only
     /// the drawn body leans.
@@ -634,6 +640,9 @@ impl Fighter {
             chara_collision: true,
             phys_mass: DEFAULT_PHYS_MASS,
             view_height: 1.0,
+            center_height: FIGHTER_HALF_HEIGHT,
+            level: false,
+            tracked_from: None,
             reach: 1.0,
             size_class: 2,
             build: 4,
@@ -1295,6 +1304,9 @@ impl Checksum for Fighter {
             chara_collision,
             phys_mass,
             view_height,
+            center_height,
+            level,
+            tracked_from,
             reach,
             size_class,
             build,
@@ -1382,6 +1394,9 @@ impl Checksum for Fighter {
         chara_collision.checksum(h);
         phys_mass.checksum(h);
         view_height.checksum(h);
+        center_height.checksum(h);
+        level.checksum(h);
+        tracked_from.checksum(h);
         reach.checksum(h);
         size_class.checksum(h);
         build.checksum(h);

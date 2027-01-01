@@ -145,7 +145,7 @@ impl Fighter {
     /// (`Chara::AddBodyPitch`, `Chara::AddBodyYaw`).
     fn aim_turn(&mut self, set: u16, holds: bool) -> Quat {
         let point = self.aim.point.unwrap_or_default();
-        let chest = self.mob_action.chest_turn(self.pitch);
+        let chest = self.mob_action.chest_turn(self.body_pitch());
         let (whole, own) = chest.unwrap_or_default();
         let to_chest = whole.inverse();
         let mut turn = Quat::IDENTITY;

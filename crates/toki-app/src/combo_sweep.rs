@@ -10,14 +10,13 @@
 //! heavy, each in a copy of the battle, and goes on with whatever the
 //! character's commands answer. A string is over when neither does anything.
 
-use std::cell::OnceCell;
 use std::collections::BTreeMap;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::Path;
-use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use glam::Vec3;
@@ -40,13 +39,16 @@ use crate::archive::Archive;
 use crate::catalog::Catalog;
 use crate::select::Fighter;
 use crate::stage_loader::{self, CameraFiles};
+use toki_formats::avatar::{BUILDS, HEIGHTS};
 
 type Error = Box<dyn std::error::Error>;
 
 const USAGE: &str = "usage: toki-combo-sweep <data.cpk> <out.tsv> [--only CODE,...] [--distance M]
-    [--stages CODE,...] [--seeds N,...] [--part N/OF] [--trace STRING]
+    [--stages CODE,...] [--seeds N,...] [--part N/OF] [--heights N,...]
+    [--trace STRING]
 Plays every light and heavy combo string of every character on Goku, and writes a line for each string.
 --only takes the codes of characters, HUM and so on for the created ones. --part 1/4 plays a fourth of them.
+--heights 1,2,3,4 plays the created ones in these heights, as SYM-1 and so on, not in the one they begin with.
 --trace prints each tick of one string, such as 5L3H, with the timing that the sweep finds.";
 
 /// The Hyperbolic Time Chamber is flat; the Time Rift has its floor 43 m below
@@ -71,10 +73,19 @@ const MOST_ATTACKS: usize = 24;
 /// How much later than possible a button is pressed when the earliest press
 /// misses.
 const DELAYS: [u32; 9] = [2, 4, 6, 8, 12, 16, 20, 26, 34];
-/// Battles that the search for a timing that works may try.
-const MOST_TRIES: u32 = 200;
-/// How many attacks before the one that misses it may delay as well.
-const ATTACKS_BEFORE: usize = 2;
+/// The searches for a timing that works: how many attacks before the one that
+/// misses may come later as well, and how many battles may be tried. Vegeta's
+/// HLH4L needs the second one: its last light attack reaches only if the one
+/// three attacks earlier came later.
+const SEARCHES: [(usize, u32); 2] = [(2, 200), (3, 800)];
+/// The same for each other roll of the dice.
+const REROLL_SEARCH: (usize, u32) = (2, 40);
+const BUTTONS: [u32; 2] = [buttons::LIGHT, buttons::HEAVY];
+/// Where the fighters start instead when the first attack does not reach.
+const NEARER: [f32; 2] = [2.0, 1.0];
+/// Added to the seed for other rolls of the dice, for strings that fail: how the target
+/// staggers is a matter of chance, and so is how far it goes.
+const REROLLS: [u32; 5] = [101, 102, 103, 104, 105];
 
 /// One attack of a string.
 #[derive(Debug, Clone, Default)]
@@ -147,7 +158,7 @@ struct Branch {
     /// The string ended and another one began.
     restarted: bool,
     /// The same battle once the last attack is over, if it was looked at.
-    ending: OnceCell<Rc<Branch>>,
+    ending: OnceLock<Arc<Branch>>,
     /// Every tick in words, if it was asked for.
     trace: Option<Vec<String>>,
 }
@@ -166,7 +177,7 @@ impl Branch {
             free: None,
             drops: Vec::new(),
             restarted: false,
-            ending: OnceCell::new(),
+            ending: OnceLock::new(),
             trace: None,
         }
     }
@@ -571,13 +582,45 @@ struct Played {
     refused: Vec<String>,
 }
 
-/// Every string that goes on from `at`.
-fn explore(at: &Branch, presses: &mut Vec<u32>, delays: &mut Vec<u32>, out: &mut Vec<Played>) {
+impl Played {
+    /// Which attack is the first to miss, or the last one if none does.
+    fn fails_at(&self, end: &Branch) -> usize {
+        let missed = end.attacks.iter().position(|a| a.hits() == 0);
+        missed.unwrap_or(self.presses.len() - 1)
+    }
+
+    /// The string as a failure, with the delays that get the furthest. With those it may
+    /// be a later attack that no timing saves.
+    fn failed(&self, start: &Branch, mut furthest: Vec<u32>) -> Judged {
+        let is_further = furthest.len() > self.fails_at(&self.end);
+        furthest.resize(self.presses.len(), 0);
+        let end = is_further
+            .then(|| play(start, &self.presses, &furthest))
+            .flatten();
+        Judged {
+            verdict: "FAIL",
+            delays: match end {
+                Some(_) => furthest,
+                None => self.delays.clone(),
+            },
+            end,
+        }
+    }
+}
+
+/// Every string that goes on from `at` with one of these buttons.
+fn explore(
+    at: &Branch,
+    next: &[u32],
+    presses: &mut Vec<u32>,
+    delays: &mut Vec<u32>,
+    out: &mut Vec<Played>,
+) {
     let mut refused = Vec::new();
     let mut goes_on = false;
     // After an attack that misses at any time, no later press can help.
     let is_broken = !presses.is_empty() && !at.is_clean();
-    for button in [buttons::LIGHT, buttons::HEAVY] {
+    for &button in next {
         let Some((mut next, earliest)) = at.go_on(button) else {
             if !presses.is_empty() {
                 refused.extend(at.refused(button));
@@ -602,7 +645,7 @@ fn explore(at: &Branch, presses: &mut Vec<u32>, delays: &mut Vec<u32>, out: &mut
         }
         presses.push(button);
         delays.push(delay);
-        explore(&next, presses, delays, out);
+        explore(&next, &BUTTONS, presses, delays, out);
         presses.pop();
         delays.pop();
     }
@@ -617,41 +660,66 @@ fn explore(at: &Branch, presses: &mut Vec<u32>, delays: &mut Vec<u32>, out: &mut
     });
 }
 
-/// Looks for a timing with which every attack of a string hits, also where that
-/// means to delay an attack that hits either way. The presses in `kept` stay as
-/// late as they are.
-fn search(at: &Branch, presses: &[u32], kept: &[u32], tries: &mut u32) -> Option<Vec<u32>> {
-    let Some((&button, rest)) = presses.split_first() else {
-        return Some(Vec::new());
-    };
-    let (_, earliest) = at.go_on(button)?;
-    let is_first = at.attacks.is_empty();
-    let (own, kept) = match kept {
-        [own, kept @ ..] => (Some(*own), kept),
-        [] => (None, kept),
-    };
-    for delay in [0].into_iter().chain(DELAYS) {
-        if own.is_some_and(|own| own != delay) {
-            continue;
-        }
-        if *tries == 0 || is_first && delay > 0 {
-            return None;
-        }
-        *tries -= 1;
-        let next = match delay {
-            0 => at.go_on(button).map(|(next, _)| next),
-            _ => at.go_on_after(button, earliest + delay),
-        };
-        let Some(mut next) = next else { continue };
-        if !next.arrive() || !next.is_clean() {
-            continue;
-        }
-        if let Some(mut found) = search(&next, rest, kept, tries) {
-            found.insert(0, delay);
-            return Some(found);
+/// A search for a timing with which every attack of a string hits, also where
+/// that means to delay an attack that hits either way.
+struct Search<'a> {
+    presses: &'a [u32],
+    /// The first presses, which stay as late as they are.
+    kept: &'a [u32],
+    /// How many battles may still be tried.
+    tries: u32,
+    /// The delays so far, and those that got the furthest without a fault.
+    delays: Vec<u32>,
+    furthest: Vec<u32>,
+}
+
+impl<'a> Search<'a> {
+    fn new(presses: &'a [u32], kept: &'a [u32], tries: u32) -> Self {
+        Self {
+            presses,
+            kept,
+            tries,
+            delays: Vec::new(),
+            furthest: Vec::new(),
         }
     }
-    None
+
+    /// Whether the presses that are left can all hit; `delays` then has how.
+    fn run(&mut self, at: &Branch) -> bool {
+        let count = self.delays.len();
+        let Some(&button) = self.presses.get(count) else {
+            return true;
+        };
+        let Some((_, earliest)) = at.go_on(button) else {
+            return false;
+        };
+        for delay in [0].into_iter().chain(DELAYS) {
+            if self.kept.get(count).is_some_and(|own| *own != delay) {
+                continue;
+            }
+            if self.tries == 0 || count == 0 && delay > 0 {
+                return false;
+            }
+            self.tries -= 1;
+            let next = match delay {
+                0 => at.go_on(button).map(|(next, _)| next),
+                _ => at.go_on_after(button, earliest + delay),
+            };
+            let Some(mut next) = next else { continue };
+            if !next.arrive() || !next.is_clean() {
+                continue;
+            }
+            self.delays.push(delay);
+            if self.delays.len() > self.furthest.len() {
+                self.furthest.clone_from(&self.delays);
+            }
+            if self.run(&next) {
+                return true;
+            }
+            self.delays.pop();
+        }
+        false
+    }
 }
 
 /// Plays a string with presses that come so much later than the earliest ones.
@@ -763,9 +831,16 @@ fn place(world: &mut BattleWorld, distance: f32) {
     }
 }
 
+/// Who plays, and what the file calls them.
+struct Player {
+    fighter: Fighter,
+    code: String,
+    name: String,
+}
+
 /// Everyone on the character screen, once each, and a new character of each
-/// race, with their names.
-fn roster(path: &Path) -> Result<Vec<(Fighter, String)>, String> {
+/// race in each of these heights (from 1), or in the one it begins with.
+fn roster(path: &Path, heights: &[u32]) -> Result<Vec<Player>, String> {
     let cpk = Archive::open(path).map_err(|e| e.to_string())?;
     let ui = stage_loader::open_ui_cpk(path).ok_or("data1.cpk is missing")?;
     let read = |cpk: &Archive, path: &str| cpk.read(path).map_err(|e| format!("{path}: {e}"));
@@ -775,95 +850,243 @@ fn roster(path: &Path) -> Result<Vec<(Fighter, String)>, String> {
     let names = stage_loader::select_names(&ui);
     let mut seen = HashSet::new();
     let mut all = Vec::new();
-    for c in table.slots.iter().flat_map(|slot| &slot.costumes) {
+    let costumes = table
+        .slots
+        .iter()
+        .flat_map(|slot| (1..).zip(&slot.costumes));
+    for (number, c) in costumes {
         if c.is_created() || !cpk.has(&CharaFiles::find(&models, &c.code).bcs) {
             continue;
         }
         if seen.insert(c.code.clone()) {
             let mut fighter = Fighter::new(&c.code, c.costume);
             fighter.preset = c.preset;
-            all.push((fighter, names.character(&c.code, c.costume)));
+            let name = names.character(&c.code, c.costume);
+            all.push((fighter, name, names.costume(c, number)));
         }
     }
+    // Some costumes are characters of their own, with other combos.
+    let mut count: HashMap<String, u32> = HashMap::new();
+    for (_, name, _) in &all {
+        *count.entry(name.clone()).or_default() += 1;
+    }
+    let mut all: Vec<_> = all
+        .into_iter()
+        .map(|(fighter, name, costume)| match count[&name] {
+            1 => (fighter, name),
+            _ => (fighter, format!("{name}, costume {costume}")),
+        })
+        .map(|(fighter, name)| Player {
+            code: fighter.code.clone(),
+            fighter,
+            name,
+        })
+        .collect();
     let owned = stage_loader::owned_dlc(path);
     let catalog = Catalog::load(|path| read(&cpk, path), |path| read(&ui, path), owned)?;
     for race in Race::ALL {
-        let character = catalog.fresh("Created", race);
         let gender = if race.is_female() { "female" } else { "male" };
-        let name = format!("Created {race:?} ({gender})");
-        all.push((Fighter::created(Arc::new(character), 0), name));
+        let fresh = catalog.fresh("Created", race);
+        let usual = [fresh.body / BUILDS + 1];
+        for &height in if heights.is_empty() { &usual } else { heights } {
+            let mut character = fresh.clone();
+            character.body = (height - 1) * BUILDS + fresh.body % BUILDS;
+            let fighter = Fighter::created(Arc::new(character), 0);
+            all.push(Player {
+                code: match heights {
+                    [] => fighter.code.clone(),
+                    _ => format!("{}-{height}", fighter.code),
+                },
+                name: format!("Created {race:?} ({gender}, height {height})"),
+                fighter,
+            });
+        }
     }
     Ok(all)
+}
+
+/// What came of a string.
+struct Judged {
+    verdict: &'static str,
+    delays: Vec<u32>,
+    /// How it goes with these delays, where that is not the first attempt.
+    end: Option<Branch>,
+}
+
+/// The verdict on every string. `roll` starts over with other dice.
+fn judge(played: &[Played], start: &Branch, roll: impl Fn(u32) -> Branch + Sync) -> Vec<Judged> {
+    let mut judged = Vec::new();
+    // Strings that fail, by the part of them up to the first miss.
+    let mut failed: Vec<(&[u32], Vec<usize>)> = Vec::new();
+    for (i, one) in played.iter().enumerate() {
+        let is_late = one.delays.iter().any(|&d| d > 0);
+        let verdict = match (one.end.faults().is_empty(), is_late) {
+            (true, false) => "ok",
+            (true, true) => "timing",
+            _ => "FAIL",
+        };
+        judged.push(Judged {
+            verdict,
+            delays: one.delays.clone(),
+            end: None,
+        });
+        if verdict == "FAIL" {
+            let beginning = &one.presses[..=one.fails_at(&one.end)];
+            match failed.iter_mut().find(|(b, _)| *b == beginning) {
+                Some((_, strings)) => strings.push(i),
+                None => failed.push((beginning, vec![i])),
+            }
+        }
+    }
+    let search_one = |i: usize| {
+        let one = &played[i];
+        let fails_at = one.fails_at(&one.end);
+        let found = |verdict, delays| Judged {
+            verdict,
+            delays,
+            end: None,
+        };
+        let search = |(before, tries): (usize, u32)| {
+            let kept = &one.delays[..fails_at.saturating_sub(before)];
+            Search::new(&one.presses, kept, tries)
+        };
+        let mut furthest = Vec::new();
+        for how in SEARCHES {
+            let mut search = search(how);
+            if search.run(start) {
+                return found("timing", search.delays);
+            }
+            if search.furthest.len() > furthest.len() {
+                furthest = search.furthest;
+            }
+        }
+        for more in REROLLS {
+            let mut search = search(REROLL_SEARCH);
+            if search.run(&roll(more)) {
+                return found("chance", search.delays);
+            }
+        }
+        one.failed(start, furthest)
+    };
+    let next = AtomicUsize::new(0);
+    let found = Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for _ in 0..threads().min(failed.len()) {
+            scope.spawn(|| {
+                while let Some((_, strings)) = failed.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    // What no timing and no luck gets through once stops
+                    // every other string that begins the same.
+                    let mut hopeless: Vec<(&[u32], Vec<u32>)> = Vec::new();
+                    for &i in strings {
+                        let one = &played[i];
+                        let known = hopeless.iter().find(|(b, _)| one.presses.starts_with(b));
+                        let way = match known {
+                            Some((_, delays)) => one.failed(start, delays.clone()),
+                            None => search_one(i),
+                        };
+                        if known.is_none() && way.verdict == "FAIL" {
+                            let at = one.fails_at(way.end.as_ref().unwrap_or(&one.end));
+                            hopeless.push((&one.presses[..=at], way.delays[..at].to_vec()));
+                        }
+                        found.lock().expect("no panic").push((i, way));
+                    }
+                }
+            });
+        }
+    });
+    for (i, way) in found.into_inner().expect("no panic") {
+        judged[i] = way;
+    }
+    judged
+}
+
+fn threads() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get())
 }
 
 /// The lines for one character.
 fn sweep(
     loader: &Loader,
     arenas: &[Arena],
-    (who, name): &(Fighter, String),
+    player: &Player,
     distance: f32,
     seeds: &[u32],
     trace: Option<&str>,
 ) -> Result<String, String> {
     let mut worlds: Vec<_> = arenas.iter().map(|a| a.world.clone()).collect();
-    loader.set_up(&mut worlds.iter_mut().collect::<Vec<_>>(), USER, who)?;
+    loader.set_up(
+        &mut worlds.iter_mut().collect::<Vec<_>>(),
+        USER,
+        &player.fighter,
+    )?;
     let mut lines = String::new();
     for (arena, mut world) in arenas.iter().zip(worlds) {
-        place(&mut world, distance);
         for f in &mut world.fighters {
             f.set_controls(Arc::new(PadLayout::passthrough()), FlickAssist::Original);
         }
         // The defaults of training mode: the opponent stands, and always
         // recovers from being knocked down.
         world.set_training(TrainingSettings::default());
-        for &seed in seeds {
+        let begin = |distance: f32, seed: u32| {
             let mut world = world.clone();
+            place(&mut world, distance);
             world.reseed(seed);
+            for f in &mut world.fighters {
+                f.damage.rng.set_seed(seed.wrapping_mul(0x9e37_79b9) ^ f.id);
+            }
             let mut start = Branch::new(world);
             for _ in 0..SETTLE {
                 start.tick(0);
             }
+            start
+        };
+        for (&seed, button) in seeds.iter().flat_map(|s| BUTTONS.map(|b| (s, b))) {
+            let nearer = NEARER.into_iter().filter(|&d| d < distance);
+            let mut starts = [distance]
+                .into_iter()
+                .chain(nearer)
+                .map(|d| (d, begin(d, seed)));
+            let Some(usual) = starts.next() else { continue };
+            let reaches = |start: &Branch| {
+                (start.go_on(button)).is_none_or(|(mut next, _)| next.arrive() && next.is_clean())
+            };
+            let near = (!reaches(&usual.1)).then(|| starts.find(|(_, start)| reaches(start)));
+            let (from, start) = near.flatten().unwrap_or(usual);
             let mut played = Vec::new();
-            explore(&start, &mut Vec::new(), &mut Vec::new(), &mut played);
+            explore(
+                &start,
+                &[button],
+                &mut Vec::new(),
+                &mut Vec::new(),
+                &mut played,
+            );
             if let Some(wanted) = trace {
                 for one in played.iter().filter(|p| p.end.name() == wanted) {
                     let mut start = start.clone();
                     start.trace = Some(Vec::new());
                     let end = play(&start, &one.presses, &one.delays);
                     let ticks = end.and_then(|end| end.trace).unwrap_or_default();
-                    println!("{name}, {}, {wanted}", arena.code);
+                    println!("{}, {}, {wanted}, from {from} m", player.name, arena.code);
                     println!("{}", ticks.join("\n"));
                 }
                 continue;
             }
-            for one in &played {
-                let faults = one.end.faults();
-                let mut delays = one.delays.clone();
-                let mut verdict = match (faults.is_empty(), delays.iter().any(|&d| d > 0)) {
-                    (true, false) => "ok",
-                    (true, true) => "timing",
-                    _ => "FAIL",
-                };
-                let missed = one.end.attacks.iter().position(|a| a.hits() == 0);
-                let kept = &one.delays[..missed.unwrap_or(0).saturating_sub(ATTACKS_BEFORE)];
-                if verdict == "FAIL"
-                    && let Some(found) = search(&start, &one.presses, kept, &mut MOST_TRIES.clone())
-                {
-                    delays = found;
-                    verdict = "timing";
-                }
-                let delays: Vec<_> = delays.iter().map(u32::to_string).collect();
+            let judged = judge(&played, &start, |more| begin(from, seed + more));
+            for (one, judged) in played.iter().zip(judged) {
+                let end = judged.end.as_ref().unwrap_or(&one.end);
+                let delays: Vec<_> = judged.delays.iter().map(u32::to_string).collect();
                 let row = [
-                    who.code.clone(),
-                    name.clone(),
+                    player.code.clone(),
+                    player.name.clone(),
                     arena.code.clone(),
                     seed.to_string(),
                     one.end.name(),
-                    verdict.to_owned(),
-                    faults.join("; "),
+                    judged.verdict.to_owned(),
+                    end.faults().join("; "),
                     delays.join(","),
-                    one.end.counts(),
+                    end.counts(),
                     one.refused.join(" "),
+                    from.to_string(),
                 ];
                 lines += &row.join("\t");
                 lines.push('\n');
@@ -881,12 +1104,19 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), Error> {
     let (mut only, mut distance, mut seeds, mut part) = (Vec::new(), 3.0, vec![1], (1, 1));
     let mut stages = STAGES.to_owned();
     let mut trace = None;
+    let mut heights = Vec::new();
     while let Some(arg) = args.next() {
         let value = args.next().ok_or(USAGE)?;
         match arg.as_str() {
             "--only" => only = value.split(',').map(str::to_owned).collect(),
             "--distance" => distance = value.parse()?,
             "--stages" => stages = value,
+            "--heights" => {
+                heights = value.split(',').map(str::parse).collect::<Result<_, _>>()?;
+                if heights.iter().any(|h| !(1..=HEIGHTS).contains(h)) {
+                    return Err(USAGE.into());
+                }
+            }
             "--trace" => trace = Some(value),
             "--seeds" => seeds = value.split(',').map(str::parse).collect::<Result<_, _>>()?,
             "--part" => {
@@ -898,8 +1128,8 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), Error> {
     }
     let path = Path::new(&cpk);
     let start = std::time::Instant::now();
-    let mut who = roster(path)?;
-    who.retain(|(f, _)| only.is_empty() || only.contains(&f.code));
+    let mut who = roster(path, &heights)?;
+    who.retain(|p| only.is_empty() || only.contains(&p.code) || only.contains(&p.fighter.code));
     let who: Vec<_> = (0..)
         .zip(who)
         .filter(|(i, _)| i % part.1 == part.0 - 1)
@@ -914,19 +1144,22 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), Error> {
         start.elapsed()
     );
 
-    let head = "code\tname\tstage\tseed\tstring\tverdict\tfaults\tdelays\thits\tnot_answered\n";
+    let head =
+        "code\tname\tstage\tseed\tstring\tverdict\tfaults\tdelays\thits\tnot_answered\tstart\n";
     let mut file = std::fs::File::create(&out)?;
     file.write_all(head.as_bytes())?;
     let file = Mutex::new(file);
     let next = AtomicUsize::new(0);
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
     std::thread::scope(|scope| {
-        for _ in 0..threads {
+        for _ in 0..threads() {
             scope.spawn(|| {
                 while let Some(one) = who.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let lines = sweep(&loader, &arenas, one, distance, &seeds, trace.as_deref());
                     let lines = lines.unwrap_or_else(|e| {
-                        format!("{}\t{}\t\t\t\tNOT-PLAYED\t{e}\t\t\t\n", one.0.code, one.1)
+                        format!(
+                            "{}\t{}\t\t\t\tNOT-PLAYED\t{e}\t\t\t\t\n",
+                            one.code, one.name
+                        )
                     });
                     let mut file = file.lock().expect("no panic");
                     file.write_all(lines.as_bytes())

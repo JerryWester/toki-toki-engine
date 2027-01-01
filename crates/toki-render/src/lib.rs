@@ -1205,7 +1205,7 @@ impl Renderer {
                     let yaw = (-fighter.facing.x).atan2(-fighter.facing.z);
                     let feet = fighter.feet() + Vec3::Y * fighter.raise();
                     let stand = Quat::from_rotation_y(yaw) * Quat::from_rotation_z(fighter.lean);
-                    let turn = stand * Quat::from_rotation_x(fighter.pitch);
+                    let turn = stand * Quat::from_rotation_x(fighter.body_pitch());
                     let stand = Mat4::from_rotation_translation(stand, feet);
                     let blend = ActionBlend {
                         weight: fighter.mob_action.blend_weight(),
@@ -1232,7 +1232,7 @@ impl Renderer {
                     let model = chara.update_pose(
                         &self.queue,
                         stand,
-                        fighter.pitch,
+                        fighter.body_pitch(),
                         fighter.mob_action.chest_bend(),
                         frame,
                     );

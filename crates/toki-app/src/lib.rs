@@ -2591,13 +2591,13 @@ fn slow_motion_from(
     matches!(step, Step::KoStop | Step::KoSlow).then(|| Box::new((world.clone(), cameras.pose())))
 }
 
-/// The size of a character's body, how tall the camera takes it for, and its
-/// reach. What its file does not say stays as `fighter` has it.
+/// The size of a character's body, how tall the camera takes it for, its
+/// reach and how high its middle is. What its file does not say stays as `fighter` has it.
 fn default_body(
     chara: &CharaAsset,
     fighter: &toki_sim::Fighter,
     shape: &BodyShape,
-) -> (toki_sim::Body, f32, f32) {
+) -> (toki_sim::Body, f32, f32, f32) {
     let or = |value: f32, usual: f32| if value > 0.0 { value } else { usual };
     let body = if chara.body_height > 0.0 && chara.body_radius > 0.0 {
         toki_sim::Body {
@@ -2611,6 +2611,7 @@ fn default_body(
         body,
         or(chara.view_height, fighter.view_height),
         or(chara.reach, fighter.reach),
+        or(chara.center_height, fighter.center_height),
     )
 }
 
@@ -2754,6 +2755,7 @@ fn set_up_fighter(
     fighter.body = own.0;
     fighter.view_height = own.1;
     fighter.reach = own.2;
+    fighter.center_height = own.3;
     fighter.kin = Some(chara.kin);
     let shown = camera.and_then(|c| c.chara(&chara.code, chara.costume));
     match shown {
@@ -2785,7 +2787,7 @@ fn set_up_forms(fighter: &mut toki_sim::Fighter, chara: &CharaAsset, files: Figh
     let forms = forms.filter_map(|(stage, form)| {
         let shown = files.camera.and_then(|c| c.form(&form.code, form.costume));
         let shape = files.shape(&form.code, None);
-        let (body, view_height, reach) = default_body(form, fighter, &shape);
+        let (body, view_height, reach, center_height) = default_body(form, fighter, &shape);
         let form = FormChara {
             bcm: Arc::new(bcm_set(form)?),
             bac: Arc::new(bac_set(form, files)),
@@ -2793,6 +2795,7 @@ fn set_up_forms(fighter: &mut toki_sim::Fighter, chara: &CharaAsset, files: Figh
             body,
             shape,
             view_height,
+            center_height,
             reach,
             size_class: shown.map_or(fighter.size_class, |(model, ..)| model.size),
             build: shown.map_or(fighter.build, |(model, ..)| model.build),

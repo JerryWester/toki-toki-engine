@@ -547,87 +547,46 @@ impl Checksum for DamageState {
 /// `MobStateUtil::TurnGuardSides` (`0x14011fb50`, also called
 /// `AdjustDamageReactionFlags` in `MobShareState*.cpp`).
 ///
-/// Rotates the BDM hit-side bits (`0x08` left, `0x10` right, `0x20` back,
-/// `0x40` front) by where `hit_dir` came from relative to `facing`.
-/// Returns `true` if the hit resolved as a back hit (used to select front vs
-/// back reaction animations).
+/// A hit names the sides that it pushes a victim who faces the attacker to:
+/// `0x80` front, `0x100` right, `0x200` left. This turns them by where
+/// `hit_dir` came from relative to `facing`. A side that ends up at the back has
+/// no bit; the answer is whether there is one, and the victim then staggers as
+/// if hit from behind. The parts of the body (`0x07`) and the strengths
+/// (`0x38`) only get their defaults.
 pub fn adjust_damage_reaction_flags(flags: &mut u32, facing: Vec3, hit_dir: Vec3) -> bool {
-    const FRONT: u32 = 0x40;
-    const LEFT: u32 = 0x08;
-    const RIGHT: u32 = 0x10;
-    const BACK: u32 = 0x20;
-    const ALL_SIDES: u32 = LEFT | RIGHT | BACK | FRONT;
+    const PARTS: u32 = 0x07;
+    const STRENGTHS: u32 = 0x38;
+    const FRONT: u32 = 0x80;
+    const RIGHT: u32 = 0x100;
+    const LEFT: u32 = 0x200;
+    const SIDES: u32 = FRONT | RIGHT | LEFT;
+    /// By [`classify_relative_dir4`]; nothing for the back.
+    const BITS: [u32; 4] = [FRONT, 0, RIGHT, LEFT];
 
+    for (group, default) in [(SIDES, FRONT), (STRENGTHS, STRENGTHS), (PARTS, PARTS)] {
+        if *flags & group == 0 {
+            *flags |= default;
+        }
+    }
     let from = Vec3::new(-hit_dir.x, 0.0, -hit_dir.z);
-    // SideOf: 0 = front, 1 = back, 2 = right, 3 = left
-    let side = classify_relative_dir4(facing, from);
-
-    // Ensure at least one zone (bits 0..3), one side (bits 3..6), and one
-    // strength (bits 7..10) are set.
-    let mut val = *flags;
-    if val & 0x07 == 0 {
-        val |= 0x07;
-    }
-    if val & 0x38 == 0 {
-        val |= 0x38;
-    }
-    if val & 0x380 == 0 {
-        val |= 0x80;
-    }
-
-    let has_front = val & FRONT != 0;
-    let has_right = val & RIGHT != 0;
-    let has_left = val & LEFT != 0;
-
-    let front_side = if has_front { side } else { 0 };
-    let right_side = if has_right {
-        match side {
-            0 => 2,
-            1 => 3,
-            2 => 1,
-            _ => 0,
+    let side = usize::from(classify_relative_dir4(facing, from));
+    // Where each named side ends up when the hit comes from the front, the
+    // back, the right or the left.
+    let turned = [
+        (FRONT, [0, 1, 2, 3][side]),
+        (RIGHT, [2, 3, 1, 0][side]),
+        (LEFT, [3, 2, 0, 1][side]),
+    ];
+    let named = *flags;
+    *flags &= !SIDES;
+    let mut from_behind = false;
+    for (bit, to) in turned {
+        if named & bit != 0 {
+            *flags |= BITS[to];
+            from_behind |= to == 1;
         }
-    } else {
-        2
-    };
-    let left_side = if has_left {
-        match side {
-            0 => 3,
-            1 => 2,
-            2 => 0,
-            _ => 1,
-        }
-    } else {
-        3
-    };
-
-    let side_bit = |s: u8| match s {
-        0 => FRONT,
-        1 => BACK,
-        2 => RIGHT,
-        _ => LEFT,
-    };
-
-    let mut turned = 0u32;
-    if has_front {
-        turned |= side_bit(front_side);
     }
-    if has_right {
-        turned |= side_bit(right_side);
-    }
-    if has_left {
-        turned |= side_bit(left_side);
-    }
-    if turned != 0 {
-        *flags = (val & !ALL_SIDES) | turned;
-    } else {
-        *flags = val;
-    }
-
-    side == 1
-        || (has_front && front_side == 1)
-        || (has_right && right_side == 1)
-        || (has_left && left_side == 1)
+    from_behind
 }
 
 /// `Mob::Func0E1590` (`0x1400e1590`): maps a BDM `damage_type` to the target
@@ -1792,8 +1751,8 @@ impl Fighter {
         ) && !self.damage.pull_active
             && sub.push_speed.abs() > 1e-5
         {
-            let flat =
-                Vec3::new(self.damage.hit_dir.x, 0.0, self.damage.hit_dir.z).normalize_or_zero();
+            // `Mob::ChangeState`: shorter for a hit from above or below.
+            let flat = self.damage.hit_dir.with_y(0.0);
             let decay = if sub.push_decay > 0.0 {
                 sub.push_decay
             } else {
@@ -1920,6 +1879,28 @@ pub(crate) mod tests {
             f.set_controls(Arc::new(PadLayout::passthrough()), FlickAssist::Original);
         }
         w
+    }
+
+    #[test]
+    fn a_hit_from_behind_keeps_its_strength_and_turns_its_sides() {
+        let turned = |flags: u32, hit_dir: Vec3| {
+            let mut flags = flags;
+            let back = adjust_damage_reaction_flags(&mut flags, Vec3::Z, hit_dir);
+            (flags, back)
+        };
+        // Pushed back by a hit from the front, forward by one from behind.
+        let (front, behind) = (Vec3::NEG_Z, Vec3::Z);
+        assert_eq!(turned(0x89, front), (0x89, false));
+        assert_eq!(turned(0x91, behind), (0x11, true));
+        assert_eq!(turned(0x111, behind), (0x211, false));
+        assert_eq!(turned(0x211, behind), (0x111, false));
+        // From the sides one of the two sideways hits ends up at the back.
+        for side in [Vec3::X, Vec3::NEG_X] {
+            assert_ne!(turned(0x111, side).1, turned(0x211, side).1);
+            assert!(!turned(0x91, side).1);
+        }
+        // Defaults: every part, every strength, front; other bits stay.
+        assert_eq!(turned(0x40, front), (0xff, false));
     }
 
     #[test]

@@ -178,21 +178,23 @@ fn capsule_separation(
         return Some((-sep * w_a, sep * w_b));
     }
 
+    // Havok finds where two bodies touch at the start of a step, and keeps to that direction for
+    // all of it. So a rush that comes in a little too high does not climb over its target.
+    let met = axis_gap(a, b, from_a, from_b);
     let dist = dist_sq.sqrt();
-    let depth = min_dist - dist;
-    if depth <= EPSILON {
+    if min_dist - dist <= EPSILON {
         return None;
     }
-    let normal = if dist > EPSILON {
+    let normal = if met.length_squared() > SAME_SPOT * SAME_SPOT {
+        met / met.length()
+    } else if dist > EPSILON {
         diff / dist
     } else {
-        if a_air && b_air && came.length_squared() > EPSILON * EPSILON {
-            came / came.length()
-        } else {
-            fallback_horizontal(came, a.facing, b.facing)
-        }
+        // Both axes are vertical, so the shortest way out is a level one.
+        fallback_horizontal(came, a.facing, b.facing)
     };
 
+    let depth = min_dist - normal.dot(diff);
     let mut push_a = -normal * (depth * w_a);
     let mut push_b = normal * (depth * w_b);
 
@@ -572,6 +574,23 @@ mod tests {
         assert!(w.fighters[0].chara_collision);
         w.step(&[PlayerInput::default(); 2]);
         assert!(w.fighters[0].chara_collision);
+    }
+
+    #[test]
+    fn a_rush_that_comes_in_a_little_high_does_not_climb_over_its_target() {
+        // Nail's 320 and 340 against Goku, high in the air.
+        let feet = |y: f32, z: f32| Vec3::new(0.0, y + 10.0 + FIGHTER_HALF_HEIGHT, z);
+        let mut w = two_fighters(feet(0.83, -1.3), feet(0.0, 0.0), true);
+        w.fighters[0].body.height = 2.5;
+        let terrain = Arc::clone(&w.terrain);
+        for _ in 0..3 {
+            let from = [w.fighters[0].position, w.fighters[1].position];
+            w.fighters[0].position.z += 0.5;
+            w.resolve_chara_collisions(&from, &terrain);
+        }
+        let gap = w.fighters[1].position - w.fighters[0].position;
+        assert!(gap.z > 0.85, "still in front of it: {gap}");
+        assert!(gap.y > -1.45, "not over it: {gap}");
     }
 
     #[test]
