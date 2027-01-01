@@ -737,6 +737,7 @@ impl CharaGpu {
                         fighter: true,
                         tint: d.tint,
                         anim: Default::default(),
+                        battle_damage: None,
                     };
                     GameDraw::new(
                         device,
@@ -986,13 +987,15 @@ impl CharaGpu {
             view.lighting.chara_light_world(view.view),
             CharaDynToonLight::OFF,
             CharaSubBufferParams::default(),
+            [false; 2],
         );
     }
 
     /// Refills the game shaders' constant buffers with an active `#ECF` color
     /// fade, per-character DynToon point lighting
-    /// (`LightingInterface::assignLightChara`) and the BAC type `0x17`
-    /// character sub-buffer parameters.
+    /// (`LightingInterface::assignLightChara`), the BAC type `0x17`
+    /// character sub-buffer parameters and the marks of a beating that show.
+    #[allow(clippy::too_many_arguments)]
     pub fn update_game_constants_with_effects(
         &mut self,
         queue: &wgpu::Queue,
@@ -1001,6 +1004,7 @@ impl CharaGpu {
         light: KeyLight,
         dyn_toon: CharaDynToonLight,
         sub_buffer: CharaSubBufferParams,
+        battle_damage: [bool; 2],
     ) {
         let mut frame = FrameConstants {
             view: view.view,
@@ -1025,6 +1029,7 @@ impl CharaGpu {
         self.shared_cbuffers.update(queue, &frame);
         for g in self.draws.iter_mut().filter_map(|d| d.game.as_mut()) {
             frame.fade = fade(g.material_name());
+            g.set_battle_damage(battle_damage);
             g.update(queue, &frame);
         }
     }

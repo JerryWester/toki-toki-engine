@@ -82,6 +82,7 @@ FILE.excac:PRESET a created character. Without --teams, the first half fights th
 supers, by the numbers in their file names, and --awoken N this awoken skill.
 --super-soul N gives it this Super Soul instead of its own. --match HEALTH gives the battle its beginning and end,
 and the opponents that share of their health (in a quest: all enemies). The ticks then also count while time stands still after a KO.
+--health SHARE has all fighters start with that share of their health.
 --cpu N does so too, and has the computer play the last N fighters as in an offline battle. --ko N begins with the
 fighter of that number knocked out, counted from 1.
 --from N draws nothing before that tick, so that late pictures come soon, without the effects of before.
@@ -108,6 +109,8 @@ struct Options {
     frame_data: bool,
     /// A match, with this share of the target's health left.
     health: Option<f32>,
+    /// The share of their health that all fighters start with.
+    start_health: Option<f32>,
     /// A match with so many computer players.
     cpus: usize,
     /// Who is knocked out from the start.
@@ -686,6 +689,7 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Error> {
         training: None,
         frame_data: false,
         health: None,
+        start_health: None,
         cpus: 0,
         out_first: None,
         teams: Vec::new(),
@@ -745,6 +749,7 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Error> {
                 }
                 o.quest = Some(ChosenQuest { name, options });
             }
+            "--health" => o.start_health = Some(value.parse()?),
             "--match" => o.health = Some(value.parse()?),
             "--supers" => o.supers = value,
             "--awoken" => o.awoken = value,
@@ -1011,6 +1016,11 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), Error> {
         let fighter = &mut world.fighters[0];
         fighter.airborne = true;
         fighter.position.y += height;
+    }
+    if let Some(health) = o.start_health {
+        for fighter in &mut world.fighters {
+            fighter.health *= health;
+        }
     }
     if let Some(health) = o.health.filter(|_| bundle.quest.is_none()) {
         let first = first_opponent(&world);

@@ -83,7 +83,7 @@ pub use default_camera::{
 pub use demo::{Demo, Ending, Verdict};
 pub use departure::Departure;
 pub use dokabaki::Clash;
-pub use fighter::{Fighter, Team};
+pub use fighter::{Fighter, Team, battle_damage};
 pub use forms::FormChara;
 pub use grab::{GrabHold, GrabState};
 pub use hit::{BdmBank, HitResult, HitShape};

@@ -398,6 +398,7 @@ impl StageGpu {
                     fighter: false,
                     tint: None,
                     anim: Default::default(),
+                    battle_damage: None,
                 };
                 GameDraw::new(
                     device,
