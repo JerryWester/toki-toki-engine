@@ -109,6 +109,8 @@ pub struct CharaDef {
     pub costume: u32,
     /// Size the battle camera follows the character by, from the `.bcs`.
     pub view_height: f32,
+    /// See [`crate::bcs::Bcs::center_height`].
+    pub center_height: f32,
     /// See [`crate::bcs::Bcs::reach`].
     pub reach: f32,
     /// [`crate::bcs::Bcs::race`] and [`crate::bcs::Bcs::gender`].
@@ -248,6 +250,7 @@ impl CharaDef {
             code: code.to_owned(),
             costume,
             view_height: bcs.view_height,
+            center_height: bcs.center_height,
             reach: bcs.reach,
             kin: (bcs.race, bcs.gender),
             body_height: bcs.body_height,
@@ -306,6 +309,7 @@ impl CharaDef {
             code: self.code.clone(),
             costume: id,
             view_height: self.view_height,
+            center_height: self.center_height,
             reach: self.reach,
             kin: self.kin,
             body_height: self.body_height,
@@ -864,6 +868,8 @@ pub struct CharaAsset {
     pub costume: u32,
     /// Size the battle camera follows the character by, from the `.bcs`.
     pub view_height: f32,
+    /// See [`crate::bcs::Bcs::center_height`].
+    pub center_height: f32,
     /// See [`crate::bcs::Bcs::reach`].
     pub reach: f32,
     /// [`crate::bcs::Bcs::race`] and [`crate::bcs::Bcs::gender`].
@@ -1464,6 +1470,7 @@ pub fn build_character_sharing<'a>(
         code: def.code.clone(),
         costume: def.costume,
         view_height: def.view_height,
+        center_height: def.center_height,
         reach: def.reach,
         kin: def.kin,
         body_height: def.body_height,

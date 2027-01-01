@@ -20,7 +20,8 @@ use winit::keyboard::KeyCode;
 use crate::address::{self, Of};
 use crate::online::OnlineSettings;
 use crate::pause::{PadInput, Press};
-use crate::quest_list::{self, BestRanks, SEATS};
+use crate::quest::{ChosenQuest, QuestOptions};
+use crate::quest_list::{self, BestRanks, MOST_PLAYERS, SEATS};
 use crate::rooms::{self, Conditions, POLICIES, Plan, RULES, UNINTERRUPTED, read_code, teams_text};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,6 +39,8 @@ enum Page {
     Quests,
     QuestsOffline,
     ParallelQuests,
+    /// How the chosen one is played.
+    QuestSettings,
     QuestsOnline,
     /// The same list, for a room.
     RoomQuest,
@@ -54,6 +57,8 @@ enum Action {
     Battle(usize),
     /// By the name of its files.
     Quest(&'static str),
+    /// The one that [`Page::QuestSettings`] is about.
+    StartQuest,
     TeamCount,
     /// The size of this team.
     TeamSize(usize),
@@ -355,7 +360,7 @@ const QUESTS: [Line; 2] = [
 const QUESTS_ONLINE: [Line; 2] = [
     line(
         "Create Room",
-        "Choose a parallel quest, and create a room for up to three players.",
+        "Choose a parallel quest, and create a room for up to six players.",
         Action::Open(Page::RoomQuest),
     ),
     line(
@@ -365,23 +370,37 @@ const QUESTS_ONLINE: [Line; 2] = [
     ),
 ];
 
+const QUEST_SCENES: Line = line(
+    "Quest Scenes",
+    "Uninterrupted leaves out cutscenes, and nothing waits for the end of a dialogue.",
+    Action::QuestScenes,
+);
+const LEVEL_SYNC: Line = line(
+    "Enemy Level Sync",
+    "On raises all enemies to the players' level. Off keeps the levels of the quest.",
+    Action::LevelSync,
+);
+
+/// The last one is selected at first, so that two presses start a quest.
+const QUEST_SETTINGS: [Line; 3] = [
+    QUEST_SCENES,
+    LEVEL_SYNC,
+    line(
+        "Start Quest",
+        "Choose your character, and take on the quest with these settings.",
+        Action::StartQuest,
+    ),
+];
+
 const CREATE_QUEST_ROOM: [Line; 10] = [
     line("Quest", "What you take on together.", Action::RoomQuest),
     line(
         "Players",
-        "How many can take part, with you. Places that nobody takes stay empty.",
+        "How many can take part, with you. The quests are made for three. Empty places stay empty.",
         Action::Players,
     ),
-    line(
-        "Quest Scenes",
-        "Uninterrupted leaves out cutscenes, and nothing waits for the end of a dialogue.",
-        Action::QuestScenes,
-    ),
-    line(
-        "Enemy Level Sync",
-        "On raises all enemies to the players' level. Off keeps the levels of the quest.",
-        Action::LevelSync,
-    ),
+    QUEST_SCENES,
+    LEVEL_SYNC,
     line(
         "Gameplay Policy",
         "Tells others what kind of players you would like to meet.",
@@ -526,6 +545,7 @@ impl Page {
             Self::Quests => &QUESTS,
             Self::QuestsOffline => &QUESTS_OFFLINE,
             Self::ParallelQuests | Self::RoomQuest => &PARALLEL_QUESTS,
+            Self::QuestSettings => &QUEST_SETTINGS,
             Self::QuestsOnline => &QUESTS_ONLINE,
             Self::CreateQuestRoom => &CREATE_QUEST_ROOM,
             Self::SearchQuestRooms => &SEARCH_QUEST_ROOMS,
@@ -546,6 +566,7 @@ impl Page {
             Self::Quests => "Quests",
             Self::QuestsOffline => "Offline",
             Self::ParallelQuests | Self::RoomQuest => "Parallel Quests",
+            Self::QuestSettings => "Quest Settings",
             Self::QuestsOnline => "Online",
             Self::CreateQuestRoom => "Create Quest Room",
             Self::SearchQuestRooms => "Search Quest Rooms",
@@ -558,6 +579,7 @@ impl Page {
             Self::Quests
                 | Self::QuestsOffline
                 | Self::ParallelQuests
+                | Self::QuestSettings
                 | Self::QuestsOnline
                 | Self::RoomQuest
                 | Self::CreateQuestRoom
@@ -574,8 +596,8 @@ pub enum Choice {
     /// The same, for a match of teams with this many fighters. The first one is
     /// the player's.
     Battle(Vec<usize>),
-    /// The same, for the quest with this name.
-    Quest(&'static str),
+    /// The same, for a quest.
+    Quest(ChosenQuest),
     /// On to the character select, and then to the player at that address.
     Online(OnlineSettings),
     /// The same, and then the search for an opponent.
@@ -601,7 +623,7 @@ fn next_of<T: Copy + PartialEq>(all: &[T], now: T, by: i32) -> T {
     all[(at as i32 + by).rem_euclid(all.len() as i32) as usize]
 }
 
-/// A room for a quest, with all the places that there are.
+/// A room for a quest, with as many places as in the game.
 fn quest_plan() -> Plan {
     Plan {
         settings: RoomSettings {
@@ -633,12 +655,13 @@ pub struct ModeMenu {
     player: usize,
     address: String,
     is_typing: bool,
-    /// The player's own room for battles and for quests, and what other rooms
-    /// are searched for.
-    plans: [Plan; 2],
+    /// The player's own room for battles and for quests. The third one is no
+    /// room, but holds the settings of a quest offline.
+    plans: [Plan; 3],
     /// The place of its rules in [`RULES`], and the teams for the last of them.
     rules: usize,
     room_teams: Vec<usize>,
+    /// What other rooms are searched for, for battles and for quests.
     conditions: [Conditions; 2],
     /// The arrow beside a value that was pushed last.
     pushed: Option<Pushed>,
@@ -661,7 +684,7 @@ impl ModeMenu {
             player: 0,
             address: String::new(),
             is_typing: false,
-            plans: [Plan::default(), quest_plan()],
+            plans: [Plan::default(), quest_plan(), quest_plan()],
             rules: 0,
             room_teams: vec![2, 1],
             conditions: [Sought::Battles, Sought::AnyQuest].map(|sought| Conditions {
@@ -685,13 +708,20 @@ impl ModeMenu {
             && self.quests.len() == PARALLEL_QUESTS.len()
     }
 
-    /// The room that the page is about.
+    /// The place in [`Self::plans`] of what the page is about.
+    fn plan_index(&self) -> usize {
+        match self.page {
+            Page::QuestSettings => 2,
+            page => usize::from(page.is_of_quests()),
+        }
+    }
+
     fn plan(&self) -> &Plan {
-        &self.plans[usize::from(self.page.is_of_quests())]
+        &self.plans[self.plan_index()]
     }
 
     fn plan_mut(&mut self) -> &mut Plan {
-        &mut self.plans[usize::from(self.page.is_of_quests())]
+        &mut self.plans[self.plan_index()]
     }
 
     fn conditions(&self) -> &Conditions {
@@ -715,6 +745,12 @@ impl ModeMenu {
     /// The sounds since the last call.
     pub fn take_sounds(&mut self) -> Vec<MenuSound> {
         std::mem::take(&mut self.sounds)
+    }
+
+    /// Whether the page is one of those for playing online.
+    pub fn is_online(&self) -> bool {
+        let is_online = |page| matches!(page, Page::Online | Page::QuestsOnline);
+        is_online(self.page) || self.before.iter().any(|(page, _)| is_online(*page))
     }
 
     /// Whether keys write an address or a password.
@@ -911,6 +947,7 @@ impl ModeMenu {
                 | Page::CreateRoom
                 | Page::SearchRooms
                 | Page::ParallelQuests
+                | Page::QuestSettings
                 | Page::RoomQuest
                 | Page::CreateQuestRoom
                 | Page::SearchQuestRooms => Kind::Values,
@@ -922,7 +959,10 @@ impl ModeMenu {
             subtitle: match has_quests {
                 // As in the game.
                 true => "Parallel Quest".into(),
-                false => self.page.name().into(),
+                false => match (self.page, self.plan().settings.quest) {
+                    (Page::QuestSettings, Some(number)) => quest_list::full_title(number).into(),
+                    _ => self.page.name().into(),
+                },
             },
             tab: None,
             rows: match has_quests {
@@ -1135,7 +1175,7 @@ impl ModeMenu {
             }
             Action::Players => {
                 // Nobody opens a room to stay alone.
-                let all: Vec<_> = (2..=SEATS as u8).collect();
+                let all: Vec<_> = (2..=MOST_PLAYERS as u8).collect();
                 let settings = &mut self.plan_mut().settings;
                 settings.teams[0] = next_of(&all, settings.teams[0], by);
                 true
@@ -1266,15 +1306,25 @@ impl ModeMenu {
             Action::Training => Some(Choice::Training),
             Action::Battle(size) => Some(Choice::Battle(vec![size; 2])),
             Action::TeamBattle => Some(Choice::Battle(self.teams.clone())),
-            Action::Quest(_) if self.page == Page::RoomQuest => {
+            Action::Quest(_) => {
                 let number = quest_list::QUESTS.get(self.selected).map(|quest| quest.0);
-                self.plan_mut().settings.quest = number;
+                let next = match self.page {
+                    Page::RoomQuest => (Page::CreateQuestRoom, 0),
+                    _ => (Page::QuestSettings, QUEST_SETTINGS.len() - 1),
+                };
                 self.before.push((self.page, self.selected));
-                (self.page, self.selected) = (Page::CreateQuestRoom, 0);
+                (self.page, self.selected) = next;
+                self.plan_mut().settings.quest = number;
                 self.pushed = None;
                 None
             }
-            Action::Quest(name) => Some(Choice::Quest(name)),
+            Action::StartQuest => {
+                let settings = &self.plan().settings;
+                Some(Choice::Quest(ChosenQuest {
+                    name: settings.quest.and_then(quest_list::file_name)?.to_owned(),
+                    options: QuestOptions::from(settings),
+                }))
+            }
             Action::Create => Some(Choice::Create),
             Action::Options => Some(Choice::Options),
             Action::CloseGame => Some(Choice::CloseGame),
@@ -1533,13 +1583,21 @@ mod tests {
         // The page stays with another quest.
         tap(&mut menu, KeyCode::KeyS);
         assert_eq!((shown(&menu).selected, shown(&menu).page), (1, 1));
-        let quest = Some(Choice::Quest("TMQ_0101"));
+        let quest = Some(Choice::Quest(ChosenQuest {
+            name: "TMQ_0101".to_owned(),
+            options: QuestOptions::default(),
+        }));
+        assert_eq!(tap(&mut menu, KeyCode::Enter), None);
+        assert!(menu.options().quests.is_none());
         assert_eq!(tap(&mut menu, KeyCode::Enter), quest);
+        tap(&mut menu, KeyCode::Escape);
 
         // The mouse turns pages too.
         let arrow = [961.0, 107.0];
         menu.click_at(MouseButton::Left, arrow, SIZE, None);
         assert_eq!((shown(&menu).selected, shown(&menu).page), (1, 0));
+        let place = menu.options().cursor_place(SIZE);
+        assert_eq!(menu.click_at(MouseButton::Left, place, SIZE, None), None);
         let place = menu.options().cursor_place(SIZE);
         assert_eq!(menu.click_at(MouseButton::Left, place, SIZE, None), quest);
     }
@@ -1563,9 +1621,38 @@ mod tests {
                 (page, Some(Emblem::Scroll))
             );
         }
-        let quest = Some(Choice::Quest("TMQ_1401"));
-        assert_eq!(tap(&mut menu, KeyCode::Enter), quest);
-        for page in [Page::QuestsOffline, Page::Quests, Page::Modes] {
+        // Two presses start it, without a look at the settings.
+        assert_eq!(tap(&mut menu, KeyCode::Enter), None);
+        assert_eq!(menu.page, Page::QuestSettings);
+        let quest = |is_level_synced, is_uninterrupted| {
+            Some(Choice::Quest(ChosenQuest {
+                name: "TMQ_1401".to_owned(),
+                options: QuestOptions {
+                    is_level_synced,
+                    is_uninterrupted,
+                },
+            }))
+        };
+        assert_eq!(tap(&mut menu, KeyCode::Enter), quest(false, false));
+        assert_eq!(menu.options().subtitle, "PQ2. A Deal?! The Saiyan Brothers");
+        tap(&mut menu, KeyCode::KeyW);
+        tap(&mut menu, KeyCode::KeyD);
+        tap(&mut menu, KeyCode::KeyS);
+        assert_eq!(tap(&mut menu, KeyCode::Enter), quest(true, false));
+        menu.selected = 0;
+        assert_eq!(tap(&mut menu, KeyCode::Enter), None);
+        // The next quest begins with these, and a room keeps its own.
+        tap(&mut menu, KeyCode::Escape);
+        assert_eq!(menu.page, Page::ParallelQuests);
+        tap(&mut menu, KeyCode::Enter);
+        assert_eq!(tap(&mut menu, KeyCode::Enter), quest(true, true));
+        assert_eq!(menu.plans[1], quest_plan());
+        for page in [
+            Page::ParallelQuests,
+            Page::QuestsOffline,
+            Page::Quests,
+            Page::Modes,
+        ] {
             tap(&mut menu, KeyCode::Escape);
             assert_eq!(menu.page, page);
         }
@@ -1577,6 +1664,22 @@ mod tests {
         tap(&mut menu, KeyCode::Escape);
         tap(&mut menu, KeyCode::KeyS);
         assert_eq!(tap(&mut menu, KeyCode::Enter), Some(Choice::QuickMatch));
+    }
+
+    #[test]
+    fn only_the_online_pages_have_music() {
+        assert!(!ModeMenu::new(Vec::new()).is_online());
+        assert!(!teams().is_online());
+        // Leaves the direct connection, the online battles and all battles.
+        let mut menu = direct();
+        for is_online in [true, true, false, false] {
+            assert_eq!(menu.is_online(), is_online, "{:?}", menu.page);
+            tap(&mut menu, KeyCode::Escape);
+        }
+        let mut menu = quests_online();
+        assert!(menu.is_online());
+        tap(&mut menu, KeyCode::Enter);
+        assert!(menu.is_online());
     }
 
     #[test]
@@ -1733,6 +1836,12 @@ mod tests {
             assert_eq!(value(&menu, row), Value::Choice(values[0].into()));
             tap(&mut menu, KeyCode::KeyD);
             assert_eq!(value(&menu, row), Value::Choice(values[1].into()));
+        }
+        // As many as in the game at first, and up to six.
+        menu.selected = 1;
+        for places in ["4", "5", "6", "2", "3"] {
+            tap(&mut menu, KeyCode::KeyD);
+            assert_eq!(value(&menu, 1), Value::Choice(places.into()));
         }
         // Two places are kept at first, but a room for two has only one.
         menu.selected = 7;

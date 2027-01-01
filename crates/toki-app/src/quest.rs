@@ -27,6 +27,8 @@ use toki_formats::result::{RESULT_PATH, TEXT_PATH};
 #[cfg(not(target_arch = "wasm32"))]
 use toki_formats::skill::{CustomSkillFile, OtherSkills, SLOT_COUNT};
 use toki_formats::stage::StageAsset;
+#[cfg(not(target_arch = "wasm32"))]
+use toki_net::RoomSettings;
 use toki_render::quest_result::{Bonus, QuestResultView};
 use toki_sim::quest::{Outcome, PlannedCast, QuestPlan};
 use toki_sim::{AiChoice, BattleWorld, SpawnTransform, Team};
@@ -43,8 +45,15 @@ const MENTOR: &str = "MST";
 /// The names of the points of a stage at which casts join.
 const JOIN_POINTS: std::ops::Range<i32> = 0..64;
 
+/// The casts that stand for players without a seat count from here, far from
+/// any number in the files.
+const FIRST_EXTRA_ID: i32 = 1 << 24;
+
+/// As far as fighters of a team stand from each other in a battle.
+const ROW_DISTANCE: f32 = 2.0;
+
 /// What the players can set about a quest. The game has neither.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct QuestOptions {
     /// The enemies are at the level of the players, with a computer player to
     /// match, and not at the level that the quest gives them.
@@ -53,12 +62,14 @@ pub struct QuestOptions {
     pub is_uninterrupted: bool,
 }
 
-impl QuestOptions {
-    /// There is no page for them yet offline.
-    pub const OFFLINE: Self = Self {
-        is_level_synced: true,
-        is_uninterrupted: false,
-    };
+#[cfg(not(target_arch = "wasm32"))]
+impl From<&RoomSettings> for QuestOptions {
+    fn from(settings: &RoomSettings) -> Self {
+        Self {
+            is_level_synced: settings.is_level_synced,
+            is_uninterrupted: settings.is_uninterrupted,
+        }
+    }
 }
 
 /// A quest to load, by a name such as `TMQ_0101`.
@@ -372,6 +383,44 @@ fn place_of(places: &[Place], quest: &QuestRecord, cast: &Cast) -> Option<String
     Some(place.name.clone())
 }
 
+/// The casts of a quest that so many players take on. The fighters of `casts`
+/// are counted without the players.
+///
+/// The game has seats for three. Whoever comes on top of that is nobody that a
+/// script names, but counts wherever all players do.
+fn cast_players(casts: &[PlannedCast], players: usize) -> Vec<PlannedCast> {
+    let mut seats = 0..players;
+    let mut all: Vec<_> = casts
+        .iter()
+        .map(|cast| PlannedCast {
+            fighter: match cast.kind {
+                cast_kind::PLAYER => seats.next(),
+                _ => cast.fighter.map(|i| i + players),
+            },
+            ..cast.clone()
+        })
+        .collect();
+    let seat = casts.iter().find(|cast| cast.kind == cast_kind::PLAYER);
+    all.extend(seats.zip(FIRST_EXTRA_ID..).filter_map(|(fighter, id)| {
+        Some(PlannedCast {
+            id,
+            fighter: Some(fighter),
+            ..seat?.clone()
+        })
+    }));
+    all
+}
+
+/// Where a player without a seat of their own starts, `row` rows behind the
+/// one who has this place. GUESS: the game has no more than three players.
+fn behind(place: SpawnTransform, row: usize) -> SpawnTransform {
+    let back = place.forward.with_y(0.0).normalize_or(Vec3::Z) * ROW_DISTANCE;
+    SpawnTransform {
+        position: place.position - back * row as f32,
+        ..place
+    }
+}
+
 impl QuestFiles {
     /// The teams of all fighters, with so many players.
     pub fn teams(&self, players: usize) -> Vec<Team> {
@@ -424,28 +473,26 @@ impl QuestFiles {
                 forward: Vec3::from(found.forward),
             })
         };
-        let places = self.seats.iter().take(players).chain(&self.starts);
-        let casts = self.plan.casts.iter();
-        let mut seats = 0..players;
-        let casts = casts.map(|cast| PlannedCast {
-            fighter: match cast.kind {
-                cast_kind::PLAYER => seats.next(),
-                _ => cast.fighter.map(|i| i + players),
-            },
-            ..cast.clone()
+        let rows = (0..players).map(|i| {
+            let count = self.seats.len().max(1);
+            (
+                self.seats.get(i % count).and_then(Option::as_ref),
+                i / count,
+            )
         });
+        let starts = self.starts.iter().map(|place| (place.as_ref(), 0));
         let plan = QuestPlan {
-            casts: casts.collect(),
+            casts: cast_players(&self.plan.casts, players),
             talks: voices.map(|v| v.ticks.clone()).unwrap_or_default(),
             points: JOIN_POINTS
                 .filter_map(|i| Some((i, find(&format!("TRESPASS_{i}"))?)))
                 .collect(),
             ..self.plan.clone()
         };
-        for (index, place) in places.enumerate() {
+        for (index, (place, row)) in rows.chain(starts).enumerate() {
             let Some(name) = place else { continue };
             match find(name) {
-                Some(place) => world.place_fighter(index, place),
+                Some(place) => world.place_fighter(index, behind(place, row)),
                 None => log::warn!("{}: the stage has no {name}", self.name),
             }
         }
@@ -469,5 +516,58 @@ impl QuestFiles {
                 world.set_ai(index, Some(AiChoice::Mode(mode)));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod player_tests {
+    use super::*;
+
+    fn cast(id: i32, kind: i32, fighter: Option<usize>) -> PlannedCast {
+        PlannedCast {
+            id,
+            fighter,
+            kind,
+            side: side::ALLIES,
+            is_on: true,
+            leaves_after: 60,
+            is_strong: false,
+            level: 1,
+        }
+    }
+
+    #[test]
+    fn more_players_than_seats_all_count() {
+        let seat = |id| cast(id, cast_kind::PLAYER, None);
+        let casts = [seat(0), seat(1), seat(2), cast(3, cast_kind::CPU, Some(0))];
+        let fighters = |players| {
+            let all = cast_players(&casts, players);
+            let of = |kind| {
+                let all = all.iter().filter(|c| c.kind == kind);
+                all.map(|c| c.fighter).collect::<Vec<_>>()
+            };
+            (of(cast_kind::PLAYER), of(cast_kind::CPU))
+        };
+        // As in the game: seats without a player stay empty.
+        let two = vec![Some(0), Some(1), None];
+        assert_eq!(fighters(2), (two, vec![Some(2)]));
+        let six: Vec<_> = (0..6).map(Some).collect();
+        assert_eq!(fighters(6), (six, vec![Some(6)]));
+        // Each has a number of their own, and the scripts keep theirs.
+        let ids: Vec<_> = cast_players(&casts, 6).iter().map(|c| c.id).collect();
+        assert_eq!(ids[..4], [0, 1, 2, 3]);
+        assert!(ids[4..].windows(2).all(|w| w[0] < w[1]) && ids[4] == FIRST_EXTRA_ID);
+    }
+
+    #[test]
+    fn the_second_row_stands_behind_the_first() {
+        let place = SpawnTransform {
+            position: Vec3::new(1.0, 5.0, 2.0),
+            forward: Vec3::NEG_Z,
+        };
+        assert_eq!(behind(place, 0).position, place.position);
+        let second = behind(place, 1);
+        assert_eq!(second.position, Vec3::new(1.0, 5.0, 2.0 + ROW_DISTANCE));
+        assert_eq!(second.forward, place.forward);
     }
 }

@@ -17,6 +17,7 @@ mod ribbon;
 pub mod trace;
 
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
@@ -185,6 +186,73 @@ impl PackageGpu {
 struct FallbackUniform {
     view_proj: [[f32; 4]; 4],
     color_tint: [f32; 4],
+}
+
+/// A model that is only drawn into the shadow map.
+struct ShadowModel {
+    bind_group: wgpu::BindGroup,
+    indices: Range<u32>,
+    base_vertex: i32,
+}
+
+/// Draws the [`ShadowModel`]s. The game's shaders for them can leave out what is
+/// transparent in the texture, but only from the material's `AlphaTest` on, which
+/// none of these materials has. The texture of the Flying Nimbus has no alpha at all.
+struct ShadowPipeline {
+    layout: wgpu::BindGroupLayout,
+    pipeline: wgpu::RenderPipeline,
+}
+
+impl ShadowPipeline {
+    fn new(device: &wgpu::Device, targets: &SceneTargets) -> Self {
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("vfx-shadow-bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let vertices = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<VfxVertex>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &wgpu::vertex_attr_array![0 => Float32x3],
+        };
+        let pipeline = (targets.shadow).caster_pipeline(
+            device,
+            "vfx-shadow",
+            "vs_effect",
+            None,
+            vertices,
+            &layout,
+        );
+        Self { layout, pipeline }
+    }
+
+    fn model(&self, device: &wgpu::Device, draw: &PreparedDraw) -> ShadowModel {
+        let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("vfx-shadow"),
+            contents: bytemuck::bytes_of(&draw.model.to_cols_array()),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        ShadowModel {
+            bind_group: device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("vfx-shadow-bg"),
+                layout: &self.layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: buffer.as_entire_binding(),
+                }],
+            }),
+            indices: draw.first_index..draw.first_index + draw.index_count,
+            base_vertex: draw.base_vertex,
+        }
+    }
 }
 
 struct FallbackPipelines {
@@ -394,6 +462,7 @@ pub struct VfxSystem {
     samplers: Samplers,
     fallback: FallbackPipelines,
     fallback_low_rez: FallbackPipelines,
+    shadow: ShadowPipeline,
     draw_cache: HashMap<VfxDrawKey, CachedVfxDraw>,
     /// The constants without material values of all particles. They are the
     /// same for each, because the vertices are in world space.
@@ -404,6 +473,7 @@ pub struct VfxSystem {
     vertex_cap: usize,
     index_cap: usize,
     prepared: Vec<PreparedDraw>,
+    shadow_models: Vec<ShadowModel>,
 }
 
 impl VfxSystem {
@@ -456,6 +526,7 @@ impl VfxSystem {
                 targets.depth_format,
                 true,
             ),
+            shadow: ShadowPipeline::new(device, targets),
             draw_cache: HashMap::new(),
             particle_shared: SharedCbuffers::default(),
             fallback_buffers: Vec::new(),
@@ -464,6 +535,7 @@ impl VfxSystem {
             vertex_cap,
             index_cap,
             prepared: Vec::new(),
+            shadow_models: Vec::new(),
         }
     }
 
@@ -599,7 +671,7 @@ impl VfxSystem {
         meanwhile: &mut dyn FnMut(),
     ) {
         let materials = self.packages.values().flat_map(PackageGpu::materials);
-        let materials = materials.filter(|(m, _)| !m.shader.is_empty());
+        let materials = materials.filter(|(m, _)| !m.shader.is_empty() && !is_shadow(m));
         let draws = materials.flat_map(|(material, carves)| {
             let state = MaterialState::on(VertexSource::Vfx, Some(material));
             let steps = CarveStep::ALL.into_iter().filter(move |_| carves);
@@ -944,6 +1016,7 @@ impl VfxSystem {
     ) {
         self.prepared.clear();
         self.fallback_buffers.clear();
+        self.shadow_models.clear();
         let is_shown = |owner: Option<u32>| owner.is_none_or(|id| !hidden.contains(&id));
         let mut vertices: Vec<VfxVertex> = Vec::new();
         let mut indices: Vec<u32> = Vec::new();
@@ -1160,6 +1233,10 @@ impl VfxSystem {
         // Build/update shader draws
         let mut particles_are_filled = false;
         for draw in &self.prepared {
+            if draw.layer.0 == SubScene::Shadow {
+                self.shadow_models.push(self.shadow.model(device, draw));
+                continue;
+            }
             let key = &draw.key;
             if !self.draw_cache.contains_key(key) {
                 let cached = build_cached_draw(
@@ -1254,13 +1331,27 @@ impl VfxSystem {
         }
     }
 
+    /// Draws the models that are only there for their shadow into the shadow map.
+    pub fn draw_shadow(&self, pass: &mut wgpu::RenderPass) {
+        if self.shadow_models.is_empty() {
+            return;
+        }
+        pass.set_pipeline(&self.shadow.pipeline);
+        pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
+        pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+        for model in &self.shadow_models {
+            pass.set_bind_group(1, &model.bind_group, &[]);
+            pass.draw_indexed(model.indices.clone(), model.base_vertex, 0..1);
+        }
+    }
+
     /// Draws the prepared VFX of `sub_scene` into the render pass of its picture.
     pub fn draw(&self, pass: &mut wgpu::RenderPass, sub_scene: SubScene) {
         if self.prepared.is_empty() {
             return;
         }
         let fallback = match sub_scene {
-            SubScene::Main => &self.fallback,
+            SubScene::Shadow | SubScene::Main => &self.fallback,
             SubScene::LowRez | SubScene::LowRezSmoke => &self.fallback_low_rez,
         };
         pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
@@ -1338,7 +1429,7 @@ impl VfxSystem {
         // Sorted by picture.
         self.prepared
             .last()
-            .is_some_and(|d| d.layer.0 != SubScene::Main)
+            .is_some_and(|d| d.layer.0 > SubScene::Main)
     }
 
     /// Captures the rendered scene color so refractive VFX shaders can sample
@@ -1428,6 +1519,14 @@ fn is_on_screen(material: &EmmMaterial) -> bool {
     material.shader == "Vfx2D"
 }
 
+/// Whether a model is only there for its shadow: the third custom flag stands for
+/// the sub scene of the shadow map (`RenderPass::BeginFrame`).
+fn is_shadow(material: &EmmMaterial) -> bool {
+    const SHADOW: u32 = 4;
+    let flags = material.param("CustomFlag").map_or(0.0, |p| p.as_f32());
+    flags as u32 & SHADOW != 0
+}
+
 /// When a material is drawn (`Eva::EmMaterial::setPriority`): the low resolution effects have
 /// sub scenes of their own that are put on the picture after the others (`taskProcLowRez`,
 /// `taskProcLowRezComposite`), and inside a sub scene the passes go by blend type.
@@ -1436,7 +1535,9 @@ fn draw_layer(emm: Option<&EmmMaterial>) -> (SubScene, u8) {
         emm.and_then(|m| m.param(name))
             .is_some_and(|p| p.as_f32() != 0.0)
     };
-    let sub_scene = if on("LowRez") {
+    let sub_scene = if emm.is_some_and(is_shadow) {
+        SubScene::Shadow
+    } else if on("LowRez") {
         SubScene::LowRez
     } else if on("LowRezSmoke") {
         SubScene::LowRezSmoke
@@ -1532,6 +1633,7 @@ fn build_cached_draw(
                 fighter: false,
                 tint: None,
                 anim: MaterialAnimOverrides::default(),
+                battle_damage: None,
             };
             GameDraw::new(
                 device,
@@ -1613,6 +1715,33 @@ mod tests {
 
     use super::*;
 
+    /// The shadow of the Flying Nimbus (`KIN_Bas.emm`).
+    fn shadow_material() -> EmmMaterial {
+        let param = |name: &str, raw| EmmParam {
+            name: name.into(),
+            ty: 1,
+            raw,
+        };
+        EmmMaterial {
+            name: "shadow".into(),
+            shader: "SHADOWMAP_ALPHAKILL".into(),
+            params: vec![param("BackFace", 1), param("CustomFlag", 4)],
+        }
+    }
+
+    #[test]
+    fn only_the_third_custom_flag_makes_a_shadow() {
+        let mut material = shadow_material();
+        assert!(is_shadow(&material));
+        assert_eq!(draw_layer(Some(&material)).0, SubScene::Shadow);
+        for flag in [1, 2, 8, 32] {
+            material.params[1].raw = flag;
+            assert!(!is_shadow(&material));
+        }
+        material.params.pop();
+        assert!(!is_shadow(&material));
+    }
+
     #[test]
     fn low_resolution_effects_come_last_and_glowing_ones_after_plain_ones() {
         let layer = |names: &[&str], blend_type: f32| {
@@ -1630,6 +1759,7 @@ mod tests {
             }))
         };
         let order = [
+            draw_layer(Some(&shadow_material())),
             layer(&["AlphaBlend"], 0.0),
             layer(&["AlphaBlend"], 1.0),
             layer(&["AlphaBlend"], 2.0),

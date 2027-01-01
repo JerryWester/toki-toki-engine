@@ -16,6 +16,7 @@ mod controls;
 mod creator;
 #[cfg(not(target_arch = "wasm32"))]
 mod demonstration;
+mod gamepads;
 #[cfg(not(target_arch = "wasm32"))]
 mod icon;
 #[cfg(not(target_arch = "wasm32"))]
@@ -63,11 +64,12 @@ use archive::Archive;
 use catalog::Catalog;
 #[cfg(not(target_arch = "wasm32"))]
 use characters::Characters;
-use controls::{ControlMode, ControlSettings, DeviceState, Gamepads};
+use controls::{ControlMode, ControlSettings, DeviceState};
 #[cfg(not(target_arch = "wasm32"))]
 use creator::Creator;
 #[cfg(not(target_arch = "wasm32"))]
 use demonstration::Demonstrator;
+use gamepads::{Gamepads, Sample};
 use glam::Vec3;
 #[cfg(not(target_arch = "wasm32"))]
 use modes::ModeMenu;
@@ -78,7 +80,7 @@ use pause::{Choice, HeldBack, Offer, PadResult, PadWatch, PauseMenu, Press};
 #[cfg(not(target_arch = "wasm32"))]
 use preview::{Preview, PreviewThread};
 #[cfg(not(target_arch = "wasm32"))]
-use quest::{ChosenQuest, QuestOptions};
+use quest::ChosenQuest;
 #[cfg(not(target_arch = "wasm32"))]
 use quest_list::BestRanks;
 #[cfg(not(target_arch = "wasm32"))]
@@ -125,6 +127,7 @@ use toki_render::{Renderer, menu};
 #[cfg(not(target_arch = "wasm32"))]
 use toki_sim::Simulation;
 use toki_sim::demo::Step;
+use toki_sim::vibration::Vibration;
 use toki_sim::{
     AiChoice, BLEND_FRAMES, BacSet, BattleCamera, BattleWorld, BcmSet, CameraIndex, CameraParams,
     CameraPose, CameraStage, CameraStick, CameraSystem, Ending, FIXED_DT, FormChara, FreeCamInput,
@@ -280,6 +283,12 @@ struct App {
     watching: Watching,
     control_mode: ControlMode,
     gamepads: Gamepads,
+    /// Of the player's own gamepad. Presentation only, as the cameras.
+    vibration: Vibration,
+    /// What the gamepad does when its vibration is switched on.
+    sample: Sample,
+    /// The player last used the gamepad, and not the keyboard or the mouse.
+    uses_gamepad: bool,
     /// Player 1's keys, button layout and flick assist.
     controls: ControlSettings,
     #[cfg(not(target_arch = "wasm32"))]
@@ -624,6 +633,7 @@ impl App {
                     .to_owned(),
                 exact_hud: saved.exact_hud(),
                 record_replays: saved.record_replays(),
+                vibration: saved.vibration(),
                 ..Settings::new(&controls, sound.volumes())
             },
             menu_scroll: 0.0,
@@ -692,6 +702,9 @@ impl App {
             watching: Watching::default(),
             control_mode: ControlMode::Fighter,
             gamepads: Gamepads::new(),
+            vibration: Vibration::default(),
+            sample: Sample::default(),
+            uses_gamepad: false,
             controls,
             #[cfg(not(target_arch = "wasm32"))]
             stages,
@@ -762,6 +775,7 @@ impl App {
         self.battle_cameras
             .set_stage(camera_params, Arc::new(camera_stage));
         self.battle_cameras.set_scenes(bundle.camera_scenes());
+        self.vibration.set_table(bundle.vibration());
         self.reset_cameras();
         self.sound.wake();
         self.sound.battle.begin(bundle.sounds.clone());
@@ -859,7 +873,37 @@ impl App {
         self.camera
             .snap_to_world(&view.fighters, view.player_index, view.player_target());
         self.battle_cameras.reset(&view);
+        self.vibration.reset(&self.world, self.local_player);
         self.show_battle_camera();
+    }
+
+    /// Moves the battle cameras on by a tick that the player took part in.
+    /// The gamepad shakes with them.
+    fn follow_battle(&mut self, view: &BattleWorld, look: &CameraStick) {
+        self.battle_cameras.update(view, look);
+        // While they watch an ally, the camera's shakes are not theirs.
+        let shakes = match view.player_index == self.local_player {
+            true => self.battle_cameras.shakes(),
+            false => &[],
+        };
+        self.vibration.watch(view, self.local_player, shakes);
+    }
+
+    /// Shakes the gamepad as the battle asks for, while it is played with it,
+    /// or to show that its vibration was switched on.
+    fn vibrate(&mut self, seconds: f32) {
+        #[cfg(not(target_arch = "wasm32"))]
+        let is_in_front = self.focused;
+        #[cfg(target_arch = "wasm32")]
+        let is_in_front = true;
+        let is_on = self.settings.vibration
+            && self.uses_gamepad
+            && is_in_front
+            && self.battle_ready
+            && !self.is_paused();
+        let sample = self.sample.run(seconds).filter(|_| is_in_front);
+        let levels = sample.or_else(|| is_on.then(|| self.vibration.levels()));
+        self.gamepads.vibrate(levels.unwrap_or_default());
     }
 
     /// Whether this machine may start the battle over: not one that is shared
@@ -969,7 +1013,8 @@ impl App {
         }
     }
 
-    /// Shows the mode select over the loading screen, without music.
+    /// Shows the mode select over the loading screen. Only its online pages have
+    /// music.
     #[cfg(not(target_arch = "wasm32"))]
     fn open_modes(&mut self) {
         self.quick = None;
@@ -1013,13 +1058,7 @@ impl App {
                 self.is_training = choice == modes::Choice::Training;
                 (self.teams, self.stages.quest) = match choice {
                     modes::Choice::Battle(teams) => (teams, None),
-                    modes::Choice::Quest(name) => {
-                        let quest = ChosenQuest {
-                            name: name.to_owned(),
-                            options: QuestOptions::OFFLINE,
-                        };
-                        (vec![1], Some(quest))
-                    }
+                    modes::Choice::Quest(quest) => (vec![1], Some(quest)),
                     _ => (vec![1, 1], None),
                 };
                 self.is_choosing_mode = false;
@@ -1385,6 +1424,14 @@ impl App {
         };
         let event = quick.update(self.online.as_mut());
         self.note_quick_match(event);
+    }
+
+    /// The online menus, the list of rooms and the rooms share their music. The
+    /// mode select keeps its page while a room is open.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn update_lobby_music(&mut self) {
+        let is_online = self.modes.as_ref().is_some_and(ModeMenu::is_online);
+        (self.sound.battle).set_lobby_music(self.is_choosing_mode && is_online);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1846,6 +1893,10 @@ impl App {
                 && self.is_training
             {
                 self.world.set_training(training);
+                if let Some(renderer) = &mut self.renderer {
+                    let settings = &self.settings;
+                    renderer.set_training_display(settings.training_display, settings.frame_data);
+                }
             }
             // With the new volumes.
             self.sound.play_menu(menu.take_sounds());
@@ -1862,6 +1913,9 @@ impl App {
         let before = std::mem::replace(&mut self.settings, menu.settings.clone());
         let now = &self.settings;
         saved_settings::save(&now.changes_since(&before));
+        if now.vibration != before.vibration {
+            self.sample = Sample::when(now.vibration);
+        }
         if now.camera != before.camera {
             self.controls.camera = now.camera;
             self.battle_cameras.set_options(now.camera);
@@ -2188,6 +2242,7 @@ impl App {
             return;
         }
         self.accumulator += frame_dt;
+        self.vibration.run(frame_dt);
         let pad = self.controls.bindings.pad_state(pad);
 
         loop {
@@ -2206,7 +2261,7 @@ impl App {
                 // has the controls.
                 if self.step_world(PlayerInput::default(), CameraStick::default(), false) {
                     let view = self.world.seen_by(self.watching.subject(self.local_player));
-                    self.battle_cameras.update(&view, &CameraStick::default());
+                    self.follow_battle(&view, &CameraStick::default());
                     self.show_battle_camera();
                 }
             } else if self.control_mode != ControlMode::FreeCamera {
@@ -2240,7 +2295,7 @@ impl App {
                 if reset {
                     self.battle_cameras.reset(&view);
                 }
-                self.battle_cameras.update(&view, &look);
+                self.follow_battle(&view, &look);
                 self.show_battle_camera();
             } else {
                 // The keyboard flies the camera; a gamepad still drives the
@@ -2253,7 +2308,7 @@ impl App {
                 let input = self.without_scouter(input);
                 if self.step_world(input, CameraStick::default(), false) {
                     let view = self.world.seen_by(self.watching.subject(self.local_player));
-                    self.battle_cameras.update(&view, &CameraStick::default());
+                    self.follow_battle(&view, &CameraStick::default());
                 }
             }
         }
@@ -2576,13 +2631,13 @@ fn slow_motion_from(
     matches!(step, Step::KoStop | Step::KoSlow).then(|| Box::new((world.clone(), cameras.pose())))
 }
 
-/// The size of a character's body, how tall the camera takes it for, and its
-/// reach. What its file does not say stays as `fighter` has it.
+/// The size of a character's body, how tall the camera takes it for, its
+/// reach and how high its middle is. What its file does not say stays as `fighter` has it.
 fn default_body(
     chara: &CharaAsset,
     fighter: &toki_sim::Fighter,
     shape: &BodyShape,
-) -> (toki_sim::Body, f32, f32) {
+) -> (toki_sim::Body, f32, f32, f32) {
     let or = |value: f32, usual: f32| if value > 0.0 { value } else { usual };
     let body = if chara.body_height > 0.0 && chara.body_radius > 0.0 {
         toki_sim::Body {
@@ -2596,6 +2651,7 @@ fn default_body(
         body,
         or(chara.view_height, fighter.view_height),
         or(chara.reach, fighter.reach),
+        or(chara.center_height, fighter.center_height),
     )
 }
 
@@ -2739,10 +2795,14 @@ fn set_up_fighter(
     fighter.body = own.0;
     fighter.view_height = own.1;
     fighter.reach = own.2;
+    fighter.center_height = own.3;
     fighter.kin = Some(chara.kin);
     let shown = camera.and_then(|c| c.chara(&chara.code, chara.costume));
     match shown {
-        Some((size, _)) => fighter.size_class = size,
+        Some((model, _)) => {
+            fighter.size_class = model.size;
+            fighter.build = model.build;
+        }
         None => log::warn!("{}: no battle camera values; using stand-ins", fighter.name),
     }
     let stats = |c: &stage_loader::CameraFiles| match created {
@@ -2767,7 +2827,7 @@ fn set_up_forms(fighter: &mut toki_sim::Fighter, chara: &CharaAsset, files: Figh
     let forms = forms.filter_map(|(stage, form)| {
         let shown = files.camera.and_then(|c| c.form(&form.code, form.costume));
         let shape = files.shape(&form.code, None);
-        let (body, view_height, reach) = default_body(form, fighter, &shape);
+        let (body, view_height, reach, center_height) = default_body(form, fighter, &shape);
         let form = FormChara {
             bcm: Arc::new(bcm_set(form)?),
             bac: Arc::new(bac_set(form, files)),
@@ -2775,8 +2835,10 @@ fn set_up_forms(fighter: &mut toki_sim::Fighter, chara: &CharaAsset, files: Figh
             body,
             shape,
             view_height,
+            center_height,
             reach,
-            size_class: shown.map_or(fighter.size_class, |(size, ..)| size),
+            size_class: shown.map_or(fighter.size_class, |(model, ..)| model.size),
+            build: shown.map_or(fighter.build, |(model, ..)| model.build),
             camera: shown.map(|(_, params, _)| params),
         };
         Some((*stage, form))
@@ -2906,6 +2968,9 @@ fn upload_bundle(renderer: &mut Renderer, bundle: &BattleBundle, clock: LoadingC
     }
     if let Some(art) = &bundle.combo_counter_art {
         renderer.set_combo_counter_art(art.clone());
+    }
+    if let Some(art) = &bundle.training_hud_art {
+        renderer.set_training_hud_art(art.clone());
     }
     if let Some(art) = &bundle.demo_text_art {
         renderer.set_demo_text_art(art.clone());
@@ -3226,6 +3291,7 @@ impl ApplicationHandler<AppEvent> for App {
             WindowEvent::MouseInput { state, button, .. } => {
                 self.sound.wake();
                 let is_down = state == ElementState::Pressed;
+                self.uses_gamepad &= !is_down;
                 #[cfg(not(target_arch = "wasm32"))]
                 if self.quick_window().is_some() {
                     let hint = (self.cursor().zip(self.renderer.as_ref()))
@@ -3441,6 +3507,8 @@ impl ApplicationHandler<AppEvent> for App {
                 }
                 self.pressed_keys.clear();
                 self.pressed_mouse.clear();
+                // No frame may come for as long as the window is hidden.
+                self.gamepads.vibrate((0.0, 0.0));
                 self.turned_from = None;
                 self.update_cursor_capture();
                 self.mouse_dragging = false;
@@ -3473,6 +3541,7 @@ impl ApplicationHandler<AppEvent> for App {
                         return;
                     }
                     self.pressed_keys.insert(code);
+                    self.uses_gamepad = false;
                     self.sound.wake();
                     if code == KeyCode::KeyM && !repeat && !self.is_typing() {
                         self.sound.toggle_mute();
@@ -3584,18 +3653,21 @@ impl ApplicationHandler<AppEvent> for App {
                 let frame_dt = (now - self.last_frame).as_secs_f32().min(0.1);
                 self.last_frame = now;
                 let pad = self.gamepads.poll();
-                // Two windows on one machine share its gamepad; the one in
-                // front gets it.
+                // The window in front gets the gamepad, which sdl3-cc-rs
+                // reads in the background too.
                 #[cfg(not(target_arch = "wasm32"))]
-                let pad = if (self.online.is_some() || self.quick.is_some()) && !self.focused {
-                    Default::default()
-                } else {
+                let pad = if self.focused {
                     pad
+                } else {
+                    Default::default()
                 };
+                self.uses_gamepad |= pad != DeviceState::default();
                 #[cfg(target_arch = "wasm32")]
                 self.open_menu_when_mouse_is_let_go();
                 #[cfg(not(target_arch = "wasm32"))]
                 self.update_quick_match();
+                #[cfg(not(target_arch = "wasm32"))]
+                self.update_lobby_music();
                 self.work_menu_with_pad(&pad, frame_dt, event_loop);
                 self.turn_preview(&pad, frame_dt);
                 if self.battle_ready {
@@ -3603,6 +3675,7 @@ impl ApplicationHandler<AppEvent> for App {
                     (self.sound.battle).listen(self.camera.eye, self.camera.target);
                     self.open_menu_after_battle();
                 }
+                self.vibrate(frame_dt);
                 if let Some(screen) = self.renderer.as_mut().and_then(Renderer::quest_result) {
                     screen.run(frame_dt);
                 }

@@ -13,9 +13,12 @@ pub mod demo_text;
 mod dialog;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod display;
+pub mod distortion;
+pub mod frame_data;
 pub mod game_shader;
 pub mod gauge;
 pub mod grip_pictures;
+pub mod heat_haze;
 pub mod hud;
 pub mod hud_edge;
 pub mod hud_font;
@@ -34,6 +37,7 @@ mod preview;
 pub mod quest_hud;
 pub mod quest_menu;
 pub mod quest_result;
+mod radial_blur;
 pub mod reflection;
 pub mod room_list;
 pub mod scene_depth;
@@ -53,6 +57,7 @@ pub mod sub_buffer;
 pub mod team_panel;
 mod texture;
 pub mod title;
+pub mod training_hud;
 pub mod vfx;
 pub mod water_noise;
 
@@ -78,8 +83,10 @@ use crate::chara_edge::{CharaEdgePass, stencil_reference};
 use crate::combo_counter::{ComboCounter, ComboCounterArt};
 use crate::cut_in::{CutInArt, CutIns};
 use crate::demo_text::DemoTextArt;
+use crate::distortion::DistortionPass;
 use crate::game_shader::GameShaderCache;
 use crate::gauge::{GaugeArt, Gauges};
+use crate::heat_haze::HeatHazePass;
 use crate::hud::HudPass;
 use crate::hud_edge::HudEdgePass;
 use crate::lighting::{DynamicPointLight, Fog, SceneLighting, assign_light_chara};
@@ -103,6 +110,7 @@ use crate::sprite::SpritePass;
 use crate::sspl::{SsplPass, has_stage_lights};
 use crate::stage::StageGpu;
 use crate::sub_buffer::{CharaSubBufferParams, CharaSubBufferPass};
+use crate::training_hud::{TrainingDisplay, TrainingHud, TrainingHudArt};
 use crate::vfx::battle::{BattleVfxObserver, ShotEffects, shot_owners};
 use crate::vfx::effect::{VfxCamera, VfxOwnerState, quat_from_basis};
 use crate::vfx::{VfxPackageAsset, VfxSystem};
@@ -156,6 +164,8 @@ pub struct Renderer {
     low_rez: LowRezPass,
     chara_edge: CharaEdgePass,
     screen_fill: ScreenFillPass,
+    distortion: DistortionPass,
+    heat_haze: HeatHazePass,
     hud: HudPass,
     menu_pass: MenuPass,
     /// The character and stage select, once its art is there.
@@ -172,6 +182,9 @@ pub struct Renderer {
     exact_hud: bool,
     lock_cursor: Option<(LockCursor, SpritePass)>,
     combo_counter: Option<(ComboCounter, SpritePass)>,
+    training_hud: Option<(TrainingHud, SpritePass)>,
+    training_display: TrainingDisplay,
+    shows_frame_data: bool,
     cut_ins: Option<(CutIns, SpritePass)>,
     demo_text: Option<(DemoTextArt, SpritePass)>,
     /// What casts say in a quest, with the sizes of the textures.
@@ -189,7 +202,8 @@ pub struct Renderer {
     hud_edge: HudEdgePass,
     /// The format of the views that the bars are drawn on.
     gamma_format: wgpu::TextureFormat,
-    /// Leaves out everything that lies over the battle.
+    /// For a battle inside of a menu: leaves out everything that lies over it,
+    /// and the marks of a beating on the fighters.
     is_bare: bool,
 }
 
@@ -436,6 +450,8 @@ impl Renderer {
         let sub_buffer = CharaSubBufferPass::new(&device, width, height);
         let low_rez = LowRezPass::new(&device, width, height, &depth_only_view);
         let screen_fill = ScreenFillPass::new(&device);
+        let distortion = DistortionPass::new(&device, config.format, gamma_format);
+        let heat_haze = HeatHazePass::new(&device, &queue);
         let chara_edge = CharaEdgePass::new(&device);
 
         Self {
@@ -469,6 +485,8 @@ impl Renderer {
             low_rez,
             chara_edge,
             screen_fill,
+            distortion,
+            heat_haze,
             hud,
             menu_pass,
             select: None,
@@ -480,6 +498,9 @@ impl Renderer {
             exact_hud: false,
             lock_cursor: None,
             combo_counter: None,
+            training_hud: None,
+            training_display: TrainingDisplay::default(),
+            shows_frame_data: false,
             cut_ins: None,
             demo_text: None,
             talk: None,
@@ -654,6 +675,19 @@ impl Renderer {
         self.combo_counter = Some((ComboCounter::new(art), pass));
     }
 
+    /// Has the damage and input displays of training mode from now on.
+    pub fn set_training_hud_art(&mut self, art: TrainingHudArt) {
+        let pass = SpritePass::new(&self.device, &self.queue, self.gamma_format, &art.textures);
+        self.training_hud = Some((TrainingHud::new(art), pass));
+    }
+
+    /// Which displays of training mode show, and whether the damage display has
+    /// the frames of attacks too.
+    pub fn set_training_display(&mut self, display: TrainingDisplay, frame_data: bool) {
+        self.training_display = display;
+        self.shows_frame_data = frame_data;
+    }
+
     /// Shows the cut-ins of ultimate attacks from now on.
     pub fn set_cut_in_art(&mut self, art: CutInArt) {
         let pass = SpritePass::new(&self.device, &self.queue, self.gamma_format, &art.textures);
@@ -755,6 +789,14 @@ impl Renderer {
     /// even when it covers several ticks.
     pub fn note_vfx_tick(&mut self, world: &BattleWorld) {
         self.vfx_observer.note_tick(world);
+        self.note_training_tick(world);
+    }
+
+    /// The displays of training mode need every tick. A tick may come twice.
+    fn note_training_tick(&mut self, world: &BattleWorld) {
+        if let Some((displays, _)) = &mut self.training_hud {
+            displays.note_tick(world, world.player_index);
+        }
     }
 
     /// The mouths of the fighters that speak, by [`toki_sim::Fighter::id`]
@@ -794,6 +836,9 @@ impl Renderer {
         }
         if let Some((counter, _)) = &mut self.combo_counter {
             counter.restart();
+        }
+        if let Some((displays, _)) = &mut self.training_hud {
+            displays.restart();
         }
         if let Some((cut_ins, _)) = &mut self.cut_ins {
             cut_ins.restart();
@@ -1121,10 +1166,6 @@ impl Renderer {
         }
 
         if let Some(stage) = &mut self.stage {
-            self.post.set_color_correction(
-                &self.queue,
-                post::color_correction(&lighting.color_correction),
-            );
             let view_matrix = camera.view();
             let projection = glam::camera::lh::proj::directx::perspective(
                 camera.fov_y_radians,
@@ -1173,7 +1214,7 @@ impl Renderer {
                     let yaw = (-fighter.facing.x).atan2(-fighter.facing.z);
                     let feet = fighter.feet() + Vec3::Y * fighter.raise();
                     let stand = Quat::from_rotation_y(yaw) * Quat::from_rotation_z(fighter.lean);
-                    let turn = stand * Quat::from_rotation_x(fighter.pitch);
+                    let turn = stand * Quat::from_rotation_x(fighter.body_pitch());
                     let stand = Mat4::from_rotation_translation(stand, feet);
                     let blend = ActionBlend {
                         weight: fighter.mob_action.blend_weight(),
@@ -1201,7 +1242,7 @@ impl Renderer {
                     let model = chara.update_pose(
                         &self.queue,
                         stand,
-                        fighter.pitch,
+                        fighter.body_pitch(),
                         fighter.mob_action.chest_bend(),
                         frame,
                     );
@@ -1237,6 +1278,18 @@ impl Renderer {
             self.vfx_observer.viewer = world.fighters.get(player).map(|f| f.id);
             self.vfx_observer
                 .observe_and_update(world, &vfx_owners, &vfx_camera, &mut self.vfx);
+            self.post.set_color_correction(
+                &self.queue,
+                post::color_correction_with(
+                    &lighting.color_correction,
+                    self.vfx_observer.screen.filter(),
+                ),
+            );
+            let blur = (self.vfx_observer.screen.blur())
+                .and_then(|blur| radial_blur::blur_matrix(blur, view_matrix, projection));
+            self.post.set_blur(&self.queue, blur);
+            let exposure = self.vfx_observer.screen.exposure();
+            self.post.set_exposure(&self.queue, exposure);
 
             let dyn_lights: Vec<DynamicPointLight> = self
                 .vfx
@@ -1254,6 +1307,12 @@ impl Renderer {
                         chara.chest_position().unwrap_or(fighter.position),
                         &dyn_lights,
                     );
+                    // Characters in menus stay clean, even in the battles of a demonstration.
+                    let battle_damage = if self.is_bare {
+                        [false; 2]
+                    } else {
+                        fighter.battle_damage()
+                    };
                     chara.update_game_constants_with_effects(
                         &self.queue,
                         &scene,
@@ -1261,6 +1320,7 @@ impl Renderer {
                         light,
                         dyn_toon,
                         CharaSubBufferParams::from(&fighter.sub_buffer),
+                        battle_damage,
                     );
                 }
             }
@@ -1297,6 +1357,7 @@ impl Renderer {
                     chara.draw_shadow(&mut pass, &self.chara_pipeline);
                 }
             }
+            self.vfx.draw_shadow(&mut pass);
             drop(pass);
 
             stage.draw_reflection(&self.queue, &mut encoder, &self.reflection, &scene);
@@ -1467,7 +1528,41 @@ impl Renderer {
                 self.sub_buffer.merge(&mut encoder, color, glare, true);
             }
 
-            self.post.draw(&mut encoder, view);
+            let haze: Vec<_> = self.vfx_observer.screen.haze().collect();
+            if !haze.is_empty() {
+                let size = (self.config.width, self.config.height);
+                self.heat_haze.draw(
+                    &self.device,
+                    &mut encoder,
+                    heat_haze::Target {
+                        scene: color,
+                        depth: &self.depth_only_view,
+                        size,
+                    },
+                    &vfx_camera,
+                    &haze,
+                );
+            }
+
+            let shapes: Vec<_> = self.vfx_observer.screen.shapes().collect();
+            if shapes.is_empty() {
+                self.post.draw(&mut encoder, view);
+            } else {
+                let size = (self.config.width, self.config.height);
+                let picture = self.distortion.picture(&self.device, size);
+                self.post.draw(&mut encoder, picture);
+                let gamma_view = target.create_view(&wgpu::TextureViewDescriptor {
+                    format: Some(self.gamma_format),
+                    ..Default::default()
+                });
+                self.distortion.draw(
+                    &self.device,
+                    &mut encoder,
+                    &gamma_view,
+                    &vfx_camera,
+                    &shapes,
+                );
+            }
             if self.is_bare {
                 self.queue.submit([encoder.finish()]);
                 return;
@@ -1503,6 +1598,15 @@ impl Renderer {
                     layers.push((pass, sprites.into()));
                 }
             }
+            let mut training_text = Vec::new();
+            if let Some((displays, pass)) = &mut self.training_hud
+                && world.training.is_some()
+            {
+                let (shown, frame_data) = (self.training_display, self.shows_frame_data);
+                let own = self.pad_buttons.as_ref();
+                layers.push((pass, displays.sprites(shown, frame_data, own, size).into()));
+                training_text = displays.text(shown, frame_data);
+            }
             let mut cut_ins = self.cut_ins.as_mut().map(|(cut_ins, pass)| {
                 cut_ins.update(world, player, view_proj);
                 (pass, Layer::Meshes(cut_ins.draw(size).meshes))
@@ -1517,6 +1621,7 @@ impl Renderer {
             } else {
                 hud::battle_text(world, player)
             };
+            text.extend(training_text);
             if let Some((palette, pass)) = &mut self.skill_palette {
                 palette.update(world, player, self.pad_buttons.as_ref());
                 layers.push((pass, palette.sprites(size).into()));

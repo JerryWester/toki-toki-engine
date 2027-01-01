@@ -48,6 +48,7 @@ use toki_formats::ean::quat_from_euler;
 use crate::checksum::{Checksum, StateHasher};
 use crate::fighter::{Fighter, Team};
 use crate::forms::kind;
+use crate::mob_action::Trigger;
 use crate::mob_state::MobStateId;
 use crate::mob_stats::MobStats;
 use crate::pose::{SLOT_BASE, SLOT_PELVIS};
@@ -635,6 +636,23 @@ fn pose_state(victim: &Fighter, direction: Vec3, ignore_guard_status: bool) -> u
 }
 
 impl Fighter {
+    /// Whether this hitbox of the fighter's action can hit anyone now.
+    fn can_hit_with(&self, item: &BacHitbox) -> bool {
+        item.hitbox_flags & item_flags::SENSOR == 0
+            && (item.hitbox_flags & item_flags::GRABBED == 0
+                || self.state.id == MobStateId::LockSkill)
+    }
+
+    /// Whether the action has a hitbox out in this tick, for the frame data of
+    /// training mode. Also counts one that has hit already.
+    pub fn has_hitbox_out(&self) -> bool {
+        let items = self.mob_action.entry().map_or(&[][..], |e| e.hitboxes());
+        items.iter().any(|item| {
+            let trigger = self.mob_action.trigger(&item.hdr);
+            self.can_hit_with(item) && !matches!(trigger, Trigger::Inactive | Trigger::Exit)
+        })
+    }
+
     /// How large the hitbox `item` is, and the factor of `BuildHitShape` for
     /// how far it is lifted.
     fn hit_scale(&self, item: &BacHitbox) -> (f32, f32) {
@@ -659,6 +677,17 @@ impl Fighter {
         self.position - Vec3::Y * FIGHTER_HALF_HEIGHT
     }
 
+    /// `Mob::GetCenterPos` (0x1400c8550): the point that attacks lead to and turn from. How high
+    /// it is differs from character to character.
+    pub fn middle(&self) -> Vec3 {
+        self.position + Vec3::Y * (self.center_height - FIGHTER_HALF_HEIGHT)
+    }
+
+    /// How far the body is tilted, which is not always where it points.
+    pub fn body_pitch(&self) -> f32 {
+        if self.level { 0.0 } else { self.pitch }
+    }
+
     /// How much higher than its feet the body is drawn, with all its bones
     /// (`Chara::CalcBodyHeight`, 0x140287300). Shared clips place the pelvis
     /// for a body of the usual size, so a taller one would sink into the ground
@@ -680,7 +709,10 @@ impl Fighter {
     /// there is no such bone. The body stands on its feet, turned and leaning,
     /// and tilts about its pelvis, as it is drawn.
     pub(crate) fn slot_world(&self, slot: u16) -> (Vec3, Mat3) {
-        match self.mob_action.tilted_slot_transform(slot, self.pitch) {
+        match self
+            .mob_action
+            .tilted_slot_transform(slot, self.body_pitch())
+        {
             Some(t) => {
                 let right = self.facing.cross(Vec3::Y);
                 let stand = Mat3::from_cols(right, Vec3::Y, -self.facing)
@@ -737,12 +769,7 @@ impl BattleWorld {
             {
                 (body, stands) = (t, t);
             }
-            if item.hitbox_flags & item_flags::SENSOR != 0 {
-                continue;
-            }
-            if item.hitbox_flags & item_flags::GRABBED != 0
-                && self.fighters[owner].state.id != MobStateId::LockSkill
-            {
+            if !self.fighters[owner].can_hit_with(&item) {
                 continue;
             }
             let f = &self.fighters[owner];

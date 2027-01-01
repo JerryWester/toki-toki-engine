@@ -57,7 +57,7 @@ Starts with the mode select: training, a battle against the computer or a parall
 cargo run -p toki-app --bin toki-desktop
 ```
 
-On Linux, sound and gamepads need the headers of ALSA and udev (`libasound2-dev` and `libudev-dev` on Debian and Ubuntu) and a feature. Without it, the game builds with neither:
+On Linux, sound needs the headers of ALSA (`libasound2-dev` on Debian and Ubuntu) and a feature. Without it, the game builds without sound:
 ```bash
 cargo run -p toki-app --features linux-devices --bin toki-desktop
 ```

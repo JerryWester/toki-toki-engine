@@ -85,7 +85,8 @@ Quests, Online has **Create Room** and **Search Rooms** too. There is no other w
 into an online quest, and no quick match for one. The rooms work like those for
 battles, with these differences:
 
-- The host chooses the **Parallel Quest** and for how many **Players** it is, two or three.
+- The host chooses the **Parallel Quest** and for how many **Players** it is: three at first,
+  as in the game, and two to six.
   Everybody is on the same side, so there are no teams to choose.
 - It begins once two players are in the room and all are ready. Places that nobody took stay
   empty in the quest.
@@ -99,8 +100,8 @@ battles, with these differences:
 - **Enemy Level Sync**: Off, as at first, leaves the enemies at the levels that the
   quest gives them, with their own computer players. On raises them to the players' level.
 
-The last two are only in rooms for now. Offline, the scenes play and the enemies are
-at the players' level. Jerry would like both to be chosen after the quest later on.
+Offline, a page with the last two comes after the choice of the quest, with the same
+settings at first. "Start Quest" is selected there, so confirming twice starts the quest.
 The window of a room and the list say when one of them is on.
 
 **The two kinds never mix.** A search says whether it is for battles or for quests

@@ -75,6 +75,7 @@ pub mod stage_list;
 pub mod super_soul;
 pub mod types;
 pub mod utf;
+pub mod vibration;
 pub mod wgsl_cache;
 
 use thiserror::Error;

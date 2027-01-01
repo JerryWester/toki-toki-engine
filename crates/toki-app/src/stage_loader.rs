@@ -19,8 +19,8 @@ use toki_formats::bcs::Bcs;
 use toki_formats::body_shape::{BODY_SHAPE_PATH, BodyShape};
 use toki_formats::bpe::BpeFile;
 use toki_formats::camera::{
-    CAMERA_PATH, CHARA_MODEL_PATH, CHARA_SPEC_PATH, CameraTable, CharaFiles, camera_ids,
-    chara_model_code, chara_model_spec,
+    CAMERA_PATH, CHARA_MODEL_PATH, CHARA_SPEC_PATH, CameraTable, CharaFiles, CharaModelSpec,
+    camera_ids, chara_model_code, chara_model_spec,
 };
 use toki_formats::camera_scene::{CAMERA_SCENE_PATH, CameraScenes};
 use toki_formats::chara::{CharaAsset, CharaDef};
@@ -72,6 +72,7 @@ use toki_formats::stage::{
 use toki_formats::stage_list::select_stages;
 use toki_formats::stage_list::{StageChoice, available_stages};
 use toki_formats::super_soul::SuperSoul;
+use toki_formats::vibration::{VIBRATION_PATH, VibrationTable};
 use toki_formats::wgsl_cache::WgslCache;
 use toki_render::combo_counter::ComboCounterArt;
 use toki_render::cut_in::CutInArt;
@@ -89,6 +90,7 @@ use toki_render::quest_result::QuestResultArt;
 use toki_render::scouter::{self, ScouterArt};
 use toki_render::select::SelectArt;
 use toki_render::skill_palette::SkillPaletteArt;
+use toki_render::training_hud::TrainingHudArt;
 use toki_render::vfx::VfxPackageAsset;
 use toki_render::vfx::battle::STAGE_OBJECT_BANK;
 use toki_render::vfx::loader::{build_vfx_package, package_dependency_paths};
@@ -174,6 +176,7 @@ pub struct BattleBundle {
     pub cut_in_art: Option<CutInArt>,
     pub lock_cursor_art: Option<LockCursorArt>,
     pub combo_counter_art: Option<ComboCounterArt>,
+    pub training_hud_art: Option<TrainingHudArt>,
     pub demo_text_art: Option<DemoTextArt>,
     /// What is said in the quest.
     pub talk_art: Option<TalkArt>,
@@ -269,6 +272,12 @@ impl BattleBundle {
         let files = self.camera.as_ref();
         files.map(|c| Arc::clone(&c.scenes)).unwrap_or_default()
     }
+
+    /// How the gamepad shakes.
+    pub fn vibration(&self) -> Arc<VibrationTable> {
+        let files = self.camera.as_ref();
+        files.map(|c| Arc::clone(&c.vibration)).unwrap_or_default()
+    }
 }
 
 /// Files that frame the battle camera for each character, and hold its stats.
@@ -281,11 +290,12 @@ pub struct CameraFiles {
     /// The values all fighters share.
     pub setting: BattleSetting,
     shapes: Option<Vec<u8>>,
+    vibration: Arc<VibrationTable>,
 }
 
 impl CameraFiles {
     /// In the order [`CameraFiles::new`] takes them.
-    pub const PATHS: [&str; 7] = [
+    pub const PATHS: [&str; 8] = [
         CAMERA_PATH,
         CHARA_SPEC_PATH,
         CHARA_MODEL_PATH,
@@ -293,9 +303,10 @@ impl CameraFiles {
         BATTLE_SETTING_PATH,
         CAMERA_SCENE_PATH,
         BODY_SHAPE_PATH,
+        VIBRATION_PATH,
     ];
 
-    pub fn new(files: [Result<Vec<u8>, String>; 7]) -> Option<Self> {
+    pub fn new(files: [Result<Vec<u8>, String>; 8]) -> Option<Self> {
         let load = || {
             let [
                 table,
@@ -305,7 +316,11 @@ impl CameraFiles {
                 setting,
                 scenes,
                 shapes,
+                vibration,
             ] = files;
+            let vibration = vibration.and_then(|d| {
+                VibrationTable::parse(&d).map_err(|e| format!("{VIBRATION_PATH}: {e}"))
+            });
             let scenes = scenes.and_then(|d| {
                 CameraScenes::parse(&d).map_err(|e| format!("{CAMERA_SCENE_PATH}: {e}"))
             });
@@ -323,6 +338,10 @@ impl CameraFiles {
                 shapes: shapes
                     .inspect_err(|e| log::warn!("all bodies have the usual size: {e}"))
                     .ok(),
+                vibration: vibration
+                    .inspect_err(|e| log::warn!("no gamepad vibration: {e}"))
+                    .unwrap_or_default()
+                    .into(),
             })
         };
         load()
@@ -330,23 +349,27 @@ impl CameraFiles {
             .ok()
     }
 
-    /// Size class and camera records of a character's costume.
-    pub fn chara(&self, code: &str, costume: u32) -> Option<(usize, CameraParams)> {
+    /// Sizes and camera records of a character's costume.
+    pub fn chara(&self, code: &str, costume: u32) -> Option<(CharaModelSpec, CameraParams)> {
         let model = chara_model_spec(&self.chara_model, code).ok()??;
         let ids = camera_ids(&self.chara_spec, model.id, costume as i32).ok()??;
-        Some((model.size, CameraParams::from_table(&self.table, ids)?))
+        Some((model, CameraParams::from_table(&self.table, ids)?))
     }
 
     /// The same as [`Self::chara`] and [`Self::stats`] for a character that a
     /// form turns someone into. Not all of them have values of their own: the
     /// game takes the first camera records then, and its usual stats.
-    pub fn form(&self, code: &str, costume: u32) -> Option<(usize, CameraParams, CharaStats)> {
+    pub fn form(
+        &self,
+        code: &str,
+        costume: u32,
+    ) -> Option<(CharaModelSpec, CameraParams, CharaStats)> {
         let model = chara_model_spec(&self.chara_model, code).ok()??;
         let ids = camera_ids(&self.chara_spec, model.id, costume as i32).ok()?;
         let params = CameraParams::from_table(&self.table, ids.unwrap_or_default())?;
         let stats = self.stats(code, costume);
         let stats = stats.or_else(|| unlisted_stats(&self.levels, FIGHTER_LEVEL).ok())?;
-        Some((model.size, params, stats))
+        Some((model, params, stats))
     }
 
     /// How large a body is. `created` has the race and body of a created
@@ -744,6 +767,15 @@ fn combo_counter_art(cpk: &Archive) -> Option<ComboCounterArt> {
         ComboCounterArt::PATHS.map(|p| cpk.read(p).inspect_err(|e| log::warn!("{p}: {e}")).ok());
     ComboCounterArt::parse(&ems?, &emb?)
         .inspect_err(|e| log::warn!("no combo counter: {e}"))
+        .ok()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn training_hud_art(cpk: &Archive) -> Option<TrainingHudArt> {
+    let [ems, emb, font] =
+        TrainingHudArt::PATHS.map(|p| cpk.read(p).inspect_err(|e| log::warn!("{p}: {e}")).ok());
+    TrainingHudArt::parse([&ems?, &emb?, &font?])
+        .inspect_err(|e| log::warn!("no training displays: {e}"))
         .ok()
 }
 
@@ -1241,6 +1273,7 @@ pub fn load_battle_from_cpk(
         let shaders = scope.spawn(|| game_shaders(cpk));
         let lock_cursor_art = scope.spawn(|| ui_cpk.and_then(lock_cursor_art));
         let combo_counter_art = scope.spawn(|| ui_cpk.and_then(combo_counter_art));
+        let training_hud_art = scope.spawn(|| ui_cpk.and_then(training_hud_art));
         let demo_text_art = scope.spawn(|| ui_cpk.and_then(demo_text_art));
         let cut_in_art = scope.spawn(|| ui_cpk.and_then(cut_in_art));
         let menu_art = scope.spawn(|| ui_cpk.and_then(menu_art));
@@ -1373,6 +1406,7 @@ pub fn load_battle_from_cpk(
             cut_in_art,
             lock_cursor_art: joined(lock_cursor_art),
             combo_counter_art: joined(combo_counter_art),
+            training_hud_art: joined(training_hud_art),
             demo_text_art: joined(demo_text_art),
             talk_art,
             quest_result_art,
@@ -1898,6 +1932,7 @@ pub async fn load_battle_from_web_file(
         setting,
         scenes,
         shapes,
+        vibration,
     ] = CameraFiles::PATHS;
     let camera = CameraFiles::new([
         read_web_entry(file, &toc, table).await,
@@ -1907,6 +1942,7 @@ pub async fn load_battle_from_web_file(
         read_web_entry(file, &toc, setting).await,
         read_web_entry(file, &toc, scenes).await,
         read_web_entry(file, &toc, shapes).await,
+        read_web_entry(file, &toc, vibration).await,
     ]);
 
     let [common, modes, settings] = AiFiles::PATHS;
@@ -2019,6 +2055,7 @@ pub async fn load_battle_from_web_file(
         cut_in_art: None,
         lock_cursor_art: None,
         combo_counter_art: None,
+        training_hud_art: None,
         demo_text_art: None,
         talk_art: None,
         quest_result_art: None,

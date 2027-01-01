@@ -60,6 +60,11 @@ fn post_shader_matches_uniform() {
 }
 
 #[test]
+fn heat_haze_shader_validates() {
+    parse("heat_haze.wgsl", include_str!("shaders/heat_haze.wgsl"));
+}
+
+#[test]
 fn glare_shader_matches_uniform() {
     let m = parse("glare.wgsl", include_str!("shaders/glare.wgsl"));
     assert_eq!(

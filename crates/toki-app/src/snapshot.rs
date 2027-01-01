@@ -21,10 +21,12 @@ use toki_render::Renderer;
 use toki_render::display::Display;
 use toki_render::menu::{Hint, Page};
 use toki_render::select::SelectView;
+use toki_render::training_hud::TrainingDisplay;
 use toki_sim::quest::Presence;
 use toki_sim::{
     BattleCamera, BattleWorld, CameraOptions, CameraStick, CameraSystem, Ending,
-    FIGHTER_HALF_HEIGHT, FlickAssist, HEALTH_SHOWN, PadLayout, interpolate, script,
+    FIGHTER_HALF_HEIGHT, FlickAssist, HEALTH_SHOWN, PadLayout, TrainingSettings, interpolate,
+    script,
 };
 use winit::keyboard::KeyCode;
 
@@ -51,9 +53,11 @@ const SEARCHING: &str = "Searching for an opponent.";
 const SETTLED: u32 = 60;
 
 const USAGE: &str = "usage: toki-battle-snap <data.cpk> <out.png> --script SCRIPT --ticks N[,N...]
-    [--stage CODE] [--size WxH] [--distance M] [--height M] [--eye X,Y,Z --look X,Y,Z] [--follow yes] [--menu PRESSES[,...]]
+    [--stage CODE] [--size WxH] [--training DISPLAYS] [--distance M] [--height M] [--eye X,Y,Z --look X,Y,Z] [--follow yes] [--menu PRESSES[,...]]
        toki-battle-snap <data.cpk> <out.wav> --script SCRIPT --ticks LAST [...]
 Several ticks save out_N.png each; the sound goes up to the last. --distance puts the target that far ahead,
+--training all, count, input or hidden plays in training mode with those displays.
++frames behind it, as in all+frames, shows the frame data too.
 --height lifts the first fighter into the air above it. --eye and --look
 place the camera from the first fighter's feet: right, up and towards the target; without them the
 battle camera films. --follow yes has them go with the fighter. --menu shows the pause menu after these presses: u, d, l and r for the directions,
@@ -78,10 +82,11 @@ FILE.excac:PRESET a created character. Without --teams, the first half fights th
 supers, by the numbers in their file names, and --awoken N this awoken skill.
 --super-soul N gives it this Super Soul instead of its own. --match HEALTH gives the battle its beginning and end,
 and the opponents that share of their health (in a quest: all enemies). The ticks then also count while time stands still after a KO.
+--health SHARE has all fighters start with that share of their health.
 --cpu N does so too, and has the computer play the last N fighters as in an offline battle. --ko N begins with the
 fighter of that number knocked out, counted from 1.
 --from N draws nothing before that tick, so that late pictures come soon, without the effects of before.
---quest TMQ_0101 plays this quest with the fighters as its players, of which --cpu N are the computer's. TMQ_0101+own+on leaves the enemies at their own level, and out all that interrupts.";
+--quest TMQ_0101 plays this quest with the fighters as its players, of which --cpu N are the computer's. TMQ_0101+sync+on raises the enemies to the players' level, and leaves out all that interrupts.";
 
 struct Options {
     cpk: String,
@@ -99,8 +104,13 @@ struct Options {
     size: (u32, u32),
     distance: Option<f32>,
     height: Option<f32>,
+    /// The battle is in training mode, with these displays.
+    training: Option<TrainingDisplay>,
+    frame_data: bool,
     /// A match, with this share of the target's health left.
     health: Option<f32>,
+    /// The share of their health that all fighters start with.
+    start_health: Option<f32>,
     /// A match with so many computer players.
     cpus: usize,
     /// Who is knocked out from the start.
@@ -678,7 +688,10 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Error> {
         size: (1280, 720),
         distance: None,
         height: None,
+        training: None,
+        frame_data: false,
         health: None,
+        start_health: None,
         cpus: 0,
         out_first: None,
         teams: Vec::new(),
@@ -707,6 +720,18 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Error> {
                 let (w, h) = value.split_once('x').ok_or(USAGE)?;
                 o.size = (w.parse()?, h.parse()?);
             }
+            "--training" => {
+                // The frames of attacks show with "+frames" behind it.
+                let (value, frames) = match value.strip_suffix("+frames") {
+                    Some(value) => (value, true),
+                    None => (value.as_str(), false),
+                };
+                o.frame_data = frames;
+                let names = ["all", "count", "input", "hidden"];
+                let index = names.iter().position(|name| *name == value);
+                let index = index.ok_or("--training all|count|input|hidden[+frames]")?;
+                o.training = Some(TrainingDisplay::ALL[index]);
+            }
             "--distance" => o.distance = Some(value.parse()?),
             "--height" => o.height = Some(value.parse()?),
             "--cpu" => o.cpus = value.parse()?,
@@ -717,16 +742,17 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Error> {
             "--quest" => {
                 let mut words = value.split('+');
                 let name = words.next().unwrap_or_default().to_owned();
-                let mut options = QuestOptions::OFFLINE;
+                let mut options = QuestOptions::default();
                 for word in words {
                     match word {
-                        "own" => options.is_level_synced = false,
+                        "sync" => options.is_level_synced = true,
                         "on" => options.is_uninterrupted = true,
                         _ => return Err(format!("quests have no option {word}").into()),
                     }
                 }
                 o.quest = Some(ChosenQuest { name, options });
             }
+            "--health" => o.start_health = Some(value.parse()?),
             "--match" => o.health = Some(value.parse()?),
             "--supers" => o.supers = value,
             "--awoken" => o.awoken = value,
@@ -995,6 +1021,11 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), Error> {
         fighter.airborne = true;
         fighter.position.y += height;
     }
+    if let Some(health) = o.start_health {
+        for fighter in &mut world.fighters {
+            fighter.health *= health;
+        }
+    }
     if let Some(health) = o.health.filter(|_| bundle.quest.is_none()) {
         let first = first_opponent(&world);
         for opponent in world.fighters.iter_mut().skip(first) {
@@ -1025,6 +1056,9 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), Error> {
     cameras.set_stage(camera_params, Arc::new(camera_stage));
     cameras.set_scenes(bundle.camera_scenes());
     cameras.reset(&world);
+    if o.training.is_some() {
+        world.set_training(TrainingSettings::default());
+    }
 
     if o.out.ends_with(".wav") {
         return record(&o, &bundle, world, cameras);
@@ -1033,6 +1067,7 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), Error> {
     let (width, height) = o.size;
     let mut renderer = pollster::block_on(Renderer::offscreen(width, height))?;
     upload_bundle(&mut renderer, &bundle, &mut || None);
+    renderer.set_training_display(o.training.unwrap_or_default(), o.frame_data);
     // Nobody hears it, but the voices move the mouths.
     let (player, mut mixer) = toki_audio::mixer::mixer(SOUND_RATE);
     let mut sound = toki_audio::battle::BattleSound::new(player);
@@ -1112,9 +1147,9 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), Error> {
             }
             // The frames in between only move the effects on. Those can catch up
             // on four ticks at once.
+            renderer.note_vfx_tick(&world);
             let wanted = o.ticks.contains(&ticks);
             if !wanted && ticks % 4 != 0 {
-                renderer.note_vfx_tick(&world);
                 continue;
             }
             let shrink = if wanted { 1 } else { 16 };

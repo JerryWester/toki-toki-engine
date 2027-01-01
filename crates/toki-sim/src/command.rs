@@ -867,6 +867,11 @@ impl Command {
         (self.since_commit_frames as i32) < self.timing.multi_button
     }
 
+    /// Whether the last tick started a command.
+    pub fn is_new_command(&self) -> bool {
+        self.buffered_result.resolved.is_some() && self.since_commit_frames == 0.0
+    }
+
     /// `GetMultiButtonWindow` (0x1401f73b0).
     pub fn multi_button_window(&self) -> i32 {
         self.timing.multi_button

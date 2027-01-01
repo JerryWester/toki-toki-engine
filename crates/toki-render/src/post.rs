@@ -22,9 +22,15 @@
 //!
 //! - **Tone curve**: extended Reinhard, exposure 1, white point 32, in its
 //!   "premapped" form: undone and redone around the effects. Bloom is added
-//!   after it is redone, so the curve only shows in the bright pass.
+//!   after it is redone, so the curve only shows in the bright pass and while a
+//!   move changes the exposure ([`PostPass::set_exposure`]). Then the light is
+//!   multiplied before the bright pass (0x180100cc1) and before the curve is
+//!   redone (0x1800d9900), and the white point changes for all steps.
 //! - **Gamma**: 1.0, that is none. The scene image is gamma-space colour from
 //!   the shaders to the screen, and blending happens in gamma space too.
+//!
+//! While a move blurs the picture ([`crate::radial_blur`]), that comes before all of this. The glow
+//! factors stay sharp, which is a guess.
 //!
 //! Before step 4 the scene goes through **FXAA**: the graphics option of that
 //! name, on by default, turns on YEBIS's own (`SetAntialiasEnable`, 0x1800aa530,
@@ -32,13 +38,15 @@
 //! bright pass reads the scene from before it, are guesses.
 //!
 //! Not covered: a slight extra blur while YEBIS enlarges the bloom
-//! (0x180105b10), the remap factor (1 in every stage), depth of field, motion
-//! blur, light shafts and dithering.
+//! (0x180105b10), the remap factor (1 in every stage), depth of field,
+//! light shafts and dithering.
 
 use bytemuck::{Pod, Zeroable};
-use glam::{DVec3, Mat4, Vec3, Vec4};
+use glam::{DVec3, Mat3, Mat4, Vec3, Vec4};
 use toki_formats::spm::{SpmColorCorrection, SpmGlare};
 use wgpu::util::DeviceExt;
+
+use crate::screen_effect::Exposure;
 
 /// Format of the scene picture and the picture of glow factors. Both hold
 /// gamma-space colour, so they must not be sRGB formats.
@@ -49,6 +57,14 @@ const BLOOM_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
 /// Extended Reinhard white point (`PostFxInterface::applyYebisPfxState`).
 const REINHARD_WHITE: f32 = 32.0;
+
+/// What YEBIS keeps the white point within.
+const WHITE_RANGE: [f32; 2] = [1.01, 4096.0];
+
+const NORMAL_EXPOSURE: Exposure = Exposure {
+    scale: 1.0,
+    white: REINHARD_WHITE,
+};
 
 /// Width of the bloom's source: a quarter of YEBIS's 1920 reference pixels, for
 /// the glare quality the game asks for.
@@ -82,9 +98,24 @@ const NEUTRAL_KELVIN: f32 = 6500.0;
 /// The matrix the game applies to the tone mapped image, for column vectors
 /// with 1 in the fourth component (`sub_1800706d0` in `render_pass_x64.dll`).
 pub fn color_correction(c: &SpmColorCorrection) -> Mat4 {
+    fade(c) * grading(c)
+}
+
+/// [`color_correction`] with the filter of a screen effect behind that of the stage. Both fades
+/// come last (`applyColorFilter` in `PostFxInterface.cpp`).
+pub fn color_correction_with(stage: &SpmColorCorrection, effect: &SpmColorCorrection) -> Mat4 {
+    fade(effect) * fade(stage) * grading(effect) * grading(stage)
+}
+
+/// Blends every pixel towards the tint by its alpha.
+fn fade(c: &SpmColorCorrection) -> Mat4 {
+    let tint = Vec4::from(c.tint);
+    Mat4::from_translation(tint.truncate() * tint.w) * Mat4::from_scale(Vec3::splat(1.0 - tint.w))
+}
+
+fn grading(c: &SpmColorCorrection) -> Mat4 {
     let scale = |s: Vec3| Mat4::from_scale(s);
     let contrast = Vec3::from(c.contrast);
-    let tint = Vec4::from(c.tint);
     // In the order the game multiplies them: each applies to the result of the
     // ones before it.
     [
@@ -93,8 +124,6 @@ pub fn color_correction(c: &SpmColorCorrection) -> Mat4 {
         Mat4::from_translation((Vec3::ONE - contrast) * 0.5) * scale(contrast),
         Mat4::from_translation(c.offset.into()),
         scale(white_balance(c.temperature, c.intensity)),
-        // Blends every pixel towards the tint by its alpha.
-        Mat4::from_translation(tint.truncate() * tint.w) * scale(Vec3::splat(1.0 - tint.w)),
     ]
     .into_iter()
     .fold(Mat4::IDENTITY, |all, step| step * all)
@@ -153,9 +182,9 @@ fn daylight_rgb(kelvin: f32) -> DVec3 {
 }
 
 /// Undoes the tone curve for one channel.
-fn inv_reinhard(y: f32) -> f32 {
+fn inv_reinhard(y: f32, white: f32) -> f32 {
     let rest = 1.0 - y;
-    2.0 * y / (rest + (rest * rest + 4.0 * y / (REINHARD_WHITE * REINHARD_WHITE)).sqrt())
+    2.0 * y / (rest + (rest * rest + 4.0 * y / (white * white)).sqrt())
 }
 
 /// Sizes of the blur levels for a screen size.
@@ -205,6 +234,9 @@ pub(crate) struct PostUniform {
     color_correction: [[f32; 4]; 4],
     glare: [f32; 4],
     output: [u32; 4],
+    /// Columns.
+    blur: [[f32; 4]; 3],
+    exposure: [f32; 4],
 }
 
 struct BloomLevel {
@@ -222,12 +254,16 @@ struct BloomLevel {
 struct Targets {
     scene_view: wgpu::TextureView,
     glare_view: wgpu::TextureView,
+    /// The scene while a move blurs it.
+    blurred_view: wgpu::TextureView,
     /// The scene after FXAA.
     smooth_view: wgpu::TextureView,
     bright_view: wgpu::TextureView,
     sum_view: wgpu::TextureView,
     /// The scene and its glow factors.
     scene_bg: wgpu::BindGroup,
+    /// The same with the blurred scene.
+    blurred_bg: wgpu::BindGroup,
     levels: Vec<BloomLevel>,
     post_bg: wgpu::BindGroup,
 }
@@ -244,6 +280,7 @@ struct Layouts {
 /// the finished frame.
 pub struct PostPass {
     post_pipeline: wgpu::RenderPipeline,
+    radial_blur_pipeline: wgpu::RenderPipeline,
     fxaa_pipeline: wgpu::RenderPipeline,
     bright_pipeline: wgpu::RenderPipeline,
     copy_pipeline: wgpu::RenderPipeline,
@@ -251,6 +288,8 @@ pub struct PostPass {
     add_pipeline: wgpu::RenderPipeline,
     layouts: Layouts,
     color_correction: Mat4,
+    blur: Option<Mat3>,
+    exposure: Exposure,
     glare_intensity: f32,
     glare_threshold: f32,
     glare_enabled: bool,
@@ -366,6 +405,14 @@ impl PostPass {
             output_format,
             None,
         );
+        let radial_blur_pipeline = pipeline(
+            "post-radial-blur",
+            &post_layout,
+            &post_shader,
+            "fs_radial_blur",
+            SCENE_FORMAT,
+            None,
+        );
         let fxaa_pipeline = pipeline(
             "post-fxaa",
             &post_layout,
@@ -401,6 +448,7 @@ impl PostPass {
         let glare = SpmGlare::default();
         Self {
             post_pipeline,
+            radial_blur_pipeline,
             fxaa_pipeline,
             bright_pipeline,
             copy_pipeline,
@@ -408,6 +456,8 @@ impl PostPass {
             add_pipeline,
             layouts,
             color_correction: Mat4::IDENTITY,
+            blur: None,
+            exposure: NORMAL_EXPOSURE,
             glare_intensity: glare.intensity,
             glare_threshold: glare.threshold,
             glare_enabled: true,
@@ -437,6 +487,24 @@ impl PostPass {
         self.upload_uniform(queue);
     }
 
+    /// Blurs each place of the picture towards where the matrix puts it, see
+    /// [`crate::radial_blur::blur_matrix`]. It stays until it is set again.
+    pub fn set_blur(&mut self, queue: &wgpu::Queue, matrix: Option<Mat3>) {
+        if self.blur != matrix {
+            self.blur = matrix;
+            self.upload_uniform(queue);
+        }
+    }
+
+    /// Makes the picture brighter or darker. It stays until it is set again.
+    pub fn set_exposure(&mut self, queue: &wgpu::Queue, exposure: Option<Exposure>) {
+        let exposure = exposure.unwrap_or(NORMAL_EXPOSURE);
+        if self.exposure != exposure {
+            self.exposure = exposure;
+            self.upload_uniform(queue);
+        }
+    }
+
     /// Sets the stage's bloom, or turns bloom off.
     pub fn set_glare(&mut self, queue: &wgpu::Queue, glare: &SpmGlare, enabled: bool) {
         self.glare_intensity = glare.intensity;
@@ -446,37 +514,53 @@ impl PostPass {
     }
 
     fn upload_uniform(&self, queue: &wgpu::Queue) {
+        let [darkest, brightest] = WHITE_RANGE;
+        let white = self.exposure.white.clamp(darkest, brightest);
         let data = PostUniform {
             color_correction: self.color_correction.to_cols_array_2d(),
             glare: [
                 BLOOM_SCALE * self.glare_intensity,
                 // The game's threshold is a colour on the screen; the bright
                 // pass compares light from before the tone curve (0x1800c6550).
-                inv_reinhard(self.glare_threshold.clamp(0.0, 1.0)),
-                1.0 / (REINHARD_WHITE * REINHARD_WHITE),
+                inv_reinhard(self.glare_threshold.clamp(0.0, 1.0), white),
+                1.0 / (white * white),
                 f32::from(u8::from(self.glare_enabled)),
             ],
             output: [u32::from(self.output_is_srgb), 0, 0, 0],
+            blur: (self.blur.unwrap_or_default().to_cols_array_2d())
+                .map(|[x, y, z]| [x, y, z, 0.0]),
+            exposure: [self.exposure.scale.max(0.0), 0.0, 0.0, 0.0],
         };
         queue.write_buffer(&self.layouts.uniform, 0, bytemuck::bytes_of(&data));
     }
 
-    /// Smooths the edges, makes the bloom, if there is any, and draws the finished frame over the
+    /// Blurs the scene if a move does so, smooths the edges, makes the bloom, if there is any, and draws the finished frame over the
     /// whole of `output`.
     pub fn draw(&self, encoder: &mut wgpu::CommandEncoder, output: &wgpu::TextureView) {
+        let t = &self.targets;
+        let scene_bg = if self.blur.is_some() {
+            draw_screen(
+                &mut begin_pass(encoder, "post-radial-blur", &t.blurred_view),
+                &self.radial_blur_pipeline,
+                &t.scene_bg,
+            );
+            &t.blurred_bg
+        } else {
+            &t.scene_bg
+        };
         if self.glare_enabled {
-            self.draw_bloom(encoder);
+            self.draw_bloom(encoder, scene_bg);
         }
         draw_screen(
             &mut begin_pass(encoder, "post-fxaa", &self.targets.smooth_view),
             &self.fxaa_pipeline,
-            &self.targets.scene_bg,
+            scene_bg,
         );
         let mut pass = begin_pass(encoder, "post-pass", output);
         draw_screen(&mut pass, &self.post_pipeline, &self.targets.post_bg);
     }
 
-    fn draw_bloom(&self, encoder: &mut wgpu::CommandEncoder) {
+    fn draw_bloom(&self, encoder: &mut wgpu::CommandEncoder, scene_bg: &wgpu::BindGroup) {
         let t = &self.targets;
         let mut run = |label, target, pipeline, bind_group| {
             draw_screen(
@@ -489,7 +573,7 @@ impl PostPass {
             "glare-bright",
             &t.bright_view,
             &self.bright_pipeline,
-            &t.scene_bg,
+            scene_bg,
         );
         for level in &t.levels {
             if let Some(shrink) = &level.shrink {
@@ -622,6 +706,7 @@ fn build_targets(device: &wgpu::Device, layouts: &Layouts, width: u32, height: u
     };
 
     let scene_view = picture("scene-texture", SCENE_FORMAT, (width, height));
+    let blurred_view = picture("scene-blurred-texture", SCENE_FORMAT, (width, height));
     let smooth_view = picture("scene-smooth-texture", SCENE_FORMAT, (width, height));
     let glare_view = picture("mrt-glare-texture", SCENE_FORMAT, (width, height));
     let sizes = bloom_sizes(width, height);
@@ -652,8 +737,10 @@ fn build_targets(device: &wgpu::Device, layouts: &Layouts, width: u32, height: u
 
     Targets {
         scene_bg: post_bg("scene-bind-group", &glare_view, &scene_view),
+        blurred_bg: post_bg("scene-blurred-bind-group", &glare_view, &blurred_view),
         post_bg: post_bg("post-bind-group", &sum_view, &smooth_view),
         scene_view,
+        blurred_view,
         smooth_view,
         glare_view,
         bright_view,
@@ -691,6 +778,24 @@ mod tests {
         };
         // ((0.5 * 0.5) * 0.8 + 0.1 + 0.1) * 2
         assert_close(apply(&c, [0.5, 0.2, 0.3]), Vec3::new(0.8, 0.4, 0.6));
+    }
+
+    #[test]
+    fn a_screen_effect_comes_after_the_stage_and_before_its_tint() {
+        let stage = SpmColorCorrection {
+            offset: [0.1; 3],
+            tint: [1.0, 1.0, 1.0, 0.5],
+            ..Default::default()
+        };
+        let effect = SpmColorCorrection {
+            scale: [0.5; 3],
+            ..Default::default()
+        };
+        let color = color_correction_with(&stage, &effect).transform_point3(Vec3::splat(0.3));
+        // (0.3 + 0.1) * 0.5, and half way to white
+        assert_close(color, Vec3::splat(0.6));
+        let same = color_correction_with(&stage, &SpmColorCorrection::default());
+        assert!(same.abs_diff_eq(color_correction(&stage), 1e-6));
     }
 
     #[test]
@@ -737,10 +842,13 @@ mod tests {
     fn undoing_the_tone_curve_makes_white_32() {
         let curve = |x: f32| x * (1.0 + x / (REINHARD_WHITE * REINHARD_WHITE)) / (1.0 + x);
         for y in [0.0, 0.01, 0.25, 0.5, 0.75, 0.99, 1.0] {
-            assert!((curve(inv_reinhard(y)) - y).abs() < 1e-5, "{y}");
+            assert!(
+                (curve(inv_reinhard(y, REINHARD_WHITE)) - y).abs() < 1e-5,
+                "{y}"
+            );
         }
-        assert!((inv_reinhard(1.0) - REINHARD_WHITE).abs() < 1e-3);
-        assert!((inv_reinhard(0.3) - 0.4284).abs() < 1e-3);
+        assert!((inv_reinhard(1.0, REINHARD_WHITE) - REINHARD_WHITE).abs() < 1e-3);
+        assert!((inv_reinhard(0.3, REINHARD_WHITE) - 0.4284).abs() < 1e-3);
     }
 
     #[test]

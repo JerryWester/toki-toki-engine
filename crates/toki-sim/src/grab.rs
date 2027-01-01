@@ -6,7 +6,7 @@
 //!   attachment (`MoveTogether`), hold drop (`DropHolds`), linked action
 //!   completion (`Update`), and wall-avoidance leader flip (`m_byWalldc`).
 //! - `HitCheck.cpp` (`0x14014b5b0`): grab hit resolution before normal hits,
-//!   mutual-grab cancel, nearest-attacker selection, and `MobGrabPlan`
+//!   two grabs at once, nearest-attacker selection, and `MobGrabPlan`
 //!   construction from BCM `aux_22[2..=3]`.
 //! - `Mob::vf71` (`mob_decomp.cpp:11621`): grab candidate filtering
 //!   (invincibility, lock-on target check, `BDM damage_type == 0x0a`).
@@ -407,19 +407,14 @@ impl BattleWorld {
             }
         }
 
-        // 2. Mutual-grab cancel (`HitCheck.cpp:130..139`): if A grabs B and B
-        // grabs A on the same tick, both miss.
-        let mut mutual_pairs = Vec::new();
-        for a in 0..n {
-            for &(b, _) in &candidates[a] {
-                if a < b && candidates[b].iter().any(|&(c, _)| c == a) {
-                    mutual_pairs.push((a, b));
-                }
+        // 2. Whoever is being grabbed takes nobody (`HitCheck::Run`, 0x14010bc73). The game goes
+        // through the fighters in order and forgets the grabs of the ones that hold each of
+        // them, so of two that grab each other the first one is caught.
+        for victim_idx in 0..n {
+            let holders: Vec<usize> = candidates[victim_idx].iter().map(|(a, _)| *a).collect();
+            for attacker_idx in holders {
+                candidates[attacker_idx].clear();
             }
-        }
-        for (a, b) in mutual_pairs {
-            candidates[a].retain(|&(atk, _)| atk != b);
-            candidates[b].retain(|&(atk, _)| atk != a);
         }
 
         // 3. Pick nearest attacker per victim, ensuring no fighter participates
@@ -962,7 +957,7 @@ mod tests {
             hold_type: BcmHoldType::PressEdge,
             loop_mode: 0,
             activator_state: 0,
-            target_chara: 0,
+            target_build: 0,
             level: 0,
             hold_frames: 0,
             max_loop_frames: 0,
@@ -993,7 +988,7 @@ mod tests {
             hold_type: BcmHoldType::PressEdge,
             loop_mode: 0,
             activator_state: 0,
-            target_chara: 0,
+            target_build: 0,
             level: 0,
             hold_frames: 0,
             max_loop_frames: 0,
@@ -1191,6 +1186,35 @@ mod tests {
     }
 
     #[test]
+    fn a_command_for_giants_leaves_others_to_the_next_one() {
+        let played = |build: u8| {
+            let mut w = setup_grab_world(60.0);
+            w.fighters[1].build = build;
+            let mut file = grab_bcm().base.clone().unwrap();
+            let usual = file.entries[1];
+            file.entries[1] = BcmEntry {
+                target_build: 8,
+                bac_id: 603,
+                sibling: Some(2),
+                ..usual
+            };
+            file.entries.push(BcmEntry { index: 2, ..usual });
+            w.fighters[0].set_bcm(Arc::new(BcmSet::with_base(file)));
+            let press = PlayerInput {
+                buttons: buttons::GUARD | buttons::KIBLAST,
+                ..PlayerInput::default()
+            };
+            (0..5).find_map(|_| {
+                w.step(&[press, PlayerInput::default()]);
+                let action = w.fighters[0].mob_action.action_id();
+                (action >= 600).then_some(action)
+            })
+        };
+        assert_eq!(played(4), Some(600));
+        assert_eq!(played(8), Some(603));
+    }
+
+    #[test]
     fn negative_grab_damage_hurts_but_does_not_knock_out() {
         let hit = |health: f32, amount: f32, no_combo: bool| {
             let mut w = setup_grab_world(60.0);
@@ -1350,38 +1374,25 @@ mod tests {
     }
 
     #[test]
-    fn mutual_grab_on_same_tick_cancels_both() {
+    fn of_two_grabs_on_the_same_tick_the_later_fighters_wins() {
         let mut w = setup_grab_world(60.0);
-        let hp0 = w.fighters[0].health;
-        let hp1 = w.fighters[1].health;
-
-        let mut p0_swung = false;
-        let mut p1_swung = false;
+        let mut swung = [false; 2];
         for tick in 0..40 {
             let mut input = PlayerInput::default();
             if tick == 2 {
                 input.buttons = buttons::GUARD | buttons::KIBLAST;
             }
             w.step(&[input, input]);
-            if w.fighters[0].state.id == MobStateId::Skill
-                && w.fighters[0].mob_action.action_id() == 600
-            {
-                p0_swung = true;
+            for (swung, f) in swung.iter_mut().zip(&w.fighters) {
+                *swung |= f.state.id == MobStateId::Skill && f.mob_action.action_id() == 600;
             }
-            if w.fighters[1].state.id == MobStateId::Skill
-                && w.fighters[1].mob_action.action_id() == 600
-            {
-                p1_swung = true;
+            if w.fighters[0].state.id.is_lock_skill() {
+                break;
             }
-            assert!(!w.fighters[0].state.id.is_lock_skill());
-            assert!(!w.fighters[1].state.id.is_lock_skill());
         }
-        assert!(
-            p0_swung && p1_swung,
-            "both fighters should execute grab starter 600"
-        );
-        assert_eq!(w.fighters[0].health, hp0);
-        assert_eq!(w.fighters[1].health, hp1);
+        assert_eq!(swung, [true; 2], "both should have tried to grab");
+        assert_eq!(w.fighters[0].state.id, MobStateId::LockSkillDamage);
+        assert_eq!(w.fighters[1].state.id, MobStateId::LockSkill);
     }
 
     #[test]

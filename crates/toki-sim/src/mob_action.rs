@@ -273,6 +273,10 @@ pub mod functions {
     pub const HOLD_LOOP: u16 = 0x00;
     /// Hides the body, as a vanish does.
     pub const HIDE: u16 = 0x06;
+    /// Shake the gamepad of the fighter's player.
+    pub const VIBRATE_WEAK: u16 = 0x08;
+    pub const VIBRATE_MIDDLE: u16 = 0x09;
+    pub const VIBRATE_STRONG: u16 = 0x0a;
     /// Attacks do not turn after the fighter.
     pub const UNTRACKED: u16 = 0x17;
     /// The same, but once the button is up the rest of the part is skipped.
@@ -1593,8 +1597,11 @@ impl MobAction {
                     Trigger::Enter | Trigger::Stay => {
                         scale = item.time_scale.abs();
                         if item.time_scale < 0.0 && speed > 0.0 {
-                            let end = item.hdr.start_time as f32 + item.hdr.duration as f32;
-                            scale = scale.min((end - now).max(0.0) / speed);
+                            // In whole 16.16 steps: past frame 256 an f32 may round `now` up
+                            // to the end, and the action would never get there.
+                            let end = item.hdr.start_time as i32 + item.hdr.duration as i32;
+                            let left = ((end << 16) - self.frame().max(0)).max(0);
+                            scale = scale.min(left as f32 / 65536.0 / speed);
                         }
                     }
                     Trigger::Exit | Trigger::EnterAndExit => scale = 1.0,
@@ -1652,7 +1659,8 @@ impl MobAction {
         } else if scale == 1.0 {
             0x1_0000
         } else {
-            (scale * 65536.0) as i64
+            // Never less than the smallest step, which rounding could take away.
+            ((scale * 65536.0) as i64).max(i64::from(scale > 0.0))
         };
         self.frame = base + step.max(0) as i32 + std::mem::take(&mut self.skipped);
         self.wrap_hold_loop();
@@ -3394,6 +3402,54 @@ mod tests {
         assert_eq!(frames(2.0), [1, 2, 3, 5, 7, 8]);
         assert_eq!(frames(-2.0), [1, 2, 3, 5, 6, 7]);
         assert_eq!(frames(-0.5), frames(0.5));
+    }
+
+    /// Past frame 256 an `f32` no longer holds every 16.16 frame. Ultimate 1410
+    /// has an item there: after some slow motion, the rest of the way to its
+    /// end could be lost to rounding.
+    #[test]
+    fn a_negative_time_scale_never_stops_an_action_late_in_it() {
+        for start in [40, 256, 300] {
+            for (before, time_scale, speed) in [
+                (0.83, -0.16, 1.0),
+                (0.9, -0.16, 1.0),
+                (1.1, -0.5, 1.0),
+                (0.7, -1.3, 1.0),
+                (1.2, -0.7, 0.3),
+                (0.9, -0.7, 0.9),
+            ] {
+                let mut bac = crate::scenario::demo_bac();
+                let hdr = |start_time, duration| BacItemHeader {
+                    start_time,
+                    duration,
+                    unk04: 0,
+                    cond_flags: 0,
+                };
+                let scale = |hdr, time_scale| toki_formats::bac::BacTimeScale { hdr, time_scale };
+                let entry = &mut bac.entries[20];
+                if let BacTypeItems::Animation(anims) = &mut entry.types[0] {
+                    anims[0].frame_start = 0;
+                    anims[0].frame_end = 400;
+                }
+                entry.types.push(BacTypeItems::TimeScale(vec![
+                    // Leaves the frame at a fraction.
+                    scale(hdr(1, 7), before),
+                    scale(hdr(start, 4), time_scale),
+                ]));
+                let mut a = MobAction::new(Arc::new(BacSet::with_chara(bac)));
+                assert!(a.start_action(20));
+                let mut last = -1;
+                while a.frame() >> 16 < i32::from(start) + 10 {
+                    a.advance_by(speed);
+                    assert!(
+                        a.frame() > last,
+                        "stands still at {} ({before}, {time_scale}, {speed})",
+                        a.frame() as f64 / 65536.0
+                    );
+                    last = a.frame();
+                }
+            }
+        }
     }
 
     #[test]

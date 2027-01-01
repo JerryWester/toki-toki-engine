@@ -26,7 +26,7 @@ use toki_sim::mob_state::MobStateId;
 use toki_sim::status::Statuses;
 use toki_sim::{BattleWorld, Fighter, Shot, ShotEffect, ShotEvent, Surface};
 
-use crate::screen_effect::ScreenEffects;
+use crate::screen_effect::{Anchor, ScreenEffects};
 use crate::vfx::STAGE_BANK;
 use crate::vfx::effect::{VfxCamera, VfxOwnerState, VfxRng, quat_from_basis};
 use crate::vfx::{EffectGround, PlayVfxParams, VfxSystem};
@@ -122,6 +122,12 @@ fn assist_effects(assist: Assist) -> [u32; 2] {
 const ASSIST_TICKS: u64 = 8;
 /// How long after that their owners stay, for what still fades.
 const ASSIST_FADE_TICKS: u64 = 120;
+
+/// Whether the viewer gets to see this effect of a fighter's move. Some are only for the fighter's
+/// own player (`Mob::IsLocalPlayer` in `MobAction::vf13`), such as the red line of Beast.
+fn is_for(item: &BacEffect, viewer: Option<u32>, fighter: u32) -> bool {
+    item.flags & 0x80 == 0 || viewer == Some(fighter)
+}
 
 /// What shows around the fighter while it waits to be helped up by the viewer's side. `before` is
 /// how full its gauge was a moment ago.
@@ -950,12 +956,11 @@ impl BattleVfxObserver {
         // 3. Advance all active particles, traces, objects, and color fades.
         // In slow motion the picture is behind the last tick.
         let behind = world.ticks_behind();
-        let speeds = owners.iter().map(|(&id, o)| (id, o.time_scale)).collect();
         while self.owed - behind > 1e-3 {
             let step = (self.owed - behind).min(1.0);
             self.owed -= step;
             vfx.update(step, owners, camera);
-            self.screen.update(step, &speeds);
+            self.screen.update(step, owners);
         }
     }
 
@@ -1100,7 +1105,11 @@ impl BattleVfxObserver {
         if item.flags & 2 != 0 {
             self.screen.stop(fighter);
         } else {
-            self.screen.play(item.effect_id as usize, fighter);
+            let anchor = Anchor {
+                bone: SLOT_BONES.get(usize::from(item.bone)).copied(),
+                offset: Vec3::from(item.offset),
+            };
+            self.screen.play(item.effect_id as usize, fighter, anchor);
         }
     }
 
@@ -1537,8 +1546,10 @@ impl BattleVfxObserver {
             return;
         }
         // Left out: 0x02 tilts the direction by `Mob::m_effectTilt22d8`, 0x10 and 0x40 ask the
-        // recorded cameras who is in view, 0x20 picks a side of the versus screen and 0x80 is
-        // for the players of this machine.
+        // recorded cameras who is in view, and 0x20 picks a side of the versus screen.
+        if !is_for(item, self.viewer, fighter.id) {
+            return;
+        }
         let on_stage = item.bank == STAGE_BANK && (item.flags & 0x01) == 0;
         if on_stage && (world.terrain).is_out_of_ring(fighter.feet(), fighter.body) {
             return;
@@ -2014,6 +2025,25 @@ mod tests {
         assert_eq!(mark_of(&statuses, 0), None);
         statuses.start_test_statuses();
         assert_eq!(mark_of(&statuses, MARK_TICKS), Some((STATUS_PACKAGE, 0x14)));
+    }
+
+    #[test]
+    fn some_effects_are_only_for_the_fighters_own_player() {
+        // The red line of Beast and its aura.
+        let item = |flags| BacEffect {
+            hdr: Default::default(),
+            bank: 0,
+            bone: 0,
+            skill_id: 1,
+            effect_id: 827,
+            pos: [0.0; 3],
+            rot: [0.0; 3],
+            flags,
+        };
+        assert!(is_for(&item(0x90), Some(2), 2));
+        assert!(!is_for(&item(0x90), Some(1), 2));
+        assert!(!is_for(&item(0x90), None, 2));
+        assert!(is_for(&item(0), Some(1), 2));
     }
 
     #[test]

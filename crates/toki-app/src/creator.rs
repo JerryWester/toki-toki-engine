@@ -260,6 +260,7 @@ impl What {
             Self::Colors(_) | Self::Color(_) => "Select it to see all colors.",
             Self::Preset => "A character has eight sets of equipment and skills.",
             Self::CopyPreset => "Give all presets the equipment, colors and skills of this one.",
+            Self::Clothes(ACCESSORIES) => "Only changes the look.",
             Self::Clothes(_) => "Changes the stats, unless a QQ Bang is equipped.",
             Self::SuperSoul => "Has an effect of its own in battle.",
             Self::QqBang => "Its bonuses take the place of those of the clothes.",

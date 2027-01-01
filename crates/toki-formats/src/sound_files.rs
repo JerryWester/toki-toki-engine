@@ -17,6 +17,9 @@ pub const MUSIC: &str = "BGM/CAR_BGM";
 /// The cue of the character and stage select in it (`CAR_SBGM_02`), as heard
 /// in a recording.
 pub const SELECT_MUSIC: u32 = 29;
+/// The cue of the online menus in it (`BRD_SBGM_04`), the lobby music of the
+/// first Xenoverse. Jerry chose it.
+pub const LOBBY_MUSIC: u32 = 23;
 
 /// Which of the two voices of a character is heard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
