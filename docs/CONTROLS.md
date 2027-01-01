@@ -73,7 +73,8 @@ All hints at the bottom right can be clicked.
   gauges start on Auto-Recovery. The settings count once the page closes and
   stay until the game is closed. Grey whenever Restart is.
 - **Options** has three of the game's pages. The camera's direction and speed,
-  the volumes of music, effects and voices, the flick for a
+  the volumes of music, effects and voices, [**Vibration**](#vibration) (on by
+  default), the flick for a
   [stamina break](#stamina-break) and **Exact HUD Values** (numbers on the
   health, ki and stamina bars, off by default) work at once and are saved
   (see [Saved options](#saved-options)). **Record Replays** (off by default, not
@@ -152,6 +153,20 @@ Fighters start without ki, which most supers need: hold RT and A (`F` and
 `Space`) for Goku's and Vegeta's Energy Charge. Evasives cost stamina and also work while
 being hit.
 
+## Vibration
+
+The gamepad shakes as in the game: with the camera in hits and moves, where a
+move asks for it, in a guard break, against a wall, in a hard landing and in a
+knockout. It stops while the battle is paused and while another window is in
+front. As in the game it only shakes while the gamepad is what you play with: a
+key or a mouse button ends that, and the gamepad's next input starts it again.
+Replays do not shake it.
+
+**Vibration** in Options, Game Settings switches it off. Switching it on shakes the gamepad
+at half strength for half a second, to show that it works. The log says whether the
+pad in use can vibrate. What some pads need for it, such as newer firmware, is in
+the [port's README](https://github.com/JerryWester/sdl3-cc-rs#what-works).
+
 ## Saved options
 
 What you change in the options is saved at once, and is still there the next
@@ -168,6 +183,7 @@ sfx_volume = 50%
 voice_volume = 50%
 exact_hud_values = no  # yes | no
 record_replays = no    # yes | no
+vibration = yes        # yes | no
 jump = a               # a pad button, or none
 jump_key = Space       # a key, several with commas, or none
 ```

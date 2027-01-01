@@ -25,6 +25,7 @@ use crate::default_camera::{
 };
 use crate::demo::{Demo, VIEW_LEAVE_TICKS, VIEW_LEAVES};
 use crate::mob_action::Trigger;
+use crate::vibration::{MIDDLE, Pulse, STRONG, WEAK};
 use crate::{BattleWorld, FIXED_DT};
 
 /// Frames the game usually takes to go from one camera to another.
@@ -136,6 +137,8 @@ pub struct CameraSystem {
     /// The recorded camera's last view and the frames it can be held.
     held: CameraPose,
     held_frames: u32,
+    /// Shakes that began in the last frame, for the gamepad.
+    shakes: Vec<Pulse>,
 }
 
 impl CameraSystem {
@@ -159,6 +162,7 @@ impl CameraSystem {
             walls_end: false,
             held: CameraPose::default(),
             held_frames: 0,
+            shakes: Vec::new(),
         };
         system.set_options(options);
         system
@@ -190,6 +194,27 @@ impl CameraSystem {
     /// The view to show.
     pub fn pose(&self) -> CameraPose {
         self.view
+    }
+
+    /// The shakes that began with the last [`Self::update`]. The gamepad of
+    /// whoever the camera follows shakes along (`CameraBase::vf04`).
+    pub fn shakes(&self) -> &[Pulse] {
+        &self.shakes
+    }
+
+    fn shake_pad(&mut self, kind: u16, seconds: f32) {
+        let strength = match kind {
+            kind::SHAKE_WEAK | kind::SHAKE_FAINT => WEAK,
+            kind::SHAKE_MIDDLE => MIDDLE,
+            kind::SHAKE_STRONG | kind::SHAKE_VIOLENT => STRONG,
+            // `CameraLocal::ShakePad` leaves the sways out.
+            _ if self.current == CameraIndex::Local => return,
+            kind::SWAY_WEAK => WEAK,
+            kind::SWAY_MIDDLE => MIDDLE,
+            kind::SWAY_STRONG => STRONG,
+            _ => return,
+        };
+        self.shakes.push(Pulse { strength, seconds });
     }
 
     /// `player`, the one the camera follows, if their move hides the other
@@ -235,6 +260,7 @@ impl CameraSystem {
         self.cut_once = false;
         self.walls_end = false;
         self.held_frames = 0;
+        self.shakes.clear();
         self.blend = 0;
         self.view = self.camera_pose(self.current);
     }
@@ -293,6 +319,7 @@ impl CameraSystem {
             // A cut in a recording of the game, straight to the player.
             self.reset(world);
         }
+        self.shakes.clear();
         self.watch_actions(world);
         self.watch_hits(world);
         self.watch_scouter(world);
@@ -478,22 +505,22 @@ impl CameraSystem {
                 kind::FIXED | kind::THROW | kind::BACK => attacks,
                 _ => false,
             };
-            if !shown || self.current != CameraIndex::Default {
+            if !shown {
                 continue;
             }
             // `GetShakeTime`.
             let frames = f32::from(damage.camera_frames) - f32::from(damage.hit_stop);
+            let seconds = frames.max(1.0) * FIXED_DT - 0.001;
+            self.shake_pad(kind, seconds);
+            if self.current != CameraIndex::Default {
+                continue;
+            }
             let struck = Struck {
                 victim: hit.victim,
                 direction: hit.direction,
             };
-            self.default.start_effect(
-                kind,
-                frames.max(1.0) * FIXED_DT - 0.001,
-                0,
-                world,
-                Some(Origin::Hit(struck)),
-            );
+            self.default
+                .start_effect(kind, seconds, 0, world, Some(Origin::Hit(struck)));
         }
     }
 
@@ -508,6 +535,8 @@ impl CameraSystem {
         if item.flags & camera_flags::CUT != 0 {
             self.cut_once = true;
         }
+        let seconds = (f32::from(item.hdr.duration as u16) + 1.0) * FIXED_DT;
+        self.shake_pad(item.kind, seconds);
         match (self.current, item.kind) {
             // Moves only shake the pad.
             (CameraIndex::Local, _) => return,
@@ -547,13 +576,8 @@ impl CameraSystem {
                     self.blend = 0;
                 }
                 if current == CameraIndex::Default {
-                    self.default.start_effect(
-                        item.kind,
-                        (f32::from(item.hdr.duration as u16) + 1.0) * FIXED_DT,
-                        item.flags,
-                        world,
-                        held,
-                    );
+                    self.default
+                        .start_effect(item.kind, seconds, item.flags, world, held);
                 }
             }
         }
@@ -891,6 +915,27 @@ mod tests {
             w.fighters[1].enter_skill(40, &Default::default());
             step(&mut c, &mut w, 2);
             assert_eq!(c.current, camera);
+        }
+    }
+
+    #[test]
+    fn shakes_of_moves_reach_the_gamepad_once_from_every_camera() {
+        for camera in [CameraIndex::Default, CameraIndex::Local] {
+            let sway = item(kind::SWAY_WEAK);
+            let mut w = world_with(vec![item(kind::SHAKE_VIOLENT), sway, item(kind::BACK)]);
+            let mut c = started(&w);
+            c.set_camera(camera, 0);
+            w.fighters[0].enter_skill(40, &Default::default());
+            let mut shakes = Vec::new();
+            for _ in 0..30 {
+                step(&mut c, &mut w, 1);
+                shakes.extend_from_slice(c.shakes());
+            }
+            let seconds = 11.0 * FIXED_DT;
+            let pulse = |strength| Pulse { strength, seconds };
+            let all = [pulse(STRONG), pulse(WEAK)];
+            let count = if camera == CameraIndex::Local { 1 } else { 2 };
+            assert_eq!(shakes, all[..count]);
         }
     }
 

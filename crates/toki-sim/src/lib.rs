@@ -62,6 +62,7 @@ pub mod targeting;
 mod taunt;
 pub mod terrain;
 pub mod training;
+pub mod vibration;
 
 use std::sync::Arc;
 

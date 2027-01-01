@@ -18,7 +18,7 @@ use winit::keyboard::KeyCode;
 use crate::address::{self, DEFAULT_NAME, DEFAULT_SERVER, Of, server_address};
 use crate::controls::{Bindings, ControlSettings, Function, Input, PAD_NAMES, flick_name};
 use crate::pause::Press;
-use crate::saved_settings::{EXACT_HUD, PLAYER_NAME, RECORD_REPLAYS, SERVER};
+use crate::saved_settings::{EXACT_HUD, PLAYER_NAME, RECORD_REPLAYS, SERVER, VIBRATION};
 
 /// Steps of a volume. The game has 5, and starts at the loudest.
 const VOLUME_STEPS: u8 = 10;
@@ -41,6 +41,8 @@ pub struct Settings {
     pub exact_hud: bool,
     /// Matches are recorded, from the next one on.
     pub record_replays: bool,
+    /// The gamepad shakes.
+    pub vibration: bool,
     pub bindings: Bindings,
     /// The address of the matchmaking server.
     pub server: String,
@@ -63,6 +65,7 @@ impl Settings {
             flick_assist: controls.flick_assist,
             exact_hud: false,
             record_replays: false,
+            vibration: true,
             music: steps(volumes.music),
             effects: steps(volumes.effects),
             voices: steps(volumes.voices),
@@ -100,6 +103,7 @@ impl Settings {
                 ("flick_assist", flick_name(s.flick_assist).to_owned()),
                 (EXACT_HUD, yes_no(s.exact_hud)),
                 (RECORD_REPLAYS, yes_no(s.record_replays)),
+                (VIBRATION, yes_no(s.vibration)),
                 (SERVER, s.server.clone()),
                 (PLAYER_NAME, s.player_name.clone()),
             ]
@@ -127,6 +131,7 @@ impl Default for Settings {
             flick_assist: FlickAssist::default(),
             exact_hud: false,
             record_replays: false,
+            vibration: true,
             bindings: Bindings::default(),
             server: DEFAULT_SERVER.to_owned(),
             player_name: DEFAULT_NAME.to_owned(),
@@ -257,7 +262,7 @@ const CAMERA: [Line; 3] = [
     ),
 ];
 
-const GAME: [Line; 6] = [
+const GAME: [Line; 7] = [
     line(
         "Music Volume",
         "Adjust the volume of the background music that plays during the game.",
@@ -272,6 +277,11 @@ const GAME: [Line; 6] = [
         "Voice Volume",
         "Adjust the volume of character voices heard during the game.",
         Setting::Level(|s| &mut s.voices, 0, VOLUME_STEPS),
+    ),
+    line(
+        "Vibration",
+        "Turn controller vibration on or off.",
+        Setting::Switch(|s| &mut s.vibration, ["OFF", "ON"]),
     ),
     line(
         "Stamina Break Flick",
@@ -1187,7 +1197,7 @@ mod tests {
     #[test]
     fn the_flick_goes_round_its_three_kinds() {
         let (mut menu, mut settings) = open(Page::Game);
-        for _ in 0..3 {
+        for _ in 0..4 {
             menu.press(Press::Down, &mut settings);
         }
         let mut seen = Vec::new();
@@ -1198,7 +1208,7 @@ mod tests {
         use FlickAssist::{Lenient, Off, Original};
         assert_eq!(seen, [Lenient, Off, Original, Off]);
         assert_eq!(
-            menu.view(&settings).rows[3].value,
+            menu.view(&settings).rows[4].value,
             Value::Choice("OFF".into())
         );
         menu.press(Press::Default, &mut settings);
@@ -1208,7 +1218,7 @@ mod tests {
     #[test]
     fn switches_are_off_until_switched_on() {
         type IsOn = fn(&Settings) -> bool;
-        let switches: [(usize, IsOn); 2] = [(4, |s| s.exact_hud), (5, |s| s.record_replays)];
+        let switches: [(usize, IsOn); 2] = [(5, |s| s.exact_hud), (6, |s| s.record_replays)];
         for (row, is_on) in switches {
             let (mut menu, mut settings) = open(Page::Game);
             for _ in 0..row {
@@ -1222,6 +1232,21 @@ mod tests {
             menu.press(Press::Default, &mut settings);
             assert!(!is_on(&settings));
         }
+    }
+
+    #[test]
+    fn the_gamepad_vibrates_until_switched_off() {
+        let (mut menu, mut settings) = open(Page::Game);
+        for _ in 0..3 {
+            menu.press(Press::Down, &mut settings);
+        }
+        let row = |menu: &OptionsMenu, s: &Settings| menu.view(s).rows[3].value.clone();
+        assert_eq!(row(&menu, &settings), Value::Choice("ON".into()));
+        menu.press(Press::Right, &mut settings);
+        assert_eq!(row(&menu, &settings), Value::Choice("OFF".into()));
+        assert!(!settings.vibration);
+        menu.press(Press::Default, &mut settings);
+        assert!(settings.vibration);
     }
 
     fn type_all(menu: &mut OptionsMenu, text: &str) {

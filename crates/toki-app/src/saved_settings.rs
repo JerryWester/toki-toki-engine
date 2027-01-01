@@ -19,6 +19,8 @@ pub const PLAYER_NAME: &str = "player_name";
 pub const EXACT_HUD: &str = "exact_hud_values";
 /// Whether matches are recorded.
 pub const RECORD_REPLAYS: &str = "record_replays";
+/// Whether the gamepad shakes.
+pub const VIBRATION: &str = "vibration";
 
 /// The lines `name = value`, in the order they were first saved. Names that
 /// this version does not know stay, for a newer one that does.
@@ -78,8 +80,18 @@ impl SavedSettings {
         self.is_on(RECORD_REPLAYS)
     }
 
+    /// On unless it was switched off.
+    pub fn vibration(&self) -> bool {
+        !self.has(VIBRATION, "no")
+    }
+
     fn is_on(&self, name: &str) -> bool {
-        self.0.iter().any(|(n, value)| n == name && is_yes(value))
+        self.has(name, "yes")
+    }
+
+    fn has(&self, name: &str, value: &str) -> bool {
+        let mut lines = self.0.iter();
+        lines.any(|(n, v)| n == name && v.eq_ignore_ascii_case(value))
     }
 
     /// Puts these settings over the given ones. Returns one message per
@@ -93,8 +105,8 @@ impl SavedSettings {
                 "voice_volume" => &mut volumes.voices,
                 // Neither a control nor a volume.
                 SERVER | PLAYER_NAME => continue,
-                EXACT_HUD | RECORD_REPLAYS => {
-                    if !is_yes(value) && !value.eq_ignore_ascii_case("no") {
+                EXACT_HUD | RECORD_REPLAYS | VIBRATION => {
+                    if !self.has(name, "yes") && !self.has(name, "no") {
                         errors.push(format!("{name} is `yes` or `no`, not `{value}`"));
                     }
                     continue;
@@ -116,10 +128,6 @@ impl SavedSettings {
         }
         errors
     }
-}
-
-fn is_yes(value: &str) -> bool {
-    value.eq_ignore_ascii_case("yes")
 }
 
 enum Saved {
@@ -240,6 +248,7 @@ mod tests {
         let settings = Settings {
             exact_hud: saved.exact_hud(),
             record_replays: saved.record_replays(),
+            vibration: saved.vibration(),
             ..Settings::new(&controls, volumes)
         };
         (settings, errors)
@@ -264,6 +273,7 @@ mod tests {
             flick_assist: FlickAssist::Off,
             exact_hud: true,
             record_replays: true,
+            vibration: false,
             bindings,
             ..Settings::default()
         };
@@ -320,9 +330,9 @@ mod tests {
     #[test]
     fn a_damaged_file_costs_only_its_bad_lines() {
         let (settings, errors) = read(
-            "\u{fffd}\0\nmusic_volume = 101%\nvoice_volume\nsfx_volume = 10%\ncamera_speed = 0\nexact_hud_values = 1\n",
+            "\u{fffd}\0\nmusic_volume = 101%\nvoice_volume\nsfx_volume = 10%\ncamera_speed = 0\nexact_hud_values = 1\nvibration = off\n",
         );
-        assert_eq!(errors.len(), 3, "{errors:?}");
+        assert_eq!(errors.len(), 4, "{errors:?}");
         let expected = Settings {
             effects: 1,
             ..Settings::default()

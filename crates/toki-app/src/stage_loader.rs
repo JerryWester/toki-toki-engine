@@ -72,6 +72,7 @@ use toki_formats::stage::{
 use toki_formats::stage_list::select_stages;
 use toki_formats::stage_list::{StageChoice, available_stages};
 use toki_formats::super_soul::SuperSoul;
+use toki_formats::vibration::{VIBRATION_PATH, VibrationTable};
 use toki_formats::wgsl_cache::WgslCache;
 use toki_render::combo_counter::ComboCounterArt;
 use toki_render::cut_in::CutInArt;
@@ -271,6 +272,12 @@ impl BattleBundle {
         let files = self.camera.as_ref();
         files.map(|c| Arc::clone(&c.scenes)).unwrap_or_default()
     }
+
+    /// How the gamepad shakes.
+    pub fn vibration(&self) -> Arc<VibrationTable> {
+        let files = self.camera.as_ref();
+        files.map(|c| Arc::clone(&c.vibration)).unwrap_or_default()
+    }
 }
 
 /// Files that frame the battle camera for each character, and hold its stats.
@@ -283,11 +290,12 @@ pub struct CameraFiles {
     /// The values all fighters share.
     pub setting: BattleSetting,
     shapes: Option<Vec<u8>>,
+    vibration: Arc<VibrationTable>,
 }
 
 impl CameraFiles {
     /// In the order [`CameraFiles::new`] takes them.
-    pub const PATHS: [&str; 7] = [
+    pub const PATHS: [&str; 8] = [
         CAMERA_PATH,
         CHARA_SPEC_PATH,
         CHARA_MODEL_PATH,
@@ -295,9 +303,10 @@ impl CameraFiles {
         BATTLE_SETTING_PATH,
         CAMERA_SCENE_PATH,
         BODY_SHAPE_PATH,
+        VIBRATION_PATH,
     ];
 
-    pub fn new(files: [Result<Vec<u8>, String>; 7]) -> Option<Self> {
+    pub fn new(files: [Result<Vec<u8>, String>; 8]) -> Option<Self> {
         let load = || {
             let [
                 table,
@@ -307,7 +316,11 @@ impl CameraFiles {
                 setting,
                 scenes,
                 shapes,
+                vibration,
             ] = files;
+            let vibration = vibration.and_then(|d| {
+                VibrationTable::parse(&d).map_err(|e| format!("{VIBRATION_PATH}: {e}"))
+            });
             let scenes = scenes.and_then(|d| {
                 CameraScenes::parse(&d).map_err(|e| format!("{CAMERA_SCENE_PATH}: {e}"))
             });
@@ -325,6 +338,10 @@ impl CameraFiles {
                 shapes: shapes
                     .inspect_err(|e| log::warn!("all bodies have the usual size: {e}"))
                     .ok(),
+                vibration: vibration
+                    .inspect_err(|e| log::warn!("no gamepad vibration: {e}"))
+                    .unwrap_or_default()
+                    .into(),
             })
         };
         load()
@@ -1915,6 +1932,7 @@ pub async fn load_battle_from_web_file(
         setting,
         scenes,
         shapes,
+        vibration,
     ] = CameraFiles::PATHS;
     let camera = CameraFiles::new([
         read_web_entry(file, &toc, table).await,
@@ -1924,6 +1942,7 @@ pub async fn load_battle_from_web_file(
         read_web_entry(file, &toc, setting).await,
         read_web_entry(file, &toc, scenes).await,
         read_web_entry(file, &toc, shapes).await,
+        read_web_entry(file, &toc, vibration).await,
     ]);
 
     let [common, modes, settings] = AiFiles::PATHS;

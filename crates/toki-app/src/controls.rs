@@ -601,7 +601,7 @@ impl Key {
 }
 
 /// Raw device state before quantization.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct DeviceState {
     /// [`pad`] bits.
     pub buttons: u32,
