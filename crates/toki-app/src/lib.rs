@@ -2138,8 +2138,8 @@ impl App {
         if self.control_mode != ControlMode::FreeCamera {
             let subject = self.watching.subject(self.local_player);
             self.camera.show(&self.battle_cameras.pose());
-            self.camera.alone = self.battle_cameras.alone(&self.world, subject);
-            self.camera.inside = self.battle_cameras.inside(subject);
+            self.camera
+                .follow(&self.battle_cameras, &self.world, subject);
         }
     }
 
@@ -2147,6 +2147,7 @@ impl App {
         self.control_mode = self.control_mode.toggled();
         self.camera.alone = None;
         self.camera.inside = None;
+        self.camera.split = None;
         self.use_mode_camera(BLEND_FRAMES);
         self.update_cursor_capture();
         log::info!("control mode: {}", self.control_mode.label());
@@ -2984,6 +2985,9 @@ fn upload_bundle(renderer: &mut Renderer, bundle: &BattleBundle, clock: LoadingC
     }
     if let Some(art) = &bundle.demo_text_art {
         renderer.set_demo_text_art(art.clone());
+    }
+    if let Some(art) = &bundle.split_line_art {
+        renderer.set_split_line_art(art.clone());
     }
     if let Some(art) = &bundle.dual_hud_art {
         renderer.set_dual_hud_art(art.clone());

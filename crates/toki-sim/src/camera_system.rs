@@ -24,7 +24,8 @@ use crate::default_camera::{
     CameraParams, CameraPose, CameraStage, CameraStick, DefaultCamera, LocalCamera, ScouterCamera,
 };
 use crate::demo::{Demo, VIEW_LEAVE_TICKS, VIEW_LEAVES};
-use crate::mob_action::Trigger;
+use crate::dual::Stage;
+use crate::mob_action::{PictureSplit, Trigger};
 use crate::vibration::{MIDDLE, Pulse, STRONG, WEAK};
 use crate::{BattleWorld, FIXED_DT};
 
@@ -139,6 +140,23 @@ pub struct CameraSystem {
     held_frames: u32,
     /// Shakes that began in the last frame, for the gamepad.
     shakes: Vec<Pulse>,
+    /// Two more, while the player is in the attack of a DUAL ultimate.
+    screens: Option<Box<Screens>>,
+    /// This is one of those.
+    is_screen: bool,
+}
+
+/// One side of a split picture: whom it shows, from where, and whether the
+/// others are hidden.
+pub(crate) type SideView = (usize, CameraPose, bool);
+
+/// The cameras behind the two who attack in a DUAL ultimate, for the split
+/// picture (`CameraManager::StartVersus`, 0x1400b8e90).
+#[derive(Debug, Clone)]
+struct Screens {
+    /// Who began it and the ally.
+    fighters: [usize; 2],
+    cameras: [CameraSystem; 2],
 }
 
 impl CameraSystem {
@@ -163,6 +181,8 @@ impl CameraSystem {
             held: CameraPose::default(),
             held_frames: 0,
             shakes: Vec::new(),
+            screens: None,
+            is_screen: false,
         };
         system.set_options(options);
         system
@@ -257,6 +277,7 @@ impl CameraSystem {
                 ..Watched::default()
             });
         }
+        self.screens = None;
         self.cut_once = false;
         self.walls_end = false;
         self.held_frames = 0;
@@ -375,6 +396,53 @@ impl CameraSystem {
         );
         self.blend = (self.blend - self.blend_step).max(0);
         self.held_frames = self.held_frames.saturating_sub(1);
+        self.update_screens(world);
+    }
+
+    fn update_screens(&mut self, world: &BattleWorld) {
+        if self.is_screen {
+            return;
+        }
+        let dual = world.dual_attack_of(world.player_index);
+        let dual = dual.filter(|d| d.stage == Stage::Attack);
+        let Some(fighters) = dual.and_then(|d| Some([d.owner, d.partner?])) else {
+            self.screens = None;
+            return;
+        };
+        if self.screens.as_ref().is_none_or(|s| s.fighters != fighters) {
+            let cameras = fighters.map(|fighter| {
+                let mut camera = self.clone();
+                camera.is_screen = true;
+                camera.set_camera(CameraIndex::Default, 0);
+                camera.reset(&world.seen_by(fighter));
+                // Their actions may have begun in this tick: all of it counts.
+                camera.watched.clear();
+                camera
+            });
+            self.screens = Some(Box::new(Screens { fighters, cameras }));
+        }
+        let Some(screens) = &mut self.screens else {
+            return;
+        };
+        for (camera, fighter) in screens.cameras.iter_mut().zip(fighters) {
+            camera.update(&world.seen_by(fighter), &CameraStick::default());
+        }
+    }
+
+    /// The split picture, while the action of `player` has one.
+    pub(crate) fn split(
+        &self,
+        world: &BattleWorld,
+        player: usize,
+    ) -> Option<(PictureSplit, [SideView; 2])> {
+        let screens = self.screens.as_ref()?;
+        let split = world.fighters.get(player)?.mob_action.splits_picture()?;
+        let sides = std::array::from_fn(|i| {
+            let (fighter, camera) = (screens.fighters[i], &screens.cameras[i]);
+            let pose = moved_aside(&camera.view, split.offsets[i]);
+            (fighter, pose, camera.alone(world, fighter).is_some())
+        });
+        Some((split, sides))
     }
 
     /// `FLAG_LEAVE_DEFAULT` of `AddViews`: towards the end of the intro, the
@@ -453,7 +521,9 @@ impl CameraSystem {
                     continue;
                 }
                 self.watched[i].items.push(*item);
-                if !is_player && item.flags & camera_flags::EVERYONE == 0 {
+                // Each of the two screens only follows its own fighter.
+                let is_for_all = item.flags & camera_flags::EVERYONE != 0 && !self.is_screen;
+                if !is_player && !is_for_all {
                     continue;
                 }
                 match trigger {
@@ -663,6 +733,18 @@ impl CameraSystem {
             CameraIndex::Local => self.local.pose(),
             CameraIndex::Motion => self.motion.pose(),
         }
+    }
+}
+
+/// `MoveCamera`: the view from a place farther to the right and up.
+fn moved_aside(view: &CameraPose, [x, y]: [f32; 2]) -> CameraPose {
+    let way = (view.interest - view.position).normalize_or_zero();
+    let side = way.cross(glam::Vec3::NEG_Y);
+    let by = side * x + way.cross(side) * y;
+    CameraPose {
+        position: view.position + by,
+        interest: view.interest + by,
+        ..*view
     }
 }
 
@@ -905,6 +987,18 @@ mod tests {
         step(&mut c, &mut w, 20);
         assert!(w.fighters[0].mob_action.wants_to_be_alone());
         assert_eq!(c.alone(&w, 0), None);
+    }
+
+    #[test]
+    fn a_side_of_a_split_picture_moves_right_and_up() {
+        let view = CameraPose {
+            position: glam::Vec3::new(0.0, 1.0, 0.0),
+            interest: glam::Vec3::new(0.0, 1.0, 5.0),
+            ..CameraPose::default()
+        };
+        let moved = moved_aside(&view, [0.5, 0.25]);
+        assert!(moved.position.distance(glam::Vec3::new(0.5, 1.25, 0.0)) < 1e-6);
+        assert!(moved.interest.distance(glam::Vec3::new(0.5, 1.25, 5.0)) < 1e-6);
     }
 
     #[test]

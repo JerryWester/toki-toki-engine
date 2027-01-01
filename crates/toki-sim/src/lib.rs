@@ -71,7 +71,7 @@ use glam::{Quat, Vec3};
 use toki_formats::nav::NavMesh;
 
 pub use ai::{AiChoice, AiData, BattleAi};
-pub use camera::{BattleCamera, FreeCamInput};
+pub use camera::{BattleCamera, FreeCamInput, SplitView};
 pub use camera_motion::{CameraBank, CameraClip};
 pub use camera_system::{BLEND_FRAMES, CameraIndex, CameraOptions, CameraSystem, interpolate};
 pub use chara_collision::{DEFAULT_PHYS_MASS, HEAVY_PHYS_MASS};
@@ -90,7 +90,7 @@ pub use forms::FormChara;
 pub use grab::{GrabHold, GrabState};
 pub use hit::{BdmBank, HitResult, HitShape};
 pub use input::{PlayerInput, buttons, pad as pad_buttons};
-pub use mob_action::{BacSet, MobAction};
+pub use mob_action::{BacSet, MobAction, PictureSplit};
 pub use mob_move::LockTarget;
 pub use mob_state::{Homebrew, MobShareState, MobStateId};
 pub use mob_stats::{HEALTH_SHOWN, MobStats, calc_damage};

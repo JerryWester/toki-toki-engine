@@ -1173,8 +1173,7 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), Error> {
             });
             let shown = slowed.as_ref().unwrap_or(&world);
             let subject = watching.subject(viewer);
-            camera.alone = cameras.alone(&world, subject);
-            camera.inside = cameras.inside(subject);
+            camera.follow(&cameras, &world, subject);
             if o.follow {
                 feet = world.fighters[0].feet();
             }
@@ -1184,6 +1183,7 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), Error> {
                 camera.target = place(look);
                 camera.up = Vec3::Y;
                 camera.roll = 0.0;
+                camera.split = None;
             }
             // The frames in between only move the effects on. Those can catch up
             // on four ticks at once.

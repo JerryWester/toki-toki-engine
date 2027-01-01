@@ -346,7 +346,8 @@ fn fitted(mob: &Fighter, bone: u16, position: Vec3, interest: Vec3) -> (Vec3, Ve
         _ => {}
     }
 
-    let base = action.slot_transform(SLOT_CAMERA);
+    // With the way the clip moves the body, which the recording goes along with.
+    let base = action.slot_in_clip(SLOT_CAMERA);
     let base = base.map_or(Vec3::ZERO, |t| t.pos_vec3() * scale);
     let raise = mob.raise();
     let fit = |v: Vec3| {
@@ -446,6 +447,50 @@ mod tests {
         let back = (POSITION - INTEREST).normalize() * POSITION.length() * 0.2;
         let tall = (POSITION * at(1.2) + back, INTEREST * at(1.2) + back);
         close(fit(&fighter("PIC", None, 1.2, 12)), tall);
+    }
+
+    #[test]
+    fn recordings_go_along_with_a_clip_that_lifts_the_body() {
+        use toki_formats::ean::EanNode;
+        use toki_formats::esk::{Bone, BoneTransform, Esk};
+        let bone = |name: &str, parent| Bone {
+            name: name.to_owned(),
+            parent,
+            child: None,
+            sibling: None,
+            relative: BoneTransform::default(),
+            inv_bind: None,
+        };
+        let bones = vec![bone("b_C_Base", None), bone("g_x_CAM", Some(0))];
+        let rig = crate::pose::Rig::from_esk(&Esk {
+            bones,
+            ..Esk::default()
+        });
+        let lift = EanNode {
+            position: Some(KeyframeTrack {
+                frames: vec![0],
+                values: vec![[0.0, 6.0, 0.0, 1.0]],
+            }),
+            ..EanNode::default()
+        };
+        let clip = crate::mob_action::ClipMotion {
+            frame_count: 30,
+            bones: vec![(rig.bone("b_C_Base").unwrap(), Arc::new(lift))],
+            ..Default::default()
+        };
+        let mut f = fighter("KLL", None, 0.7, 0);
+        let mut bac = f.mob_action.bac().as_ref().clone();
+        bac.rig = Some(rig);
+        bac.cmn_anims = Some(crate::mob_action::AnimBank {
+            clips: vec![Some(clip); 64],
+        });
+        f.set_bac(Arc::new(bac));
+        assert!(f.mob_action.start_action(20));
+        // A metre above the body of Goku's size, and 0.7 m above this one.
+        let at = |y: f32| Vec3::new(0.0, y, -3.0);
+        let (position, interest) = fitted(&f, 24, at(7.0), at(6.0));
+        let raise = f.raise();
+        close((position, interest), (at(6.7 - raise), at(6.0 - raise)));
     }
 
     #[test]

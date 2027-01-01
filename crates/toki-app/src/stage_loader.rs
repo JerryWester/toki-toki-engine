@@ -92,6 +92,7 @@ use toki_render::quest_result::QuestResultArt;
 use toki_render::scouter::{self, ScouterArt};
 use toki_render::select::SelectArt;
 use toki_render::skill_palette::SkillPaletteArt;
+use toki_render::split::SplitLineArt;
 use toki_render::training_hud::TrainingHudArt;
 use toki_render::vfx::VfxPackageAsset;
 use toki_render::vfx::battle::STAGE_OBJECT_BANK;
@@ -183,6 +184,7 @@ pub struct BattleBundle {
     pub training_hud_art: Option<TrainingHudArt>,
     pub demo_text_art: Option<DemoTextArt>,
     pub dual_hud_art: Option<DualHudArt>,
+    pub split_line_art: Option<SplitLineArt>,
     /// What is said in the quest.
     pub talk_art: Option<TalkArt>,
     pub quest_result_art: Option<QuestResultArt>,
@@ -827,6 +829,15 @@ fn dual_hud_art(cpk: &Archive) -> Option<DualHudArt> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn split_line_art(cpk: &Archive) -> Option<SplitLineArt> {
+    let [ems, emb] =
+        SplitLineArt::PATHS.map(|p| cpk.read(p).inspect_err(|e| log::warn!("{p}: {e}")).ok());
+    SplitLineArt::parse([&ems?, &emb?])
+        .inspect_err(|e| log::warn!("split pictures have no line: {e}"))
+        .ok()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn menu_art(cpk: &Archive) -> Option<MenuArt> {
     let mut files = Vec::new();
     for path in MenuArt::PATHS {
@@ -1302,6 +1313,7 @@ pub fn load_battle_from_cpk(
         let training_hud_art = scope.spawn(|| ui_cpk.and_then(training_hud_art));
         let demo_text_art = scope.spawn(|| ui_cpk.and_then(demo_text_art));
         let dual_hud_art = scope.spawn(|| ui_cpk.and_then(dual_hud_art));
+        let split_line_art = scope.spawn(|| ui_cpk.and_then(split_line_art));
         let cut_in_art = scope.spawn(|| ui_cpk.and_then(cut_in_art));
         let menu_art = scope.spawn(|| ui_cpk.and_then(menu_art));
         let skill_palette_art = scope.spawn(|| ui_cpk.and_then(skill_palette_art));
@@ -1438,6 +1450,7 @@ pub fn load_battle_from_cpk(
             training_hud_art: joined(training_hud_art),
             demo_text_art: joined(demo_text_art),
             dual_hud_art: joined(dual_hud_art),
+            split_line_art: joined(split_line_art),
             talk_art,
             quest_result_art,
             menu_art: joined(menu_art),
@@ -2099,6 +2112,7 @@ pub async fn load_battle_from_web_file(
         training_hud_art: None,
         demo_text_art: None,
         dual_hud_art: None,
+        split_line_art: None,
         talk_art: None,
         quest_result_art: None,
         menu_art: None,

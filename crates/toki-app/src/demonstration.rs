@@ -174,6 +174,7 @@ impl DemonstrationLoader {
             training_hud_art: None,
             demo_text_art: None,
             dual_hud_art: None,
+            split_line_art: None,
             talk_art: None,
             quest_result_art: None,
             cut_in_art: None,

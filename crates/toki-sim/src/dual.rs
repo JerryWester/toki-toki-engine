@@ -1369,9 +1369,15 @@ mod tests {
         let hurts = functions(&[(3, 0x02, -50.0)]);
         let mut entries: Vec<_> = (0..23).map(|i| entry(i, Vec::new())).collect();
         entries[0].types = vec![clip(20), window.clone()];
-        entries[1].types = vec![clip(40)];
+        let split = BacTypeItems::Function(vec![BacFunction {
+            hdr: hdr(5, 20),
+            func_type: crate::mob_action::functions::SPLIT,
+            unk0a: 0,
+            params: [4.0, 0.5, 0.0, 0.0, 0.25],
+        }]);
+        entries[1].types = vec![clip(40), split.clone()];
         entries[10].types = vec![clip(20), window];
-        entries[11].types = vec![clip(40)];
+        entries[11].types = vec![clip(40), split];
         entries[20].types = vec![clip(200)];
         entries[21].types = vec![
             clip(40),
@@ -1701,6 +1707,35 @@ mod tests {
             assert_eq!(f.dual, DualPart::default());
             assert!(f.chara_collision && !f.mob_action.is_borrowing_bac());
         }
+    }
+
+    #[test]
+    fn the_attack_splits_the_picture_of_the_two() {
+        use crate::{CameraOptions, CameraStick, CameraSystem};
+        let mut w = joined();
+        let watch = |player| {
+            let mut camera = CameraSystem::new(CameraOptions::default());
+            camera.reset(&w.seen_by(player));
+            camera
+        };
+        let mut cameras = [0, 1, 2].map(watch);
+        let mut frames = [0; 3];
+        while !w.duals.is_empty() {
+            w.step(&[NEUTRAL; 3]);
+            for (i, camera) in cameras.iter_mut().enumerate() {
+                camera.update(&w.seen_by(i), &CameraStick::default());
+                let Some((split, [left, right])) = camera.split(&w, i) else {
+                    continue;
+                };
+                // Whoever began it is on the left of both.
+                assert_eq!((left.0, right.0, split.angle), (0, 1, 4.0));
+                assert_eq!(split.elapsed, frames[i]);
+                frames[i] += 1;
+                assert!(left.1.position.distance(right.1.position) > 0.5);
+            }
+        }
+        // The action of the target does not split its picture.
+        assert_eq!(frames, [20, 20, 0]);
     }
 
     #[test]

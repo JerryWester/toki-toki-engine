@@ -291,12 +291,26 @@ pub mod functions {
     pub const LIFT_ROCKS_AS: u16 = 0x4b;
     /// Hides the other fighters while the recorded camera runs.
     pub const ALONE: u16 = 0x28;
+    /// Splits the picture in a DUAL ultimate.
+    pub const SPLIT: u16 = 0x39;
     /// Dodges basic attacks for some stamina.
     pub const DODGE: u16 = 0x43;
     /// The same with little health left.
     pub const DODGE_LOW_HEALTH: u16 = 0x5f;
     /// The same in one kind of form.
     pub const DODGE_IN_FORM: u16 = 0x65;
+}
+
+/// How an action splits the picture between the two in a DUAL ultimate
+/// (`CameraManager::Divide`, 0x1400b9a90).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PictureSplit {
+    /// How far the line leans to the right, in degrees on a square screen.
+    pub angle: f32,
+    /// How far each of the two cameras is moved to the right and up.
+    pub offsets: [[f32; 2]; 2],
+    /// Frames since it began.
+    pub elapsed: i32,
 }
 
 /// How rocks come loose around a fighter.
@@ -2155,6 +2169,17 @@ impl MobAction {
         self.runs_function(functions::ALONE)
     }
 
+    /// How the action splits the picture now. Of several at once, the first counts.
+    pub fn splits_picture(&self) -> Option<PictureSplit> {
+        let split = self.running_functions(functions::SPLIT).next()?;
+        let [angle, x, y, x2, y2] = split.params;
+        Some(PictureSplit {
+            angle,
+            offsets: [[x, y], [x2, y2]],
+            elapsed: (self.raw_frame() >> 16) - i32::from(split.hdr.start_time),
+        })
+    }
+
     /// The rocks that the action has come loose around the fighter, and lifts.
     pub fn lifts_rocks(&self) -> Option<LooseRocks> {
         // The game asks for a flag of the fighter (`Mob +0xb0 & 0x10`) if this parameter is 1.
@@ -2654,6 +2679,19 @@ impl MobAction {
             t.rotation = (turn * t.rot_quat()).to_array();
         }
         t
+    }
+
+    /// Where the playing clip has the bone in body slot `slot`, with the way the
+    /// fighter itself goes along (`Skeleton::GetNodeGlobalTransform`).
+    pub(crate) fn slot_in_clip(&self, slot: u16) -> Option<BoneTransform> {
+        let rig = self.bac.rig.as_ref()?;
+        let bone = rig.slot(slot)?;
+        let (clip, frame, _) = self.playing_clip()?;
+        Some(if self.borrowed_bac.is_some() {
+            rig.global_by_name(bone, &clip.bones, frame, 0, self.chest_bend)
+        } else {
+            rig.global(bone, &clip.bones, frame, 0, self.chest_bend)
+        })
     }
 
     fn slot_pose(&self, slot: u16, bend: Quat) -> Option<BoneTransform> {
