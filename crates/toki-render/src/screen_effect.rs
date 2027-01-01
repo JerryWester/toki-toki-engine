@@ -2,15 +2,16 @@
 //! begins. Of their tracks these are drawn: the fills, one color over the stage behind fighters and
 //! effects (the task "BG Fill" in `GameRenderPassTasks.cpp` of `dbxv2_slop_decomp`), the color
 //! filters, fades and flashes of the whole picture (see `post.rs`), its blurs (see
-//! `radial_blur.rs`), the rings and waves that bend it (see `distortion.rs`), and the outlines of
-//! fighters (see `chara_edge.rs`).
+//! `radial_blur.rs`), the rings and waves that bend it (see `distortion.rs`), its heat haze (see
+//! `heat_haze.rs`), and the outlines of fighters (see `chara_edge.rs`).
 
 use std::collections::HashMap;
+use std::f32::consts::TAU;
 
 use glam::Vec3;
 use toki_formats::bpe::{
     BlurTrack, BpeFile, EdgeKey, EdgeTrack, ExposureKey, FadeKey, FillKey, FillTrack, FilterKey,
-    ScreenEffect, ShapeKind, ShapeTrack, Track,
+    HazeTrack, ScreenEffect, ShapeKind, ShapeTrack, Track,
 };
 use toki_formats::spm::SpmColorCorrection;
 use wgpu::util::DeviceExt;
@@ -61,6 +62,43 @@ pub struct Shape {
     pub params: [f32; 5],
 }
 
+/// A square of heat haze, see [`crate::heat_haze`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Haze {
+    /// In the world, and how far it is moved from there towards the camera.
+    pub center: Vec3,
+    pub depth: f32,
+    pub radius: f32,
+    /// See [`toki_formats::bpe::HazeKey`].
+    pub corners: [f32; 4],
+    pub noise_scale: [f32; 2],
+    pub noise_offset: [f32; 2],
+}
+
+/// One patch of heat haze on its way (`Emitter::Particle`).
+struct HazePatch {
+    /// Where it started, from the place of the effect.
+    start: Vec3,
+    /// Upwards, in metres per second.
+    speed: f32,
+    /// In frames.
+    age: f32,
+}
+
+/// Numbers from 0 to 1 in no visible order.
+#[derive(Default)]
+struct Random(u32);
+
+impl Random {
+    fn share(&mut self) -> f32 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9);
+        let mut bits = self.0;
+        bits = (bits ^ (bits >> 16)).wrapping_mul(0x85EB_CA6B);
+        bits = (bits ^ (bits >> 13)).wrapping_mul(0xC2B2_AE35);
+        ((bits ^ (bits >> 16)) >> 8) as f32 / (1 << 24) as f32
+    }
+}
+
 /// Where on its fighter an effect plays (`Pe::ActorParam`).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Anchor {
@@ -102,9 +140,57 @@ struct Actor {
     is_aura: bool,
     /// How long its ring or wave has been there.
     shape_time: Option<f32>,
+    haze: Vec<HazePatch>,
+    /// How many frames of the effect have sent out their patches of haze.
+    haze_frames: u16,
 }
 
 impl Actor {
+    /// `Pe::Player::UpdateEmitter` and `Emitter::Update`. The game sends out patches whenever it
+    /// updates; here it is once for every frame of the effect, whatever the frame rate.
+    fn update_haze(&mut self, haze: &HazeTrack, step: f32, random: &mut Random) {
+        self.haze.retain_mut(|patch| {
+            patch.age += step;
+            patch.age <= f32::from(haze.life)
+        });
+        let frames = self.time as u16 + 1;
+        if frames < self.haze_frames {
+            // The loop began again.
+            self.haze_frames = 0;
+        }
+        let track = &haze.track;
+        let first = self.haze_frames.max(track.start);
+        for _ in first..frames.min(track.end) {
+            for _ in 0..haze.rate {
+                let height = haze.height + haze.height_range * random.share();
+                let speed = haze.speed + haze.speed_range * random.share();
+                let (sin, cos) = (random.share() * TAU).sin_cos();
+                self.haze.push(HazePatch {
+                    start: Vec3::new(cos * haze.radius, height, sin * haze.radius),
+                    speed,
+                    age: 0.0,
+                });
+            }
+        }
+        self.haze_frames = frames;
+    }
+
+    /// `Emitter::Draw` and `Emitter::Interpolate`.
+    fn haze<'a>(&'a self, haze: &'a HazeTrack) -> impl Iterator<Item = Haze> + 'a {
+        self.haze.iter().filter_map(|patch| {
+            let (a, b, rate) = keys_around(&haze.track.keys, patch.age as u16, |k| k.frame)?;
+            let [radius] = mix_all([a.radius], [b.radius], rate);
+            Some(Haze {
+                center: self.place + patch.start + Vec3::Y * (patch.speed * patch.age / 60.0),
+                depth: haze.depth,
+                radius,
+                corners: mix_all(a.corners, b.corners, rate),
+                noise_scale: mix_all(a.noise_scale, b.noise_scale, rate),
+                noise_offset: mix_all(a.noise_offset, b.noise_offset, rate),
+            })
+        })
+    }
+
     /// `Pe::Player::UpdateShape` and `Shape::Update`. A shape that is over begins again while
     /// its track is on.
     fn update_shape(&mut self, shape: &ShapeTrack, step: f32) {
@@ -273,6 +359,7 @@ pub struct ScreenEffects {
     exposure: Option<Exposure>,
     /// By fighter.
     edges: HashMap<u32, Edge>,
+    random: Random,
 }
 
 impl ScreenEffects {
@@ -320,6 +407,7 @@ impl ScreenEffects {
                 || e.edge.is_some()
                 || e.exposure.is_some()
                 || e.shape.is_some()
+                || e.haze.is_some()
         };
         let Some(is_loop) = (self.effect(id)).filter(is_drawn).map(|e| e.is_loop) else {
             return;
@@ -337,6 +425,8 @@ impl ScreenEffects {
             is_aura,
             // At once, even if the track is not on yet (`Pe::Player::Start`).
             shape_time: Some(0.0),
+            haze: Vec::new(),
+            haze_frames: 0,
         });
     }
 
@@ -357,6 +447,7 @@ impl ScreenEffects {
         let effect = |actor: &Actor| file.effect(actor.effect);
         let mut has_ended = false;
         let edges = &mut self.edges;
+        let random = &mut self.random;
         self.actors.retain_mut(|actor| {
             let owner = owners.get(&actor.owner);
             let is_new = std::mem::take(&mut actor.is_new);
@@ -375,6 +466,9 @@ impl ScreenEffects {
             }
             if let Some(shape) = effect(actor).and_then(|e| e.shape.as_ref()) {
                 actor.update_shape(shape, step);
+            }
+            if let Some(haze) = effect(actor).and_then(|e| e.haze.as_ref()) {
+                actor.update_haze(haze, step, random);
             }
             let plays = actor.time <= length;
             if !plays {
@@ -440,6 +534,14 @@ impl ScreenEffects {
         self.actors.iter().filter_map(|actor| {
             let track = self.effect(actor.effect)?.shape.as_ref()?;
             actor.shape(track)
+        })
+    }
+
+    /// The patches of heat haze in the scene.
+    pub fn haze(&self) -> impl Iterator<Item = Haze> {
+        self.actors.iter().flat_map(|actor| {
+            let track = self.effect(actor.effect).and_then(|e| e.haze.as_ref());
+            track.into_iter().flat_map(|track| actor.haze(track))
         })
     }
 
@@ -561,7 +663,7 @@ impl ScreenFillPass {
 
 #[cfg(test)]
 mod tests {
-    use toki_formats::bpe::{BlurKey, ShapeKey};
+    use toki_formats::bpe::{BlurKey, HazeKey, ShapeKey};
 
     use super::*;
 
@@ -591,6 +693,8 @@ mod tests {
             is_stopping,
             is_aura: false,
             shape_time: Some(0.0),
+            haze: Vec::new(),
+            haze_frames: 0,
         }
     }
 
@@ -725,6 +829,53 @@ mod tests {
         assert_eq!(once[9..], [Some(2.0), None, None]);
         let again = radii(&shape(12, 5));
         assert_eq!(again[4..7], [Some(1.5), None, Some(1.1)]);
+    }
+
+    #[test]
+    fn haze_rises_fades_and_ends_with_its_patches() {
+        let key = |frame, strength| HazeKey {
+            frame,
+            radius: 1.0,
+            corners: [0.0, 0.0, 0.0, strength],
+            noise_scale: [0.3; 2],
+            noise_offset: [0.0; 2],
+        };
+        let haze = HazeTrack {
+            life: 60,
+            rate: 2,
+            radius: 1.5,
+            height: 0.5,
+            height_range: 0.5,
+            speed: 0.6,
+            speed_range: 0.0,
+            depth: 0.0,
+            track: Track {
+                start: 0,
+                end: 3,
+                keys: vec![key(0, 0.0), key(20, 0.2), key(60, 0.0)],
+            },
+        };
+        // A slow picture sends out as many as a quick one.
+        for step in [0.5, 1.0, 4.0] {
+            let mut actor = actor(0.0, false, false);
+            let mut random = Random::default();
+            let mut at = |time: f32| {
+                while actor.time < time {
+                    actor.time += step;
+                    actor.update_haze(&haze, step, &mut random);
+                }
+                actor.haze(&haze).collect::<Vec<_>>()
+            };
+            let patches = at(8.0);
+            assert_eq!(patches.len(), 6);
+            for patch in patches {
+                let Vec3 { x, y, z } = patch.center;
+                assert!((x.hypot(z) - 1.5).abs() < 1e-5);
+                assert!((0.5..1.1).contains(&y), "{y}");
+                assert!((0.04..=0.08).contains(&patch.corners[3]));
+            }
+            assert_eq!(at(68.0), []);
+        }
     }
 
     #[test]
