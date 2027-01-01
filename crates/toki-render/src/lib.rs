@@ -1153,10 +1153,6 @@ impl Renderer {
         }
 
         if let Some(stage) = &mut self.stage {
-            self.post.set_color_correction(
-                &self.queue,
-                post::color_correction(&lighting.color_correction),
-            );
             let view_matrix = camera.view();
             let projection = glam::camera::lh::proj::directx::perspective(
                 camera.fov_y_radians,
@@ -1268,6 +1264,13 @@ impl Renderer {
             self.vfx_observer.viewer = world.fighters.get(player).map(|f| f.id);
             self.vfx_observer
                 .observe_and_update(world, &vfx_owners, &vfx_camera, &mut self.vfx);
+            self.post.set_color_correction(
+                &self.queue,
+                post::color_correction_with(
+                    &lighting.color_correction,
+                    self.vfx_observer.screen.filter(),
+                ),
+            );
 
             let dyn_lights: Vec<DynamicPointLight> = self
                 .vfx

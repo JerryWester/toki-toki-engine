@@ -1,7 +1,8 @@
 //! `#BPE` (`data/pe/cmn.bpe`): the screen effects that moves start, such as the darkening of an
-//! awoken skill. An effect has tracks of several types. Only the fills and the outlines of
-//! fighters are read (`Pe::Track`, `TYPE_FILL` and `TYPE_EDGE`); their layout is that of
-//! `Game/Pe/EffectData.h` and `Player.cpp` in `dbxv2_slop_decomp`.
+//! awoken skill. An effect has tracks of several types. Only the fills, the color filters and the
+//! outlines of fighters are read (`Pe::Track`, `TYPE_FILL`, `TYPE_COLOR_FILTER`,
+//! `TYPE_COLOR_FILTER40` and `TYPE_EDGE`); their layout is that of `Game/Pe/EffectData.h` and
+//! `Player.cpp` in `dbxv2_slop_decomp`.
 
 use crate::Result;
 use crate::bin_util::*;
@@ -9,6 +10,10 @@ use crate::bin_util::*;
 const MAGIC: [u8; 4] = *b"#BPE";
 
 const TRACK_SIZE: usize = 0x30;
+const TRACK_FILTER: u16 = 2;
+const FILTER_KEY_SIZE: usize = 0x34;
+const TRACK_FADE: u16 = 3;
+const FADE_KEY_SIZE: usize = 0x18;
 const TRACK_FILL: u16 = 8;
 const FILL_KEY_SIZE: usize = 0x1C;
 const TRACK_EDGE: u16 = 9;
@@ -32,6 +37,36 @@ pub struct FillTrack {
     pub end: u16,
     /// The last key is for the end of a loop.
     pub keys: Vec<FillKey>,
+}
+
+/// How the colors of the whole picture change (`ColorFilterKey`), in the order of the steps. The
+/// game also turns the hue first (+8). Its file does so in three effects only, by one degree or
+/// where no color is left, so that is not read, and neither is the switch at +4, which is off.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FilterKey {
+    pub frame: u16,
+    /// 0 is grey, 1 leaves colors alone.
+    pub saturation: f32,
+    pub scale: [f32; 3],
+    /// Around mid grey (0.5).
+    pub contrast: [f32; 3],
+    pub offset: [f32; 3],
+}
+
+/// The color that the whole picture fades to (`ColorFilter40Key`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FadeKey {
+    pub frame: u16,
+    /// RGB, and how far to go towards it.
+    pub color: [f32; 4],
+}
+
+/// What a track does from `start` until before `end`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Track<Key> {
+    pub start: u16,
+    pub end: u16,
+    pub keys: Vec<Key>,
 }
 
 /// The glow around a fighter at one time (`EdgeKey`).
@@ -59,6 +94,8 @@ pub struct ScreenEffect {
     /// In frames.
     pub length: i16,
     pub fill: Option<FillTrack>,
+    pub filter: Option<Track<FilterKey>>,
+    pub fade: Option<Track<FadeKey>>,
     pub edge: Option<EdgeTrack>,
 }
 
@@ -89,12 +126,19 @@ impl BpeFile {
 fn parse_effect(d: &[u8], at: usize) -> Result<ScreenEffect> {
     let tracks = at + u32_at(d, at + 0x0C)? as usize;
     let (mut fill, mut edge) = (None, None);
+    let (mut filter, mut fade) = (None, None);
     for i in 0..usize::from(u16_at(d, at + 0x0A)?) {
         let track = tracks + i * TRACK_SIZE;
         // The game takes the first track of each type.
         match u16_at(d, track)? {
             TRACK_FILL if fill.is_none() => fill = Some(parse_fill(d, track)?),
             TRACK_EDGE if edge.is_none() => edge = Some(parse_edge(d, track)?),
+            TRACK_FILTER if filter.is_none() => {
+                filter = Some(parse_track(d, track, FILTER_KEY_SIZE, parse_filter_key)?);
+            }
+            TRACK_FADE if fade.is_none() => {
+                fade = Some(parse_track(d, track, FADE_KEY_SIZE, parse_fade_key)?);
+            }
             _ => {}
         }
     }
@@ -102,7 +146,42 @@ fn parse_effect(d: &[u8], at: usize) -> Result<ScreenEffect> {
         is_loop: u32_at(d, at)? & FLAG_LOOP != 0,
         length: i16_at(d, at + 4)?,
         fill,
+        filter,
+        fade,
         edge,
+    })
+}
+
+fn parse_track<Key>(
+    d: &[u8],
+    at: usize,
+    key_size: usize,
+    parse_key: impl Fn(&[u8], usize) -> Result<Key>,
+) -> Result<Track<Key>> {
+    let keys = at + u32_at(d, at + 0x2C)? as usize;
+    Ok(Track {
+        start: u16_at(d, at + 4)?,
+        end: u16_at(d, at + 6)?,
+        keys: (0..usize::from(u16_at(d, at + 0x2A)?))
+            .map(|i| parse_key(d, keys + i * key_size))
+            .collect::<Result<_>>()?,
+    })
+}
+
+fn parse_filter_key(d: &[u8], key: usize) -> Result<FilterKey> {
+    Ok(FilterKey {
+        frame: u16_at(d, key)?,
+        saturation: f32_at(d, key + 0x0C)?,
+        contrast: f32s_at(d, key + 0x10)?,
+        offset: f32s_at(d, key + 0x1C)?,
+        scale: f32s_at(d, key + 0x28)?,
+    })
+}
+
+fn parse_fade_key(d: &[u8], key: usize) -> Result<FadeKey> {
+    Ok(FadeKey {
+        frame: u16_at(d, key)?,
+        color: f32s_at(d, key + 8)?,
     })
 }
 
@@ -184,6 +263,64 @@ mod tests {
             color: [0.0, 0.0, 0.0, 0.5],
         };
         assert_eq!(fill.keys, [key]);
+    }
+
+    #[test]
+    fn reads_the_color_filter_and_the_fade() {
+        let mut d = vec![0u8; 0x2C + 2 * TRACK_SIZE + FILTER_KEY_SIZE + FADE_KEY_SIZE];
+        let mut put = |at: usize, bytes: &[u8]| d[at..at + bytes.len()].copy_from_slice(bytes);
+        put(0, &MAGIC);
+        put(0x12, &1u16.to_le_bytes());
+        put(0x14, &0x18u32.to_le_bytes());
+        put(0x18, &0x1Cu32.to_le_bytes());
+        put(0x1C + 0x0A, &2u16.to_le_bytes());
+        put(0x1C + 0x0C, &0x10u32.to_le_bytes());
+        let filter = 0x2C;
+        let fade = filter + TRACK_SIZE;
+        for (track, kind, keys) in [
+            (filter, TRACK_FILTER, 2 * TRACK_SIZE),
+            (fade, TRACK_FADE, TRACK_SIZE + FILTER_KEY_SIZE),
+        ] {
+            put(track, &kind.to_le_bytes());
+            put(track + 4, &90u16.to_le_bytes());
+            put(track + 6, &250u16.to_le_bytes());
+            put(track + 0x2A, &1u16.to_le_bytes());
+            put(track + 0x2C, &(keys as u32).to_le_bytes());
+        }
+        let key = fade + TRACK_SIZE;
+        put(key, &141u16.to_le_bytes());
+        for i in 0..11 {
+            put(key + 8 + i * 4, &(i as f32).to_le_bytes());
+        }
+        let key = key + FILTER_KEY_SIZE;
+        put(key, &7u16.to_le_bytes());
+        for i in 0..4 {
+            put(key + 8 + i * 4, &(i as f32).to_le_bytes());
+        }
+
+        let file = BpeFile::parse(&d).unwrap();
+        let effect = file.effect(0).unwrap();
+        let filter = Track {
+            start: 90,
+            end: 250,
+            keys: vec![FilterKey {
+                frame: 141,
+                saturation: 1.0,
+                contrast: [2.0, 3.0, 4.0],
+                offset: [5.0, 6.0, 7.0],
+                scale: [8.0, 9.0, 10.0],
+            }],
+        };
+        assert_eq!(effect.filter, Some(filter));
+        let fade = Track {
+            start: 90,
+            end: 250,
+            keys: vec![FadeKey {
+                frame: 7,
+                color: [0.0, 1.0, 2.0, 3.0],
+            }],
+        };
+        assert_eq!(effect.fade, Some(fade));
     }
 
     #[test]
