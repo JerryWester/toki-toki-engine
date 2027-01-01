@@ -18,6 +18,7 @@ pub mod frame_data;
 pub mod game_shader;
 pub mod gauge;
 pub mod grip_pictures;
+pub mod heat_haze;
 pub mod hud;
 pub mod hud_edge;
 pub mod hud_font;
@@ -84,6 +85,7 @@ use crate::demo_text::DemoTextArt;
 use crate::distortion::DistortionPass;
 use crate::game_shader::GameShaderCache;
 use crate::gauge::{GaugeArt, Gauges};
+use crate::heat_haze::HeatHazePass;
 use crate::hud::HudPass;
 use crate::hud_edge::HudEdgePass;
 use crate::lighting::{DynamicPointLight, Fog, SceneLighting, assign_light_chara};
@@ -162,6 +164,7 @@ pub struct Renderer {
     chara_edge: CharaEdgePass,
     screen_fill: ScreenFillPass,
     distortion: DistortionPass,
+    heat_haze: HeatHazePass,
     hud: HudPass,
     menu_pass: MenuPass,
     /// The character and stage select, once its art is there.
@@ -447,6 +450,7 @@ impl Renderer {
         let low_rez = LowRezPass::new(&device, width, height, &depth_only_view);
         let screen_fill = ScreenFillPass::new(&device);
         let distortion = DistortionPass::new(&device, config.format, gamma_format);
+        let heat_haze = HeatHazePass::new(&device, &queue);
         let chara_edge = CharaEdgePass::new(&device);
 
         Self {
@@ -481,6 +485,7 @@ impl Renderer {
             chara_edge,
             screen_fill,
             distortion,
+            heat_haze,
             hud,
             menu_pass,
             select: None,
@@ -1519,6 +1524,22 @@ impl Renderer {
             // After the effects and their lights (`MergeCharaSubBuffer Final`).
             if merges_at_the_end {
                 self.sub_buffer.merge(&mut encoder, color, glare, true);
+            }
+
+            let haze: Vec<_> = self.vfx_observer.screen.haze().collect();
+            if !haze.is_empty() {
+                let size = (self.config.width, self.config.height);
+                self.heat_haze.draw(
+                    &self.device,
+                    &mut encoder,
+                    heat_haze::Target {
+                        scene: color,
+                        depth: &self.depth_only_view,
+                        size,
+                    },
+                    &vfx_camera,
+                    &haze,
+                );
             }
 
             let shapes: Vec<_> = self.vfx_observer.screen.shapes().collect();

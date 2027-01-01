@@ -1,8 +1,7 @@
 //! `#BPE` (`data/pe/cmn.bpe`): the screen effects that moves start, such as the darkening of an
-//! awoken skill. An effect has tracks of several types. Not read are the particles, the feedback
-//! and the gradients (`Pe::Track`, `TYPE_EMITTER`, `TYPE_FEEDBACK` and `TYPE_GRADIENT`) and type 7.
-//! The layout of the others is that of `Game/Pe/EffectData.h` and `Player.cpp` in
-//! `dbxv2_slop_decomp`.
+//! awoken skill. An effect has tracks of several types. Not read are the feedback and the gradients
+//! (`Pe::Track`, `TYPE_FEEDBACK` and `TYPE_GRADIENT`) and type 7. The layout of the others is that
+//! of `Game/Pe/EffectData.h` and `Player.cpp` in `dbxv2_slop_decomp`.
 
 use crate::Result;
 use crate::bin_util::*;
@@ -18,6 +17,8 @@ const TRACK_FILTER: u16 = 2;
 const FILTER_KEY_SIZE: usize = 0x34;
 const TRACK_FADE: u16 = 3;
 const FADE_KEY_SIZE: usize = 0x18;
+const TRACK_HAZE: u16 = 5;
+const HAZE_KEY_SIZE: usize = 0x30;
 const TRACK_SHAPE: u16 = 6;
 const SHAPE_KEY_SIZE: usize = 0x30;
 const TRACK_FILL: u16 = 8;
@@ -125,6 +126,41 @@ pub struct ShapeTrack {
     pub track: Track<ShapeKey>,
 }
 
+/// A patch of heat haze at one time (`KeyFrame`), with `frame` counted from its own start. The
+/// file also moves the noise along a third axis, which is always 0, and hides patches behind the
+/// near limit of the camera (the last number), which the game leaves at 0. Both are not read.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HazeKey {
+    pub frame: u16,
+    /// Half the width of the square, in metres.
+    pub radius: f32,
+    /// How far the corners bend the picture: top left, top right, bottom left, bottom right. In
+    /// the file this looks like a color whose alpha is the strength, but it is not used as one.
+    pub corners: [f32; 4],
+    /// How much of the noise picture the square covers, and from where.
+    pub noise_scale: [f32; 2],
+    pub noise_offset: [f32; 2],
+}
+
+/// Sends out patches of heat haze that rise (`EmitterData`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct HazeTrack {
+    /// How many frames a patch lasts.
+    pub life: i16,
+    /// New patches in every frame of the track.
+    pub rate: u16,
+    /// They start on a circle around the effect's place, somewhere in a range of heights.
+    pub radius: f32,
+    pub height: f32,
+    pub height_range: f32,
+    /// In metres per second.
+    pub speed: f32,
+    pub speed_range: f32,
+    /// How far they are moved towards the camera.
+    pub depth: f32,
+    pub track: Track<HazeKey>,
+}
+
 /// What a track does from `start` until before `end`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Track<Key> {
@@ -166,6 +202,7 @@ pub struct ScreenEffect {
     pub edge: Option<EdgeTrack>,
     pub exposure: Option<Track<ExposureKey>>,
     pub shape: Option<ShapeTrack>,
+    pub haze: Option<HazeTrack>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -196,7 +233,7 @@ fn parse_effect(d: &[u8], at: usize) -> Result<ScreenEffect> {
     let tracks = at + u32_at(d, at + 0x0C)? as usize;
     let (mut blur, mut fill, mut edge) = (None, None, None);
     let (mut filter, mut fade) = (None, None);
-    let (mut exposure, mut shape) = (None, None);
+    let (mut exposure, mut shape, mut haze) = (None, None, None);
     for i in 0..usize::from(u16_at(d, at + 0x0A)?) {
         let track = tracks + i * TRACK_SIZE;
         // The game takes the first track of each type.
@@ -224,6 +261,7 @@ fn parse_effect(d: &[u8], at: usize) -> Result<ScreenEffect> {
                 )?);
             }
             TRACK_SHAPE if shape.is_none() => shape = parse_shape(d, track)?,
+            TRACK_HAZE if haze.is_none() => haze = Some(parse_haze(d, track)?),
             _ => {}
         }
     }
@@ -239,6 +277,7 @@ fn parse_effect(d: &[u8], at: usize) -> Result<ScreenEffect> {
         edge,
         exposure,
         shape,
+        haze,
     })
 }
 
@@ -296,6 +335,31 @@ fn parse_shape_key(d: &[u8], key: usize) -> Result<ShapeKey> {
         radius: f32_at(d, key + 4)?,
         color: f32s_at(d, key + 8)?,
         params: f32s_at(d, key + 0x18)?,
+    })
+}
+
+fn parse_haze(d: &[u8], at: usize) -> Result<HazeTrack> {
+    let [height, height_range, speed, speed_range, radius, depth] = f32s_at(d, at + 0x0C)?;
+    Ok(HazeTrack {
+        life: i16_at(d, at + 8)?,
+        rate: u16_at(d, at + 0x0A)?,
+        radius,
+        height,
+        height_range,
+        speed,
+        speed_range,
+        depth,
+        track: parse_track(d, at, HAZE_KEY_SIZE, parse_haze_key)?,
+    })
+}
+
+fn parse_haze_key(d: &[u8], key: usize) -> Result<HazeKey> {
+    Ok(HazeKey {
+        frame: u16_at(d, key)?,
+        radius: f32_at(d, key + 4)?,
+        corners: f32s_at(d, key + 8)?,
+        noise_scale: f32s_at(d, key + 0x18)?,
+        noise_offset: f32s_at(d, key + 0x20)?,
     })
 }
 
