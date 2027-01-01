@@ -27,6 +27,8 @@ use toki_formats::result::{RESULT_PATH, TEXT_PATH};
 #[cfg(not(target_arch = "wasm32"))]
 use toki_formats::skill::{CustomSkillFile, OtherSkills, SLOT_COUNT};
 use toki_formats::stage::StageAsset;
+#[cfg(not(target_arch = "wasm32"))]
+use toki_net::RoomSettings;
 use toki_render::quest_result::{Bonus, QuestResultView};
 use toki_sim::quest::{Outcome, PlannedCast, QuestPlan};
 use toki_sim::{AiChoice, BattleWorld, SpawnTransform, Team};
@@ -51,7 +53,7 @@ const FIRST_EXTRA_ID: i32 = 1 << 24;
 const ROW_DISTANCE: f32 = 2.0;
 
 /// What the players can set about a quest. The game has neither.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct QuestOptions {
     /// The enemies are at the level of the players, with a computer player to
     /// match, and not at the level that the quest gives them.
@@ -60,12 +62,14 @@ pub struct QuestOptions {
     pub is_uninterrupted: bool,
 }
 
-impl QuestOptions {
-    /// There is no page for them yet offline.
-    pub const OFFLINE: Self = Self {
-        is_level_synced: true,
-        is_uninterrupted: false,
-    };
+#[cfg(not(target_arch = "wasm32"))]
+impl From<&RoomSettings> for QuestOptions {
+    fn from(settings: &RoomSettings) -> Self {
+        Self {
+            is_level_synced: settings.is_level_synced,
+            is_uninterrupted: settings.is_uninterrupted,
+        }
+    }
 }
 
 /// A quest to load, by a name such as `TMQ_0101`.

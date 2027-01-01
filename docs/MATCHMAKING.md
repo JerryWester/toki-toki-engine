@@ -100,8 +100,8 @@ battles, with these differences:
 - **Enemy Level Sync**: Off, as at first, leaves the enemies at the levels that the
   quest gives them, with their own computer players. On raises them to the players' level.
 
-The last two are only in rooms for now. Offline, the scenes play and the enemies are
-at the players' level. Jerry would like both to be chosen after the quest later on.
+Offline, a page with the last two comes after the choice of the quest, with the same
+settings at first. "Start Quest" is selected there, so confirming twice starts the quest.
 The window of a room and the list say when one of them is on.
 
 **The two kinds never mix.** A search says whether it is for battles or for quests

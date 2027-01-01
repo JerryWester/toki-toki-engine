@@ -80,7 +80,7 @@ use pause::{Choice, HeldBack, Offer, PadResult, PadWatch, PauseMenu, Press};
 #[cfg(not(target_arch = "wasm32"))]
 use preview::{Preview, PreviewThread};
 #[cfg(not(target_arch = "wasm32"))]
-use quest::{ChosenQuest, QuestOptions};
+use quest::ChosenQuest;
 #[cfg(not(target_arch = "wasm32"))]
 use quest_list::BestRanks;
 #[cfg(not(target_arch = "wasm32"))]
@@ -1058,13 +1058,7 @@ impl App {
                 self.is_training = choice == modes::Choice::Training;
                 (self.teams, self.stages.quest) = match choice {
                     modes::Choice::Battle(teams) => (teams, None),
-                    modes::Choice::Quest(name) => {
-                        let quest = ChosenQuest {
-                            name: name.to_owned(),
-                            options: QuestOptions::OFFLINE,
-                        };
-                        (vec![1], Some(quest))
-                    }
+                    modes::Choice::Quest(quest) => (vec![1], Some(quest)),
                     _ => (vec![1, 1], None),
                 };
                 self.is_choosing_mode = false;

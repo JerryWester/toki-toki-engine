@@ -141,10 +141,7 @@ impl RoomVisit {
         let name = self.settings.quest.and_then(quest_list::file_name)?;
         Some(ChosenQuest {
             name: name.to_owned(),
-            options: QuestOptions {
-                is_level_synced: self.settings.is_level_synced,
-                is_uninterrupted: self.settings.is_uninterrupted,
-            },
+            options: QuestOptions::from(&self.settings),
         })
     }
 

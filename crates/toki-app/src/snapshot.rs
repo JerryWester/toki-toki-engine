@@ -85,7 +85,7 @@ and the opponents that share of their health (in a quest: all enemies). The tick
 --cpu N does so too, and has the computer play the last N fighters as in an offline battle. --ko N begins with the
 fighter of that number knocked out, counted from 1.
 --from N draws nothing before that tick, so that late pictures come soon, without the effects of before.
---quest TMQ_0101 plays this quest with the fighters as its players, of which --cpu N are the computer's. TMQ_0101+own+on leaves the enemies at their own level, and out all that interrupts.";
+--quest TMQ_0101 plays this quest with the fighters as its players, of which --cpu N are the computer's. TMQ_0101+sync+on raises the enemies to the players' level, and leaves out all that interrupts.";
 
 struct Options {
     cpk: String,
@@ -735,10 +735,10 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Error> {
             "--quest" => {
                 let mut words = value.split('+');
                 let name = words.next().unwrap_or_default().to_owned();
-                let mut options = QuestOptions::OFFLINE;
+                let mut options = QuestOptions::default();
                 for word in words {
                     match word {
-                        "own" => options.is_level_synced = false,
+                        "sync" => options.is_level_synced = true,
                         "on" => options.is_uninterrupted = true,
                         _ => return Err(format!("quests have no option {word}").into()),
                     }
