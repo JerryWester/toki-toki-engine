@@ -582,6 +582,32 @@ struct Played {
     refused: Vec<String>,
 }
 
+impl Played {
+    /// Which attack is the first to miss, or the last one if none does.
+    fn fails_at(&self, end: &Branch) -> usize {
+        let missed = end.attacks.iter().position(|a| a.hits() == 0);
+        missed.unwrap_or(self.presses.len() - 1)
+    }
+
+    /// The string as a failure, with the delays that get the furthest. With those it may
+    /// be a later attack that no timing saves.
+    fn failed(&self, start: &Branch, mut furthest: Vec<u32>) -> Judged {
+        let is_further = furthest.len() > self.fails_at(&self.end);
+        furthest.resize(self.presses.len(), 0);
+        let end = is_further
+            .then(|| play(start, &self.presses, &furthest))
+            .flatten();
+        Judged {
+            verdict: "FAIL",
+            delays: match end {
+                Some(_) => furthest,
+                None => self.delays.clone(),
+            },
+            end,
+        }
+    }
+}
+
 /// Every string that goes on from `at` with one of these buttons.
 fn explore(
     at: &Branch,
@@ -634,41 +660,66 @@ fn explore(
     });
 }
 
-/// Looks for a timing with which every attack of a string hits, also where that
-/// means to delay an attack that hits either way. The presses in `kept` stay as
-/// late as they are.
-fn search(at: &Branch, presses: &[u32], kept: &[u32], tries: &mut u32) -> Option<Vec<u32>> {
-    let Some((&button, rest)) = presses.split_first() else {
-        return Some(Vec::new());
-    };
-    let (_, earliest) = at.go_on(button)?;
-    let is_first = at.attacks.is_empty();
-    let (own, kept) = match kept {
-        [own, kept @ ..] => (Some(*own), kept),
-        [] => (None, kept),
-    };
-    for delay in [0].into_iter().chain(DELAYS) {
-        if own.is_some_and(|own| own != delay) {
-            continue;
-        }
-        if *tries == 0 || is_first && delay > 0 {
-            return None;
-        }
-        *tries -= 1;
-        let next = match delay {
-            0 => at.go_on(button).map(|(next, _)| next),
-            _ => at.go_on_after(button, earliest + delay),
-        };
-        let Some(mut next) = next else { continue };
-        if !next.arrive() || !next.is_clean() {
-            continue;
-        }
-        if let Some(mut found) = search(&next, rest, kept, tries) {
-            found.insert(0, delay);
-            return Some(found);
+/// A search for a timing with which every attack of a string hits, also where
+/// that means to delay an attack that hits either way.
+struct Search<'a> {
+    presses: &'a [u32],
+    /// The first presses, which stay as late as they are.
+    kept: &'a [u32],
+    /// How many battles may still be tried.
+    tries: u32,
+    /// The delays so far, and those that got the furthest without a fault.
+    delays: Vec<u32>,
+    furthest: Vec<u32>,
+}
+
+impl<'a> Search<'a> {
+    fn new(presses: &'a [u32], kept: &'a [u32], tries: u32) -> Self {
+        Self {
+            presses,
+            kept,
+            tries,
+            delays: Vec::new(),
+            furthest: Vec::new(),
         }
     }
-    None
+
+    /// Whether the presses that are left can all hit; `delays` then has how.
+    fn run(&mut self, at: &Branch) -> bool {
+        let count = self.delays.len();
+        let Some(&button) = self.presses.get(count) else {
+            return true;
+        };
+        let Some((_, earliest)) = at.go_on(button) else {
+            return false;
+        };
+        for delay in [0].into_iter().chain(DELAYS) {
+            if self.kept.get(count).is_some_and(|own| *own != delay) {
+                continue;
+            }
+            if self.tries == 0 || count == 0 && delay > 0 {
+                return false;
+            }
+            self.tries -= 1;
+            let next = match delay {
+                0 => at.go_on(button).map(|(next, _)| next),
+                _ => at.go_on_after(button, earliest + delay),
+            };
+            let Some(mut next) = next else { continue };
+            if !next.arrive() || !next.is_clean() {
+                continue;
+            }
+            self.delays.push(delay);
+            if self.delays.len() > self.furthest.len() {
+                self.furthest.clone_from(&self.delays);
+            }
+            if self.run(&next) {
+                return true;
+            }
+            self.delays.pop();
+        }
+        false
+    }
 }
 
 /// Plays a string with presses that come so much later than the earliest ones.
@@ -854,29 +905,33 @@ fn roster(path: &Path, heights: &[u32]) -> Result<Vec<Player>, String> {
     Ok(all)
 }
 
-/// The verdict on every string, and the delays that go with it. `roll` starts
-/// over with other dice.
-fn judge(
-    played: &[Played],
-    start: &Branch,
-    roll: impl Fn(u32) -> Branch + Sync,
-) -> Vec<(&'static str, Vec<u32>)> {
+/// What came of a string.
+struct Judged {
+    verdict: &'static str,
+    delays: Vec<u32>,
+    /// How it goes with these delays, where that is not the first attempt.
+    end: Option<Branch>,
+}
+
+/// The verdict on every string. `roll` starts over with other dice.
+fn judge(played: &[Played], start: &Branch, roll: impl Fn(u32) -> Branch + Sync) -> Vec<Judged> {
     let mut judged = Vec::new();
     // Strings that fail, by the part of them up to the first miss.
     let mut failed: Vec<(&[u32], Vec<usize>)> = Vec::new();
     for (i, one) in played.iter().enumerate() {
-        let verdict = match (
-            one.end.faults().is_empty(),
-            one.delays.iter().any(|&d| d > 0),
-        ) {
+        let is_late = one.delays.iter().any(|&d| d > 0);
+        let verdict = match (one.end.faults().is_empty(), is_late) {
             (true, false) => "ok",
             (true, true) => "timing",
             _ => "FAIL",
         };
-        judged.push((verdict, one.delays.clone()));
+        judged.push(Judged {
+            verdict,
+            delays: one.delays.clone(),
+            end: None,
+        });
         if verdict == "FAIL" {
-            let missed = one.end.attacks.iter().position(|a| a.hits() == 0);
-            let beginning = &one.presses[..missed.map_or(one.presses.len(), |at| at + 1)];
+            let beginning = &one.presses[..=one.fails_at(&one.end)];
             match failed.iter_mut().find(|(b, _)| *b == beginning) {
                 Some((_, strings)) => strings.push(i),
                 None => failed.push((beginning, vec![i])),
@@ -885,17 +940,33 @@ fn judge(
     }
     let search_one = |i: usize| {
         let one = &played[i];
-        let missed = one.end.attacks.iter().position(|a| a.hits() == 0);
-        let retry = |start: &Branch, (before, mut tries): (usize, u32)| {
-            let kept = &one.delays[..missed.unwrap_or(0).saturating_sub(before)];
-            search(start, &one.presses, kept, &mut tries)
+        let fails_at = one.fails_at(&one.end);
+        let found = |verdict, delays| Judged {
+            verdict,
+            delays,
+            end: None,
         };
-        let timing = SEARCHES.iter().find_map(|&how| retry(start, how));
-        timing.map(|found| ("timing", found)).or_else(|| {
-            let mut rolls = REROLLS.iter().map(|&more| roll(more));
-            let found = rolls.find_map(|start| retry(&start, REROLL_SEARCH))?;
-            Some(("chance", found))
-        })
+        let search = |(before, tries): (usize, u32)| {
+            let kept = &one.delays[..fails_at.saturating_sub(before)];
+            Search::new(&one.presses, kept, tries)
+        };
+        let mut furthest = Vec::new();
+        for how in SEARCHES {
+            let mut search = search(how);
+            if search.run(start) {
+                return found("timing", search.delays);
+            }
+            if search.furthest.len() > furthest.len() {
+                furthest = search.furthest;
+            }
+        }
+        for more in REROLLS {
+            let mut search = search(REROLL_SEARCH);
+            if search.run(&roll(more)) {
+                return found("chance", search.delays);
+            }
+        }
+        one.failed(start, furthest)
     };
     let next = AtomicUsize::new(0);
     let found = Mutex::new(Vec::new());
@@ -905,8 +976,18 @@ fn judge(
                 while let Some((_, strings)) = failed.get(next.fetch_add(1, Ordering::Relaxed)) {
                     // What no timing and no luck gets through once stops
                     // every other string that begins the same.
+                    let mut hopeless: Vec<(&[u32], Vec<u32>)> = Vec::new();
                     for &i in strings {
-                        let Some(way) = search_one(i) else { break };
+                        let one = &played[i];
+                        let known = hopeless.iter().find(|(b, _)| one.presses.starts_with(b));
+                        let way = match known {
+                            Some((_, delays)) => one.failed(start, delays.clone()),
+                            None => search_one(i),
+                        };
+                        if known.is_none() && way.verdict == "FAIL" {
+                            let at = one.fails_at(way.end.as_ref().unwrap_or(&one.end));
+                            hopeless.push((&one.presses[..=at], way.delays[..at].to_vec()));
+                        }
                         found.lock().expect("no panic").push((i, way));
                     }
                 }
@@ -991,18 +1072,19 @@ fn sweep(
                 continue;
             }
             let judged = judge(&played, &start, |more| begin(from, seed + more));
-            for (one, (verdict, delays)) in played.iter().zip(judged) {
-                let delays: Vec<_> = delays.iter().map(u32::to_string).collect();
+            for (one, judged) in played.iter().zip(judged) {
+                let end = judged.end.as_ref().unwrap_or(&one.end);
+                let delays: Vec<_> = judged.delays.iter().map(u32::to_string).collect();
                 let row = [
                     player.code.clone(),
                     player.name.clone(),
                     arena.code.clone(),
                     seed.to_string(),
                     one.end.name(),
-                    verdict.to_owned(),
-                    one.end.faults().join("; "),
+                    judged.verdict.to_owned(),
+                    end.faults().join("; "),
                     delays.join(","),
-                    one.end.counts(),
+                    end.counts(),
                     one.refused.join(" "),
                     from.to_string(),
                 ];

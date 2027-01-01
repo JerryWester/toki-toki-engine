@@ -35,6 +35,8 @@ for every height, and one for `SYM-4` only for that one.
   way it is pressed up to 34 frames later.
 - A string that still fails is tried with five other seeds: how the target staggers
   is a matter of chance.
+- A string that fails all the same is listed with the timing that gets the furthest, so
+  its first `MISS` is the attack that no timing saves.
 
 ## Reading the file
 
