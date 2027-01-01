@@ -75,8 +75,9 @@ All hints at the bottom right can be clicked.
 - **Options** has three of the game's pages. The camera's direction and speed,
   the volumes of music, effects and voices, [**Vibration**](#vibration) (on by
   default), the flick for a
-  [stamina break](#stamina-break) and **Exact HUD Values** (numbers on the
-  health, ki and stamina bars, off by default) work at once and are saved
+  [stamina break](#stamina-break), **Exact HUD Values** (numbers on the
+  health, ki and stamina bars, off by default) and **Physics Effects** (hair,
+  belts, skirts and capes swing, on by default) work at once and are saved
   (see [Saved options](#saved-options)). **Record Replays** (off by default, not
   in the browser) is saved too and counts from the next match on. It writes each
   match to [a file](REPLAYS.md). For the controls, see
@@ -182,6 +183,7 @@ music_volume = 50%     # 0% to 100%, the menu has steps of 10%
 sfx_volume = 50%
 voice_volume = 50%
 exact_hud_values = no  # yes | no
+physics_effects = yes  # yes | no
 record_replays = no    # yes | no
 vibration = yes        # yes | no
 jump = a               # a pad button, or none

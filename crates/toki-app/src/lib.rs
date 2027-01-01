@@ -632,6 +632,7 @@ impl App {
                     .unwrap_or(address::DEFAULT_NAME)
                     .to_owned(),
                 exact_hud: saved.exact_hud(),
+                physics: saved.physics(),
                 record_replays: saved.record_replays(),
                 vibration: saved.vibration(),
                 ..Settings::new(&controls, sound.volumes())
@@ -1947,6 +1948,7 @@ impl App {
         if let Some(renderer) = &mut self.renderer {
             renderer.set_pad_buttons(now.bindings.buttons);
             renderer.set_exact_hud(now.exact_hud);
+            renderer.set_physics(now.physics);
         }
         if !now.has_same_volumes(&before) {
             let volumes = now.volumes(self.sound.volumes());
@@ -3114,6 +3116,7 @@ impl ApplicationHandler<AppEvent> for App {
                     }
                     renderer.set_pad_buttons(self.controls.bindings.buttons);
                     renderer.set_exact_hud(self.settings.exact_hud);
+                    renderer.set_physics(self.settings.physics);
                     self.renderer = Some(renderer);
                     window.request_redraw();
                     self.update_cursor_capture();
@@ -3162,6 +3165,7 @@ impl ApplicationHandler<AppEvent> for App {
                 if let Some(renderer) = &mut self.renderer {
                     renderer.set_pad_buttons(self.controls.bindings.buttons);
                     renderer.set_exact_hud(self.settings.exact_hud);
+                    renderer.set_physics(self.settings.physics);
                 }
             }
             AppEvent::RendererError(err) => {

@@ -14,4 +14,6 @@ log.workspace = true
 naga = { version = "31", features = ["wgsl-in"] }
 toki-formats.workspace = true
 toki-sim.workspace = true
+# Hair and cloth (`secondary.rs`).
+rapier3d = "0.36"
 wgpu.workspace = true

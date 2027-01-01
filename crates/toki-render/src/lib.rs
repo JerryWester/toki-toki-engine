@@ -44,6 +44,7 @@ pub mod scene_depth;
 pub mod scouter;
 pub mod screen_effect;
 pub mod screen_reflection;
+mod secondary;
 pub mod select;
 pub mod shadow;
 pub mod skill_palette;
@@ -179,6 +180,8 @@ pub struct Renderer {
     gauges: Option<(Gauges, SpritePass)>,
     /// Whether the bars have their exact numbers.
     exact_hud: bool,
+    /// Whether hair and cloth swing.
+    has_physics: bool,
     lock_cursor: Option<(LockCursor, SpritePass)>,
     combo_counter: Option<(ComboCounter, SpritePass)>,
     training_hud: Option<(TrainingHud, SpritePass)>,
@@ -495,6 +498,7 @@ impl Renderer {
             hints: Vec::new(),
             gauges: None,
             exact_hud: false,
+            has_physics: true,
             lock_cursor: None,
             combo_counter: None,
             training_hud: None,
@@ -644,6 +648,11 @@ impl Renderer {
     pub fn set_gauge_art(&mut self, art: GaugeArt) {
         let pass = SpritePass::new(&self.device, &self.queue, self.gamma_format, &art.textures);
         self.gauges = Some((Gauges::new(art), pass));
+    }
+
+    /// Whether hair, belts, skirts and capes swing in battles.
+    pub fn set_physics(&mut self, is_on: bool) {
+        self.has_physics = is_on;
     }
 
     /// Whether the bars show their exact numbers. Without the game's art there
@@ -1237,6 +1246,7 @@ impl Renderer {
                         }
                         _ => anim_frame,
                     };
+                    chara.set_tick(self.has_physics.then_some(world.tick));
                     let model = chara.update_pose(
                         &self.queue,
                         stand,
