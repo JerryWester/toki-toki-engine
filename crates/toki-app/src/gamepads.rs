@@ -2,7 +2,8 @@
 //!
 //! [sdl3-cc-rs](https://github.com/JerryWester/sdl3-cc-rs), a port of SDL3's
 //! controller code to Rust, reads all pads on all systems, with their grip
-//! buttons. Only Steam's virtual pad on Windows goes through [`crate::xinput`].
+//! buttons. In a game started from Steam it leaves the pads that Steam Input
+//! takes care of alone and reads Steam's virtual ones, as SDL does.
 
 use sdl3_cc_rs::{Axis, Button, Gamepad, GamepadId};
 use toki_sim::input::pad;
@@ -36,13 +37,7 @@ const TRIGGERS: [(Axis, u32); 2] = [(Axis::LeftTrigger, pad::LT), (Axis::RightTr
 
 /// The first connected pad.
 pub struct Gamepads {
-    /// Steam's virtual pad, see [`crate::xinput`].
-    #[cfg(windows)]
-    steam: Option<crate::xinput::XInputPad>,
     port: Option<sdl3_cc_rs::Gamepads>,
-    /// The port opens the pads that it finds, and under Steam those are Steam's
-    /// to read. So it is started when it is first needed.
-    is_started: bool,
     /// The pad of the last reading and its buttons, which a trigger needs, see
     /// [`is_pulled`].
     last: Option<(GamepadId, u32)>,
@@ -52,34 +47,18 @@ pub struct Gamepads {
 
 impl Gamepads {
     pub fn new() -> Self {
+        let port = sdl3_cc_rs::Gamepads::new();
+        let port = port.inspect_err(|err| log::warn!("gamepad support unavailable: {err}"));
         Self {
-            #[cfg(windows)]
-            steam: crate::xinput::is_under_steam().then(Default::default),
-            port: None,
-            is_started: false,
+            port: port.ok(),
             last: None,
             unknown: None,
         }
     }
 
-    fn start(&mut self) {
-        if std::mem::replace(&mut self.is_started, true) {
-            return;
-        }
-        let port = sdl3_cc_rs::Gamepads::new();
-        self.port = port
-            .inspect_err(|err| log::warn!("gamepad support unavailable: {err}"))
-            .ok();
-    }
-
     /// Reads the pad. Buttons map one to one onto [`pad`] bits; what they do is
     /// up to [`crate::controls::Bindings::pad_state`].
     pub fn poll(&mut self) -> DeviceState {
-        #[cfg(windows)]
-        if let Some(state) = self.steam.as_mut().and_then(|steam| steam.poll()) {
-            return state;
-        }
-        self.start();
         let Some(port) = &mut self.port else {
             return DeviceState::default();
         };
@@ -150,7 +129,7 @@ fn read(
 }
 
 /// A stick's position, with a dead zone around its middle.
-pub(crate) fn tilt((x, y): (f32, f32)) -> (f32, f32) {
+fn tilt((x, y): (f32, f32)) -> (f32, f32) {
     const DEADZONE: f32 = 0.15;
     if x * x + y * y < DEADZONE * DEADZONE {
         (0.0, 0.0)
@@ -159,9 +138,9 @@ pub(crate) fn tilt((x, y): (f32, f32)) -> (f32, f32) {
     }
 }
 
-/// Whether a trigger counts as held, from 0 to 1. The lower limit
-/// is for letting go, so a trigger held near the limit does not flicker.
-pub(crate) fn is_pulled(value: f32, was_pulled: bool) -> bool {
+/// Whether a trigger counts as held, from 0 to 1. The lower limit is for letting
+/// go, so a trigger held near the limit does not flicker.
+fn is_pulled(value: f32, was_pulled: bool) -> bool {
     if was_pulled {
         value > 0.65
     } else {
@@ -194,7 +173,6 @@ mod tests {
     #[test]
     fn looking_for_pads_works() {
         let mut pads = Gamepads::new();
-        pads.start();
         assert!(pads.port.is_some());
         pads.poll();
     }

@@ -54,8 +54,6 @@ mod target_pick;
 #[cfg(not(target_arch = "wasm32"))]
 mod user_files;
 mod watching;
-#[cfg(any(windows, test))]
-mod xinput;
 
 use std::collections::HashSet;
 use std::sync::Arc;

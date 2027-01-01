@@ -8,8 +8,8 @@ Input goes through two layers:
    your machine and can change in the middle of a battle, also online.
    [sdl3-cc-rs](https://github.com/JerryWester/sdl3-cc-rs) reads the pads on all
    systems, with [grip buttons](#grip-buttons) where a pad has them
-   (`gamepads.rs`). The log names the pad in use. On Windows, a game started from
-   Steam reads Steam's virtual Xbox pad through XInput first (`xinput.rs`). What
+   (`gamepads.rs`). The log names the pad in use. In a game started from Steam,
+   the pads that Steam Input takes care of are Steam's virtual Xbox pads. What
    each system can't do, such as Xbox pads with a cable on macOS, is in the
    [port's README](https://github.com/JerryWester/sdl3-cc-rs#what-works).
 2. **Function to game** (`crates/toki-sim/src/pad.rs`). Each function has a fixed

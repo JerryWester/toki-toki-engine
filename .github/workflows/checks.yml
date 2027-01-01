@@ -83,6 +83,6 @@ jobs:
       - name: Check
         run: cargo check --workspace
 
-      # Windows has its own code for pads, and Steam's only exists there.
+      # sdl3-cc-rs has its own code for each system.
       - name: Gamepad tests
         run: cargo test -p toki-app --lib pad
