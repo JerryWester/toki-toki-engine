@@ -167,6 +167,7 @@ impl DemonstrationLoader {
             portraits: Vec::new(),
             lock_cursor_art: None,
             combo_counter_art: None,
+            training_hud_art: None,
             demo_text_art: None,
             talk_art: None,
             quest_result_art: None,

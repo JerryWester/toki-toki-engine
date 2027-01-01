@@ -48,6 +48,7 @@ use toki_formats::ean::quat_from_euler;
 use crate::checksum::{Checksum, StateHasher};
 use crate::fighter::{Fighter, Team};
 use crate::forms::kind;
+use crate::mob_action::Trigger;
 use crate::mob_state::MobStateId;
 use crate::mob_stats::MobStats;
 use crate::pose::{SLOT_BASE, SLOT_PELVIS};
@@ -635,6 +636,23 @@ fn pose_state(victim: &Fighter, direction: Vec3, ignore_guard_status: bool) -> u
 }
 
 impl Fighter {
+    /// Whether this hitbox of the fighter's action can hit anyone now.
+    fn can_hit_with(&self, item: &BacHitbox) -> bool {
+        item.hitbox_flags & item_flags::SENSOR == 0
+            && (item.hitbox_flags & item_flags::GRABBED == 0
+                || self.state.id == MobStateId::LockSkill)
+    }
+
+    /// Whether the action has a hitbox out in this tick, for the frame data of
+    /// training mode. Also counts one that has hit already.
+    pub fn has_hitbox_out(&self) -> bool {
+        let items = self.mob_action.entry().map_or(&[][..], |e| e.hitboxes());
+        items.iter().any(|item| {
+            let trigger = self.mob_action.trigger(&item.hdr);
+            self.can_hit_with(item) && !matches!(trigger, Trigger::Inactive | Trigger::Exit)
+        })
+    }
+
     /// How large the hitbox `item` is, and the factor of `BuildHitShape` for
     /// how far it is lifted.
     fn hit_scale(&self, item: &BacHitbox) -> (f32, f32) {
@@ -737,12 +755,7 @@ impl BattleWorld {
             {
                 (body, stands) = (t, t);
             }
-            if item.hitbox_flags & item_flags::SENSOR != 0 {
-                continue;
-            }
-            if item.hitbox_flags & item_flags::GRABBED != 0
-                && self.fighters[owner].state.id != MobStateId::LockSkill
-            {
+            if !self.fighters[owner].can_hit_with(&item) {
                 continue;
             }
             let f = &self.fighters[owner];

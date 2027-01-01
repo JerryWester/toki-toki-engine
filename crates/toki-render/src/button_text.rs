@@ -111,6 +111,12 @@ impl ButtonSet {
             Self::Xbox => xbox_icon(control, own),
         }
     }
+
+    /// The number of its picture, one of [`font_pictures`] or
+    /// [`grip_pictures`].
+    pub(crate) fn picture(self, control: Control, own: &ButtonMap) -> Option<u16> {
+        self.icon(control, own).map(|icon| icon.picture)
+    }
 }
 
 fn xbox_icon(control: Control, own: &ButtonMap) -> Option<Icon> {
@@ -160,6 +166,9 @@ const RIGHT_STICK: u16 = FONT + 41;
 const DPAD: u16 = FONT + 66;
 const DPAD_UP_DOWN: u16 = FONT + 60;
 const DPAD_LEFT_RIGHT: u16 = FONT + 63;
+
+/// The number of the plus sign between buttons (`key_plus`), and its texture.
+pub(crate) const PLUS: (u16, usize) = (FONT + 54, 54);
 
 /// The number of the icon of a type of skill.
 pub(crate) fn skill_picture(skill: SkillType) -> u16 {

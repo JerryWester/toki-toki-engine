@@ -592,6 +592,12 @@ impl Shot {
         shot
     }
 
+    /// Whether it can hit anyone at the moment.
+    pub fn is_attacking(&self) -> bool {
+        let hits = self.data().map_or(&[][..], |entry| entry.hits());
+        !self.is_over() && (hits.iter()).any(|h| self.is_due(h.frames.first, h.frames.last, false))
+    }
+
     fn data(&self) -> Option<&BsaEntry> {
         self.bank.bsa.entry(self.entry)
     }

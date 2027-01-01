@@ -171,6 +171,15 @@ impl MobStateId {
     }
 
     /// `MobStateUtil::IsDamageState` (`MobStateUtil.cpp:1052`).
+    /// Standing, moving or guarding, with everything open to the fighter.
+    pub fn is_neutral(self) -> bool {
+        use MobStateId::*;
+        matches!(
+            self,
+            Fw | ShootingFw | Run | Jump | Rise | Fall | BoostDash | Guard
+        )
+    }
+
     pub fn is_damage_state(self) -> bool {
         matches!(
             self,
@@ -1259,6 +1268,13 @@ impl Fighter {
     fn can_cancel(&self, mask: u32) -> bool {
         self.command
             .can_cancel_category(mask, false, &self.mob_view())
+    }
+
+    /// Whether the fighter can move or guard from the next tick on, for the
+    /// frame data of training mode. The game has no such number.
+    pub fn can_act(&self) -> bool {
+        !self.damage.in_hitstop
+            && (self.state.id.is_neutral() || self.can_cancel(0x0002) || self.can_cancel(0x4000))
     }
 
     // ------------------------------------------------------------------

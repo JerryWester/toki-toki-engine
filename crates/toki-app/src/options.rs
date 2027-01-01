@@ -10,6 +10,7 @@ use toki_audio::mixer::Volumes;
 use toki_render::button_text::pad_picture;
 use toki_render::menu::Hint;
 use toki_render::options::{Answer, Dialog, Kind, Options, Pushed, Row, Target, Value};
+use toki_render::training_hud::TrainingDisplay;
 use toki_sim::input::pad;
 use toki_sim::{CameraOptions, CpuStatus, FlickAssist, HealthRule, Refill, TrainingSettings};
 use winit::keyboard::KeyCode;
@@ -47,6 +48,10 @@ pub struct Settings {
     pub player_name: String,
     /// Not saved: each start of the game begins with the defaults.
     pub training: TrainingSettings,
+    /// The displays of training mode, not saved either.
+    pub training_display: TrainingDisplay,
+    /// The damage display also has the frames of attacks. The engine's own.
+    pub frame_data: bool,
 }
 
 impl Settings {
@@ -64,6 +69,8 @@ impl Settings {
             server: DEFAULT_SERVER.to_owned(),
             player_name: DEFAULT_NAME.to_owned(),
             training: TrainingSettings::default(),
+            training_display: TrainingDisplay::default(),
+            frame_data: false,
         }
     }
 
@@ -124,6 +131,8 @@ impl Default for Settings {
             server: DEFAULT_SERVER.to_owned(),
             player_name: DEFAULT_NAME.to_owned(),
             training: TrainingSettings::default(),
+            training_display: TrainingDisplay::default(),
+            frame_data: false,
         }
     }
 }
@@ -296,9 +305,7 @@ const ONLINE: [Line; 2] = [
 
 const REFILLS: [&str; 3] = ["Normal", "Unlimited", "Auto-Recovery"];
 
-/// The game also has a row for its displays (damage, combos and inputs), which
-/// the engine lacks.
-const TRAINING: [Line; 5] = [
+const TRAINING: [Line; 7] = [
     line(
         "Health",
         "",
@@ -357,6 +364,20 @@ const TRAINING: [Line; 5] = [
         "CPU Recovery",
         "",
         Setting::Switch(|s| &mut s.training.cpu_recovery, ["OFF", "ON"]),
+    ),
+    line(
+        "Display",
+        "",
+        Setting::Choice(
+            &["All", "Display Count", "Display Input", "Hide All"],
+            |s| place(&TrainingDisplay::ALL, s.training_display),
+            |s, i| s.training_display = TrainingDisplay::ALL[i],
+        ),
+    ),
+    line(
+        "Frame Data",
+        "",
+        Setting::Switch(|s| &mut s.frame_data, ["OFF", "ON"]),
     ),
 ];
 

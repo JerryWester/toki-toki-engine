@@ -400,7 +400,7 @@ impl Buttons {
 }
 
 /// These textures of an `.iggytex` file.
-fn movie_textures(iggytex: &[u8], indices: &[usize]) -> Result<Vec<RgbaImage>, String> {
+pub(crate) fn movie_textures(iggytex: &[u8], indices: &[usize]) -> Result<Vec<RgbaImage>, String> {
     let files = iggytex_textures(iggytex).map_err(|e| e.to_string())?;
     let textures = indices.iter().map(|&index| {
         let file = files.get(index).ok_or(format!("no texture {index}"))?;
