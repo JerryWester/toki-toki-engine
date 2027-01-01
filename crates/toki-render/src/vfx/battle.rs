@@ -26,7 +26,7 @@ use toki_sim::mob_state::MobStateId;
 use toki_sim::status::Statuses;
 use toki_sim::{BattleWorld, Fighter, Shot, ShotEffect, ShotEvent, Surface};
 
-use crate::screen_effect::ScreenEffects;
+use crate::screen_effect::{Anchor, ScreenEffects};
 use crate::vfx::STAGE_BANK;
 use crate::vfx::effect::{VfxCamera, VfxOwnerState, VfxRng, quat_from_basis};
 use crate::vfx::{EffectGround, PlayVfxParams, VfxSystem};
@@ -956,12 +956,11 @@ impl BattleVfxObserver {
         // 3. Advance all active particles, traces, objects, and color fades.
         // In slow motion the picture is behind the last tick.
         let behind = world.ticks_behind();
-        let speeds = owners.iter().map(|(&id, o)| (id, o.time_scale)).collect();
         while self.owed - behind > 1e-3 {
             let step = (self.owed - behind).min(1.0);
             self.owed -= step;
             vfx.update(step, owners, camera);
-            self.screen.update(step, &speeds);
+            self.screen.update(step, owners);
         }
     }
 
@@ -1106,7 +1105,11 @@ impl BattleVfxObserver {
         if item.flags & 2 != 0 {
             self.screen.stop(fighter);
         } else {
-            self.screen.play(item.effect_id as usize, fighter);
+            let anchor = Anchor {
+                bone: SLOT_BONES.get(usize::from(item.bone)).copied(),
+                offset: Vec3::from(item.offset),
+            };
+            self.screen.play(item.effect_id as usize, fighter, anchor);
         }
     }
 

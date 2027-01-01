@@ -35,6 +35,7 @@ mod preview;
 pub mod quest_hud;
 pub mod quest_menu;
 pub mod quest_result;
+mod radial_blur;
 pub mod reflection;
 pub mod room_list;
 pub mod scene_depth;
@@ -1271,6 +1272,9 @@ impl Renderer {
                     self.vfx_observer.screen.filter(),
                 ),
             );
+            let blur = (self.vfx_observer.screen.blur())
+                .and_then(|blur| radial_blur::blur_matrix(blur, view_matrix, projection));
+            self.post.set_blur(&self.queue, blur);
 
             let dyn_lights: Vec<DynamicPointLight> = self
                 .vfx
