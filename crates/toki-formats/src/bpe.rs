@@ -1,8 +1,8 @@
 //! `#BPE` (`data/pe/cmn.bpe`): the screen effects that moves start, such as the darkening of an
-//! awoken skill. An effect has tracks of several types. Only the fills, the color filters and the
-//! outlines of fighters are read (`Pe::Track`, `TYPE_FILL`, `TYPE_COLOR_FILTER`,
-//! `TYPE_COLOR_FILTER40` and `TYPE_EDGE`); their layout is that of `Game/Pe/EffectData.h` and
-//! `Player.cpp` in `dbxv2_slop_decomp`.
+//! awoken skill. An effect has tracks of several types. Only the blurs, the fills, the color
+//! filters and the outlines of fighters are read (`Pe::Track`, `TYPE_STATE60`, `TYPE_FILL`,
+//! `TYPE_COLOR_FILTER`, `TYPE_COLOR_FILTER40` and `TYPE_EDGE`); their layout is that of
+//! `Game/Pe/EffectData.h` and `Player.cpp` in `dbxv2_slop_decomp`.
 
 use crate::Result;
 use crate::bin_util::*;
@@ -10,6 +10,8 @@ use crate::bin_util::*;
 const MAGIC: [u8; 4] = *b"#BPE";
 
 const TRACK_SIZE: usize = 0x30;
+const TRACK_BLUR: u16 = 0;
+const BLUR_KEY_SIZE: usize = 8;
 const TRACK_FILTER: u16 = 2;
 const FILTER_KEY_SIZE: usize = 0x34;
 const TRACK_FADE: u16 = 3;
@@ -19,6 +21,7 @@ const FILL_KEY_SIZE: usize = 0x1C;
 const TRACK_EDGE: u16 = 9;
 const EDGE_KEY_SIZE: usize = 0x24;
 const FLAG_LOOP: u32 = 1;
+const FLAG_FOLLOW: u32 = 2;
 
 /// One color of a fill (`FillKey`). The "use the scene's values" switch at +4 is off everywhere
 /// in the game's file and not read.
@@ -61,6 +64,22 @@ pub struct FadeKey {
     pub color: [f32; 4],
 }
 
+/// How strong a blur is at one time (`FloatKey`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BlurKey {
+    pub frame: u16,
+    /// How much narrower the view is that the picture is blurred towards, in radians.
+    pub angle: f32,
+}
+
+/// Blurs the whole picture away from a point.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BlurTrack {
+    /// The point, from the place of the effect.
+    pub offset: [f32; 3],
+    pub track: Track<BlurKey>,
+}
+
 /// What a track does from `start` until before `end`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Track<Key> {
@@ -91,8 +110,11 @@ pub struct EdgeTrack {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScreenEffect {
     pub is_loop: bool,
+    /// Its place stays on the fighter and is not only taken when it starts.
+    pub follows: bool,
     /// In frames.
     pub length: i16,
+    pub blur: Option<BlurTrack>,
     pub fill: Option<FillTrack>,
     pub filter: Option<Track<FilterKey>>,
     pub fade: Option<Track<FadeKey>>,
@@ -125,12 +147,18 @@ impl BpeFile {
 
 fn parse_effect(d: &[u8], at: usize) -> Result<ScreenEffect> {
     let tracks = at + u32_at(d, at + 0x0C)? as usize;
-    let (mut fill, mut edge) = (None, None);
+    let (mut blur, mut fill, mut edge) = (None, None, None);
     let (mut filter, mut fade) = (None, None);
     for i in 0..usize::from(u16_at(d, at + 0x0A)?) {
         let track = tracks + i * TRACK_SIZE;
         // The game takes the first track of each type.
         match u16_at(d, track)? {
+            TRACK_BLUR if blur.is_none() => {
+                blur = Some(BlurTrack {
+                    offset: f32s_at(d, track + 8)?,
+                    track: parse_track(d, track, BLUR_KEY_SIZE, parse_blur_key)?,
+                });
+            }
             TRACK_FILL if fill.is_none() => fill = Some(parse_fill(d, track)?),
             TRACK_EDGE if edge.is_none() => edge = Some(parse_edge(d, track)?),
             TRACK_FILTER if filter.is_none() => {
@@ -142,9 +170,12 @@ fn parse_effect(d: &[u8], at: usize) -> Result<ScreenEffect> {
             _ => {}
         }
     }
+    let flags = u32_at(d, at)?;
     Ok(ScreenEffect {
-        is_loop: u32_at(d, at)? & FLAG_LOOP != 0,
+        is_loop: flags & FLAG_LOOP != 0,
+        follows: flags & FLAG_FOLLOW != 0,
         length: i16_at(d, at + 4)?,
+        blur,
         fill,
         filter,
         fade,
@@ -165,6 +196,13 @@ fn parse_track<Key>(
         keys: (0..usize::from(u16_at(d, at + 0x2A)?))
             .map(|i| parse_key(d, keys + i * key_size))
             .collect::<Result<_>>()?,
+    })
+}
+
+fn parse_blur_key(d: &[u8], key: usize) -> Result<BlurKey> {
+    Ok(BlurKey {
+        frame: u16_at(d, key)?,
+        angle: f32_at(d, key + 4)?,
     })
 }
 
@@ -321,6 +359,42 @@ mod tests {
             }],
         };
         assert_eq!(effect.fade, Some(fade));
+    }
+
+    /// Like effect 10, the short blur of many moves.
+    #[test]
+    fn reads_the_blur() {
+        let mut d = vec![0u8; 0x1C + 0x10 + TRACK_SIZE + 2 * BLUR_KEY_SIZE];
+        let mut put = |at: usize, bytes: &[u8]| d[at..at + bytes.len()].copy_from_slice(bytes);
+        put(0, &MAGIC);
+        put(0x12, &1u16.to_le_bytes());
+        put(0x14, &0x18u32.to_le_bytes());
+        put(0x18, &0x1Cu32.to_le_bytes());
+        put(0x1C, &FLAG_FOLLOW.to_le_bytes());
+        put(0x1C + 0x0A, &1u16.to_le_bytes());
+        put(0x1C + 0x0C, &0x10u32.to_le_bytes());
+        let track = 0x2C;
+        put(track + 6, &10u16.to_le_bytes());
+        put(track + 0x0C, &1.5f32.to_le_bytes());
+        put(track + 0x2A, &2u16.to_le_bytes());
+        put(track + 0x2C, &(TRACK_SIZE as u32).to_le_bytes());
+        let key = track + TRACK_SIZE + BLUR_KEY_SIZE;
+        put(key, &3u16.to_le_bytes());
+        put(key + 4, &0.0873f32.to_le_bytes());
+
+        let file = BpeFile::parse(&d).unwrap();
+        let effect = file.effect(0).unwrap();
+        assert!(effect.follows && !effect.is_loop);
+        let key = |frame, angle| BlurKey { frame, angle };
+        let blur = BlurTrack {
+            offset: [0.0, 1.5, 0.0],
+            track: Track {
+                start: 0,
+                end: 10,
+                keys: vec![key(0, 0.0), key(3, 0.0873)],
+            },
+        };
+        assert_eq!(effect.blur, Some(blur));
     }
 
     #[test]

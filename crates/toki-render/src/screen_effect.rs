@@ -1,13 +1,15 @@
 //! The screen effects of moves (`XG::Game::Pe`), such as the darkening while an awoken skill
 //! begins. Of their tracks these are drawn: the fills, one color over the stage behind fighters and
 //! effects (the task "BG Fill" in `GameRenderPassTasks.cpp` of `dbxv2_slop_decomp`), the color
-//! filters and fades of the whole picture (see `post.rs`), and the outlines of fighters (see
-//! `chara_edge.rs`).
+//! filters and fades of the whole picture (see `post.rs`), its blurs (see `radial_blur.rs`), and the
+//! outlines of fighters (see `chara_edge.rs`).
 
 use std::collections::HashMap;
 
+use glam::Vec3;
 use toki_formats::bpe::{
-    BpeFile, EdgeKey, EdgeTrack, FadeKey, FillKey, FillTrack, FilterKey, ScreenEffect, Track,
+    BlurTrack, BpeFile, EdgeKey, EdgeTrack, FadeKey, FillKey, FillTrack, FilterKey, ScreenEffect,
+    Track,
 };
 use toki_formats::spm::SpmColorCorrection;
 use wgpu::util::DeviceExt;
@@ -15,12 +17,31 @@ use wgpu::util::DeviceExt;
 use crate::DEPTH_FORMAT;
 use crate::post::SCENE_FORMAT;
 use crate::sspl::CHARA_STENCIL_BIT;
+use crate::vfx::effect::VfxOwnerState;
 
 /// What covers the picture (`BgFillParam`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Fill {
     pub blend: u32,
     pub color: [f32; 4],
+}
+
+/// The picture is blurred away from a point.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Blur {
+    /// In the world.
+    pub center: Vec3,
+    /// In radians, see [`crate::radial_blur`].
+    pub angle: f32,
+}
+
+/// Where on its fighter an effect plays (`Pe::ActorParam`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Anchor {
+    /// The fighter's own place without one.
+    pub bone: Option<&'static str>,
+    /// Along the axes of the world.
+    pub offset: Vec3,
 }
 
 /// The glowing outline of a fighter (`EffectEdgeParam`).
@@ -45,6 +66,8 @@ impl Edge {
 struct Actor {
     effect: usize,
     owner: u32,
+    anchor: Anchor,
+    place: Vec3,
     time: f32,
     is_new: bool,
     is_loop: bool,
@@ -132,6 +155,16 @@ fn fade_picture(track: &Track<FadeKey>, time: f32, colors: &mut SpmColorCorrecti
     }
 }
 
+/// `Pe::Player::UpdateState60`.
+fn blur_picture(blur: &BlurTrack, place: Vec3, time: f32) -> Option<Blur> {
+    let (a, b, rate) = keys_at(&blur.track, time, |k| k.frame)?;
+    let [angle] = mix_all([a.angle], [b.angle], rate);
+    Some(Blur {
+        center: place + Vec3::from(blur.offset),
+        angle,
+    })
+}
+
 /// How far `frame` is from one key to the next.
 fn rate_between(from: u16, to: u16, frame: u16) -> f32 {
     if from < to {
@@ -168,6 +201,7 @@ pub struct ScreenEffects {
     actors: Vec<Actor>,
     fill: Option<Fill>,
     filter: SpmColorCorrection,
+    blur: Option<Blur>,
     /// By fighter.
     edges: HashMap<u32, Edge>,
 }
@@ -182,6 +216,7 @@ impl ScreenEffects {
         self.actors.clear();
         self.fill = None;
         self.filter = SpmColorCorrection::default();
+        self.blur = None;
         self.edges.clear();
     }
 
@@ -189,8 +224,8 @@ impl ScreenEffects {
         self.file.as_ref()?.effect(id)
     }
 
-    pub fn play(&mut self, id: usize, owner: u32) {
-        self.start(id, owner, false);
+    pub fn play(&mut self, id: usize, owner: u32, anchor: Anchor) {
+        self.start(id, owner, anchor, false);
     }
 
     /// Plays the effect of an aura until [`Self::stop_aura`].
@@ -199,25 +234,29 @@ impl ScreenEffects {
     /// Power to Overcome" the screen stays dark for longer, though, so here it only ends its own.
     pub fn play_aura(&mut self, id: usize, owner: u32) {
         self.stop_aura(owner);
-        self.start(id, owner, true);
+        self.start(id, owner, Anchor::default(), true);
     }
 
     pub fn stop_aura(&mut self, owner: u32) {
         self.stop_where(|a| a.owner == owner && a.is_aura);
     }
 
-    fn start(&mut self, id: usize, owner: u32, is_aura: bool) {
-        let Some(is_loop) = (self.effect(id))
-            .filter(|e| {
-                e.fill.is_some() || e.filter.is_some() || e.fade.is_some() || e.edge.is_some()
-            })
-            .map(|e| e.is_loop)
-        else {
+    fn start(&mut self, id: usize, owner: u32, anchor: Anchor, is_aura: bool) {
+        let is_drawn = |e: &&ScreenEffect| {
+            e.blur.is_some()
+                || e.fill.is_some()
+                || e.filter.is_some()
+                || e.fade.is_some()
+                || e.edge.is_some()
+        };
+        let Some(is_loop) = (self.effect(id)).filter(is_drawn).map(|e| e.is_loop) else {
             return;
         };
         self.actors.push(Actor {
             effect: id,
             owner,
+            anchor,
+            place: anchor.offset,
             time: 0.0,
             is_new: true,
             is_loop,
@@ -238,15 +277,21 @@ impl ScreenEffects {
         }
     }
 
-    /// `speeds` has how fast the owners move now.
-    pub fn update(&mut self, step: f32, speeds: &HashMap<u32, f32>) {
+    pub(crate) fn update(&mut self, step: f32, owners: &HashMap<u32, VfxOwnerState>) {
         let Some(file) = &self.file else { return };
         let effect = |actor: &Actor| file.effect(actor.effect);
         let mut has_ended = false;
         let edges = &mut self.edges;
         self.actors.retain_mut(|actor| {
-            if !std::mem::take(&mut actor.is_new) {
-                actor.time += step * speeds.get(&actor.owner).copied().unwrap_or(1.0);
+            let owner = owners.get(&actor.owner);
+            let is_new = std::mem::take(&mut actor.is_new);
+            if !is_new {
+                actor.time += step * owner.map_or(1.0, |o| o.time_scale);
+            }
+            if let Some(owner) = owner
+                && (is_new || effect(actor).is_some_and(|e| e.follows))
+            {
+                actor.place = owner.bone_position(actor.anchor.bone) + actor.anchor.offset;
             }
             let length = effect(actor).map_or(0.0, |e| f32::from(e.length));
             if actor.time > length && actor.is_loop {
@@ -264,15 +309,19 @@ impl ScreenEffects {
             self.fill = None;
         }
         // The one that started last wins. What was set stays when a track is over, so a loop has
-        // no gap in the frame before it starts again. Only the colors of the picture go back in
-        // every frame (`Pe::Runtime::RestoreStates`).
+        // no gap in the frame before it starts again. Only the colors and the blur of the
+        // picture go back in every frame (`Pe::Runtime::RestoreStates`).
         self.filter = SpmColorCorrection::default();
+        self.blur = None;
         for actor in &mut self.actors {
             let Some(effect) = file.effect(actor.effect) else {
                 continue;
             };
             if let Some(fill) = effect.fill.as_ref().and_then(|t| actor.fill(t)) {
                 self.fill = Some(fill);
+            }
+            if let Some(track) = &effect.blur {
+                self.blur = blur_picture(track, actor.place, actor.time).or(self.blur);
             }
             if let Some(track) = &effect.filter {
                 filter_picture(track, actor.time, &mut self.filter);
@@ -293,6 +342,10 @@ impl ScreenEffects {
     /// What happens to the colors of the whole picture, after the stage's own correction.
     pub fn filter(&self) -> &SpmColorCorrection {
         &self.filter
+    }
+
+    pub fn blur(&self) -> Option<Blur> {
+        self.blur
     }
 
     /// The outline of this fighter.
@@ -413,6 +466,8 @@ impl ScreenFillPass {
 
 #[cfg(test)]
 mod tests {
+    use toki_formats::bpe::BlurKey;
+
     use super::*;
 
     /// The darkening of awoken skills (effect 70), or a loop of the same shape.
@@ -433,6 +488,8 @@ mod tests {
         Actor {
             effect: 0,
             owner: 1,
+            anchor: Anchor::default(),
+            place: Vec3::ZERO,
             time,
             is_new: false,
             is_loop,
@@ -499,6 +556,27 @@ mod tests {
         assert_eq!((at(149.0).saturation, at(149.0).offset), (0.0, [0.2; 3]));
     }
 
+    /// The short blur of Beast and many other moves (effect 10).
+    #[test]
+    fn a_blur_swells_and_ends() {
+        let key = |frame, angle| BlurKey { frame, angle };
+        let blur = BlurTrack {
+            offset: [1.0, 0.0, 0.0],
+            track: Track {
+                start: 0,
+                end: 10,
+                keys: vec![key(0, 0.0), key(3, 0.09), key(8, 0.02), key(10, 0.0)],
+            },
+        };
+        let at = |time| blur_picture(&blur, Vec3::Y, time);
+        let angle = |time| at(time).unwrap().angle;
+        assert_eq!(at(3.0).unwrap().center, Vec3::new(1.0, 1.0, 0.0));
+        assert!((angle(1.5) - 0.03).abs() < 1e-6);
+        assert!((angle(3.0) - 0.09).abs() < 1e-6);
+        assert!((angle(9.0) - 0.01).abs() < 1e-6);
+        assert_eq!(at(10.0), None);
+    }
+
     #[test]
     fn an_outline_pulses_and_fades_with_the_distance() {
         let key = |frame, green, strength| EdgeKey {
@@ -548,14 +626,14 @@ mod tests {
         let mut effects = ScreenEffects::default();
         effects.set_file(looping_outline());
         effects.play_aura(0, 7);
-        let speeds = HashMap::new();
+        let owners = HashMap::new();
         for frame in 0..100 {
-            effects.update(1.0, &speeds);
+            effects.update(1.0, &owners);
             assert!(effects.edge(7).is_some(), "frame {frame}");
         }
         effects.stop_aura(7);
         for _ in 0..31 {
-            effects.update(1.0, &speeds);
+            effects.update(1.0, &owners);
         }
         assert_eq!(effects.edge(7), None);
     }
