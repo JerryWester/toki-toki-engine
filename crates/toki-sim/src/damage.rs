@@ -786,12 +786,12 @@ pub fn calc_throw_velocity(
 
 /// One hit while `Mob::vf70` works out what it does.
 #[derive(Debug, Clone, Copy)]
-struct TakenHit {
-    code: u16,
+pub(crate) struct TakenHit {
+    pub(crate) code: u16,
     damage: f32,
     recover_rate: f32,
     /// The armour of the victim's action took it.
-    armored: bool,
+    pub(crate) armored: bool,
     /// The recoverable health so far is lost.
     clears_recoverable: bool,
     /// Neither side freezes for it ([`crate::status::Barrier::without_stop`]).
@@ -875,7 +875,7 @@ fn victim_ki_share(kind: Option<i16>, state: Option<MobStateId>) -> f32 {
 }
 
 /// Whether a hit takes stamina (`Mob::vf70`): while guarding, and through some armour.
-fn takes_stamina(victim: &Fighter, armored: bool, state: Option<MobStateId>) -> bool {
+pub(crate) fn takes_stamina(victim: &Fighter, armored: bool, state: Option<MobStateId>) -> bool {
     let in_guard = matches!(victim.state.id, MobStateId::Guard);
     let guards = state == Some(MobStateId::DamageGuard);
     match victim.armor() {
@@ -919,6 +919,7 @@ impl Fighter {
         use MobStateId::{Dead, Dokabaki, Recovery};
         self.is_away()
             || matches!(self.state.id, Dead | Dokabaki | Recovery)
+            || self.state.id.is_dual_attack() && !self.dual.is_open
             || self.damage.invincible_frames > 0.0
             || self.statuses.is_candy()
             || self.armor() == Some(invuln_type::FULL)
@@ -1207,6 +1208,9 @@ impl BattleWorld {
             if taken.code == damage_type::GRAB && !taken.armored {
                 continue;
             }
+            if self.try_dual_blow(hit, &sub, &taken) {
+                continue;
+            }
             let resolved = self.apply_hit_to_victim(hit, sub, taken);
             if let Some(hit) = &hit.shot
                 && let Some(shot) = self.shots.iter_mut().find(|s| s.id == hit.id)
@@ -1370,27 +1374,7 @@ impl BattleWorld {
         let attacker_thrown = thrown_velocity(a);
 
         // Snapshot of the hit (`Mob::Func0E6AA0`).
-        {
-            let v = &mut self.fighters[victim_idx];
-            v.damage.hit_dir = hit.direction;
-            v.damage.last_bdm_type = code;
-            v.damage.last_bdm_flags = sub.flags;
-            v.damage.last_bdm_launch = Vec3::from(sub.launch);
-            v.damage.last_bdm_gravity = sub.launch_accel_y;
-            v.damage.last_bdm_status_time = sub.status_time;
-            v.damage.last_bdm_mash = sub.mash;
-            v.damage.last_bdm_flight_frames = f32::from(sub.knockback_delay());
-            v.damage.last_bdm_steer_weight = f32::from(sub.throw_steer_weight()) * 0.01;
-            if code != damage_type::NONE {
-                v.damage.knockback_delay = f32::from(sub.knockback_delay());
-                v.damage.recovery_lock = f32::from(sub.recovery_lock());
-                v.damage.down_lock = f32::from(sub.down_lock());
-                v.damage.ground_bounce_lock = f32::from(sub.ground_bounce_lock());
-                v.damage.vanish_lock = f32::from(sub.vanish_lock());
-            }
-            v.damage.note_blow(hit.skill_slot, hit.shot.is_some());
-            v.stats.last_attacker = (!hit.by_itself).then_some(attacker_idx);
-        }
+        self.fighters[victim_idx].note_blow_of(hit, &sub, code);
 
         // Just Guard: a guard hit in the first twelve frames of putting the guard up.
         let v = &self.fighters[victim_idx];
@@ -1428,11 +1412,7 @@ impl BattleWorld {
                 damage_type::NONE | damage_type::NO_REACTION_1D | damage_type::REFLECT
             )
         {
-            self.fighters[victim_idx].damage.invincible_frames = if sub.invincible_time >= 0 {
-                f32::from(sub.invincible_time)
-            } else {
-                DEFAULT_HIT_INVINCIBLE_FRAMES
-            };
+            self.fighters[victim_idx].be_invincible_after(&sub);
         }
 
         {
@@ -1674,6 +1654,47 @@ impl BattleWorld {
 }
 
 impl Fighter {
+    /// `Mob::Func0E6AA0`: keeps what the reaction to a hit goes by.
+    pub(crate) fn note_blow_of(&mut self, hit: &HitResult, sub: &BdmSubEntry, code: u16) {
+        let damage = &mut self.damage;
+        damage.hit_dir = hit.direction;
+        damage.last_bdm_type = code;
+        damage.last_bdm_flags = sub.flags;
+        damage.last_bdm_launch = Vec3::from(sub.launch);
+        damage.last_bdm_gravity = sub.launch_accel_y;
+        damage.last_bdm_status_time = sub.status_time;
+        damage.last_bdm_mash = sub.mash;
+        damage.last_bdm_flight_frames = f32::from(sub.knockback_delay());
+        damage.last_bdm_steer_weight = f32::from(sub.throw_steer_weight()) * 0.01;
+        if code != damage_type::NONE {
+            damage.knockback_delay = f32::from(sub.knockback_delay());
+            damage.recovery_lock = f32::from(sub.recovery_lock());
+            damage.down_lock = f32::from(sub.down_lock());
+            damage.ground_bounce_lock = f32::from(sub.ground_bounce_lock());
+            damage.vanish_lock = f32::from(sub.vanish_lock());
+        }
+        damage.note_blow(hit.skill_slot, hit.shot.is_some());
+        self.stats.last_attacker = (!hit.by_itself).then_some(hit.attacker);
+    }
+
+    /// The time in which nothing else hits, from the hit before.
+    pub(crate) fn be_invincible_after(&mut self, sub: &BdmSubEntry) {
+        self.damage.invincible_frames = if sub.invincible_time >= 0 {
+            f32::from(sub.invincible_time)
+        } else {
+            DEFAULT_HIT_INVINCIBLE_FRAMES
+        };
+    }
+
+    /// Nothing throws, pushes or pulls it any more.
+    pub(crate) fn lose_throw(&mut self) {
+        self.damage.push_active = false;
+        self.damage.launch_active = false;
+        self.damage.pull_active = false;
+        self.damage.hit_wall_normal = None;
+        self.damage.ceiling_hit = false;
+    }
+
     /// Whichever of `rates` counts for blows of this fighter's skill in `slot`,
     /// or outside of skills (-1).
     fn rate_for(&self, rates: &HitRates, slot: i32) -> f32 {
@@ -1718,11 +1739,7 @@ impl Fighter {
         attacker_thrown: Option<Vec3>,
         terrain: &Terrain,
     ) {
-        self.damage.push_active = false;
-        self.damage.launch_active = false;
-        self.damage.pull_active = false;
-        self.damage.hit_wall_normal = None;
-        self.damage.ceiling_hit = false;
+        self.lose_throw();
 
         self.change_state(target_state);
 
@@ -1763,7 +1780,7 @@ impl Fighter {
 
         // Airborne launch states (`DamageAir`, `BlowDown`, `FloatDown`):
         // initialize launch velocity & gravity (`MobStateUtil::ReadVelocity`).
-        if target_state.is_air_damage_state() {
+        if target_state.is_air_damage_state() || target_state == MobStateId::DualStarterDamage {
             let (vel, accel) =
                 calc_throw_velocity(self, Some(attacker_facing), attacker_thrown, Some(terrain));
             self.move_velocity = vel;

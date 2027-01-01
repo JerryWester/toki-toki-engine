@@ -2750,9 +2750,9 @@ fn load_fighter(
     cpk: &mut CpkReader<BufReader<File>>,
     code: &str,
 ) -> Result<LoadedFighter, Box<dyn std::error::Error>> {
-    let [supers, awoken] =
-        ["TOKI_SUPERS", "TOKI_AWOKEN"].map(|name| std::env::var(name).unwrap_or_default());
-    let others = OtherSkills::parse(&supers, &awoken)?;
+    let [supers, ultimates, awoken] = ["TOKI_SUPERS", "TOKI_ULTIMATES", "TOKI_AWOKEN"]
+        .map(|name| std::env::var(name).unwrap_or_default());
+    let others = OtherSkills::parse(&supers, &ultimates, &awoken)?;
     let user = code;
     let skills = load_skills(cpk, user, 0, &others)?;
     let form = skills[AWOKEN_SLOT]

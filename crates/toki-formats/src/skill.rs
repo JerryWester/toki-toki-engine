@@ -33,6 +33,8 @@ const CATEGORY_COUNT: usize = 6;
 /// The first id in each table.
 const FIRST_IDS: [i16; CATEGORY_COUNT] = [0, 5000, 10000, 15000, 20000, 25000];
 const SUPER_SLOTS: usize = 4;
+/// After the ultimates.
+const EVASIVE_SLOT: usize = 6;
 /// The ki blasts of basic attacks.
 pub const BLAST_SLOT: usize = 7;
 pub const AWOKEN_SLOT: usize = 8;
@@ -469,7 +471,7 @@ pub fn first_id(slot: usize) -> i16 {
 /// file names. Those that don't exist change nothing.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OtherSkills {
-    /// From the first slot on.
+    /// From the first slot on, and after the supers the ultimates.
     pub supers: Vec<i16>,
     pub awoken: Option<i16>,
     /// The skills of all slots, by their ids ([`SkillSpec::id`]), -1 for none.
@@ -487,8 +489,8 @@ impl OtherSkills {
     };
 
     /// Reads numbers of supers, such as `204,1240` for "Fighting Pose K" and
-    /// "Do or Die", and the number of an awoken skill.
-    pub fn parse(supers: &str, awoken: &str) -> std::result::Result<Self, String> {
+    /// "Do or Die", numbers of ultimates, and the number of an awoken skill.
+    pub fn parse(supers: &str, ultimates: &str, awoken: &str) -> std::result::Result<Self, String> {
         let number = |n: &str| n.parse().map_err(|_| format!("{n} is not a skill"));
         let numbers = |text: &'_ str| {
             let numbers = text.split(',').map(str::trim).filter(|n| !n.is_empty());
@@ -496,8 +498,13 @@ impl OtherSkills {
                 .map(number)
                 .collect::<std::result::Result<Vec<_>, _>>()
         };
+        let (mut supers, ultimates) = (numbers(supers)?, numbers(ultimates)?);
+        if !ultimates.is_empty() {
+            supers.resize(SUPER_SLOTS, -1);
+            supers.extend(ultimates);
+        }
         Ok(Self {
-            supers: numbers(supers)?,
+            supers,
             awoken: numbers(awoken)?.first().copied(),
             ids: None,
         })
@@ -506,7 +513,7 @@ impl OtherSkills {
     fn number(&self, slot: usize) -> Option<i16> {
         match slot {
             AWOKEN_SLOT => self.awoken,
-            0..SUPER_SLOTS => self.supers.get(slot).copied(),
+            0..EVASIVE_SLOT => self.supers.get(slot).copied(),
             _ => None,
         }
     }

@@ -56,7 +56,7 @@ played back nor written over, and the battle is not recorded. Two windows on
 one machine need two file names.
 
 The stage and the fighters come from the file, so `TOKI_STAGE` only matters for
-recording, and so do `TOKI_SUPERS`, `TOKI_AWOKEN` and `TOKI_SUPER_SOUL`.
+recording, and so do `TOKI_SUPERS`, `TOKI_ULTIMATES`, `TOKI_AWOKEN` and `TOKI_SUPER_SOUL`.
 PageUp and PageDown do nothing while `TOKI_REPLAY` is set.
 
 ## Who fights

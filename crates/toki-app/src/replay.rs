@@ -394,7 +394,7 @@ mod tests {
         assert_eq!(mode.stage(), None);
         assert_eq!(mode.fighters(), None);
         let mut goku = Fighter::new("GOK", 1);
-        goku.others = OtherSkills::parse("204,1240", "5").unwrap();
+        goku.others = OtherSkills::parse("204,1240", "1501", "5").unwrap();
         goku.others.ids = Some([1, 2, 3, 4, 5000, 5001, 10000, 21000, -1]);
         goku.super_soul = Some(30);
         let mut character = Character::new("Ann", Race::Namekian);

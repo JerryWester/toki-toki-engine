@@ -3,6 +3,7 @@ use std::sync::Arc;
 use glam::Vec3;
 use toki_formats::chara_stats::{BattleSetting, CharaStats};
 use toki_formats::collision::layer;
+use toki_formats::combination::Price;
 
 use crate::ai::{AiControl, AiData, BattleAi};
 use crate::aim::Aim;
@@ -15,11 +16,12 @@ use crate::command::{
 };
 use crate::damage::DamageState;
 use crate::dokabaki::Clash;
+use crate::dual::{self, DualPart, RECEIVER_JOIN, RECEIVER_START};
 use crate::forms::{Form, FormChara, FormContext};
 use crate::grab::GrabState;
 use crate::imposed::Imposed;
 use crate::input::{PlayerInput, buttons};
-use crate::mob_action::{BacSet, MobAction, SkillInfo};
+use crate::mob_action::{BacSet, MobAction, SkillInfo, skill_bank_slot};
 use crate::mob_move::{HomingPath, LockTarget, TURN_RATE, rotate_y};
 use crate::mob_state::{
     ActivatorContext, Homebrew, MobShareState, MobStateId, PendingState,
@@ -128,6 +130,8 @@ pub struct Fighter {
     pub damage: DamageState,
     /// Grab / lock-skill state (`Mob::m_sub_a10`).
     pub grab: GrabState,
+    /// Its part in a DUAL ultimate.
+    pub dual: DualPart,
     /// Whether the current lock-on target is in an airborne damage state (`Mob::vf57` bit `0x100000`).
     pub(crate) target_air_damage: bool,
     /// The share of its health that the lock-on target has left.
@@ -315,6 +319,9 @@ pub(crate) struct FighterMobView<'a> {
     shot_just_guarded: bool,
     vanish_lock: f32,
     evasive_lock: Option<f32>,
+    /// [`crate::DualPart::can_join`].
+    can_join_dual: bool,
+    is_bound_by_dual: bool,
     target_air_damage: bool,
     target_health: Option<f32>,
     target_sealed: bool,
@@ -357,6 +364,31 @@ pub(crate) fn stamina_cost(entry: &BcmEntry, rate: f32) -> f32 {
 const COUNTER_WINDOW: u32 = 0x10;
 
 impl FighterMobView<'_> {
+    /// Whether one of the two blows of a DUAL ultimate is open to it, and it
+    /// can pay for that.
+    fn can_strike_dual_blow(&self, slot: BcmSlot, entry: &BcmEntry) -> bool {
+        let bac = self.action.bac();
+        let is_open = match entry.receiver_type {
+            RECEIVER_START => {
+                let info = slot.skill_index().and_then(|i| bac.skill_info[i].as_ref());
+                entry.button_mask != 0 && info.is_some_and(|skill| skill.dual.is_some())
+            }
+            _ => self.can_join_dual,
+        };
+        is_open
+            && dual::price(entry, bac).is_some_and(|price| match price {
+                Price::Ki(ki) => self.has_free(free::KI) || self.ki >= f32::from(ki),
+                Price::Health(health) => {
+                    self.has_free(free::HEALTH) || self.health > f32::from(health)
+                }
+                Price::Stamina(stamina) => {
+                    self.has_free(free::STAMINA)
+                        || !self.stamina_broken
+                            && self.stamina >= f32::from(stamina) * self.stamina_cost_rate
+                }
+            })
+    }
+
     /// [`Fighter::is_free`].
     fn has_free(&self, what: u32) -> bool {
         self.perks.has_free(what) || self.forbidden & what != 0
@@ -442,10 +474,17 @@ impl CommandMob for FighterMobView<'_> {
         if resolved.receiver_type == 5 && self.is_swaying {
             return false;
         }
-        // Attacks with a partner, which a 1v1 never has (Guard + Heavy).
-        if matches!(resolved.receiver_type, 11 | 12) {
-            return false;
-        }
+        // The two blows of a DUAL ultimate have prices of their own.
+        let cheaper;
+        let resolved = if matches!(resolved.receiver_type, RECEIVER_START | RECEIVER_JOIN) {
+            if !self.can_strike_dual_blow(slot, resolved) {
+                return false;
+            }
+            cheaper = dual::without_costs(resolved);
+            &cheaper
+        } else {
+            resolved
+        };
         // Ki cost & threshold (`Mob::vf57`, lines 13970..13995).
         let is_awoken = match slot.skill_index() {
             Some(index) => index == 8,
@@ -566,6 +605,9 @@ impl CommandMob for FighterMobView<'_> {
         activator_conditions_allow(resolved.cancel_flags, &ctx)
     }
     fn check_bcm_bac_entry(&self, states: u32, entry: &BcmEntry) -> bool {
+        if self.is_bound_by_dual {
+            return false;
+        }
         // An action that lets the fighter move again counts as idle.
         let frame = self.action.command_frame() >> 16;
         let open = |mask| self.action.is_active() && self.action.is_in_cancel_window(mask, frame);
@@ -670,6 +712,7 @@ impl Fighter {
             stats: MobStats::default(),
             damage: DamageState::new(id),
             grab: GrabState::default(),
+            dual: DualPart::default(),
             target_air_damage: false,
             target_health: None,
             target_sealed: false,
@@ -766,6 +809,22 @@ impl Fighter {
             .flatten()
     }
 
+    /// Whose animations the playing clip is from, if not its own: as
+    /// [`Self::grab_anim_owner`], and in a DUAL ultimate the one whose skill
+    /// it is, but for the clips of the skill alone.
+    pub fn anim_owner(&self, ean_type: i16) -> Option<u32> {
+        if skill_bank_slot(ean_type).is_some() && self.dual_skill_owner().is_some() {
+            return self.dual_skill_owner();
+        }
+        self.grab_anim_owner()
+    }
+
+    /// The fighter whose skill it plays in a DUAL ultimate, if not its own.
+    pub fn dual_skill_owner(&self) -> Option<u32> {
+        let borrows = self.state.id.is_dual() && self.mob_action.is_borrowing_bac();
+        self.dual.owner_id.filter(|_| borrows)
+    }
+
     /// The way the body is seen to face: [`Self::facing`] plus the turn of the
     /// playing clip, which the facing takes over only when the action ends.
     fn body_facing(&self) -> Vec3 {
@@ -801,6 +860,8 @@ impl Fighter {
             shot_just_guarded: self.damage.shot_just_guarded,
             vanish_lock: self.damage.vanish_lock,
             evasive_lock: self.grab.evasive_lock,
+            can_join_dual: self.dual.can_join,
+            is_bound_by_dual: self.is_bound_by_dual(),
             target_air_damage: self.target_air_damage,
             target_health: self.target_health,
             target_sealed: self.target_sealed,
@@ -931,6 +992,8 @@ impl Fighter {
             shot_just_guarded: self.damage.shot_just_guarded,
             vanish_lock: self.damage.vanish_lock,
             evasive_lock: self.grab.evasive_lock,
+            can_join_dual: self.dual.can_join,
+            is_bound_by_dual: self.is_bound_by_dual(),
             target_air_damage: self.target_air_damage,
             target_health: self.target_health,
             target_sealed: self.target_sealed,
@@ -970,6 +1033,9 @@ impl Fighter {
         const CONDITION_GROUND: u32 = 0x1;
         const CONDITION_AIR: u32 = 0x2;
         let entry = result.resolved?;
+        if let Some((_, action)) = dual::blow_of(&entry, result.skill_slot()) {
+            return Some(action);
+        }
         let base = result.action_base()?;
         let mut id = entry.bac_id as i32 + base;
         if let Some(air_id) = entry.air_bac_id() {
@@ -1233,10 +1299,16 @@ impl Fighter {
         // `MobStateCheckWallCollision(0.5)`).
         self.damage.ceiling_hit = matches!(
             self.state.id,
-            MobStateId::BlowDown | MobStateId::SpinDown | MobStateId::FloatDown
+            MobStateId::BlowDown
+                | MobStateId::SpinDown
+                | MobStateId::FloatDown
+                | MobStateId::DualStarterDamage
         ) && self.hits_ceiling(terrain, ceiling, 2.0);
         self.damage.hit_wall_normal = None;
-        if self.state.id == MobStateId::BlowDown {
+        if matches!(
+            self.state.id,
+            MobStateId::BlowDown | MobStateId::DualStarterDamage | MobStateId::DualTargetFlight
+        ) {
             let horiz = Vec3::new(self.move_velocity.x, 0.0, self.move_velocity.z);
             if horiz.length_squared() > 1e-4 {
                 let dir = horiz.normalize();
@@ -1334,6 +1406,7 @@ impl Checksum for Fighter {
             stats,
             damage,
             grab,
+            dual,
             target_air_damage,
             target_health,
             target_sealed,
@@ -1424,6 +1497,9 @@ impl Checksum for Fighter {
         stats.checksum(h);
         damage.checksum(h);
         grab.checksum(h);
+        if *dual != DualPart::default() {
+            dual.checksum(h);
+        }
         target_air_damage.checksum(h);
         target_health.checksum(h);
         target_sealed.checksum(h);

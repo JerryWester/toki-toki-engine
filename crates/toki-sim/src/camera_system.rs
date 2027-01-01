@@ -548,14 +548,19 @@ impl CameraSystem {
                     .filter(|_| item.flags & camera_flags::AT_TARGET != 0)
                     .unwrap_or(index);
                 self.walls_end |= !matches!(item.kind, kind::MOTION_CMN | kind::MOTION_EVENT);
-                let action = &world.fighters[index].mob_action;
-                let clip = action
-                    .bac()
-                    .camera_bank(item.kind, action.active_skill_slot());
+                let fighter = &world.fighters[index];
+                let action = &fighter.mob_action;
+                // All in a DUAL ultimate use the skill of the one who began it.
+                let bac = if fighter.state.id.is_dual() {
+                    action.active_bac()
+                } else {
+                    action.bac()
+                };
+                let clip = bac.camera_bank(item.kind, action.active_skill_slot());
                 let own_camera = item.kind == kind::MOTION_SKILL
                     && usize::try_from(action.active_skill_slot())
                         .ok()
-                        .and_then(|slot| action.bac().skill_info.get(slot)?.as_ref())
+                        .and_then(|slot| bac.skill_info.get(slot)?.as_ref())
                         .is_some_and(|skill| skill.own_camera);
                 if let Some(clip) = clip.and_then(|b| b.clip(item.ean_index)) {
                     let is_scene = item.kind == kind::MOTION_EVENT;

@@ -340,6 +340,13 @@ impl BattleSound {
                     w.sound.change_banks(banks.clone());
                 }
             }
+            let lender = fighter.dual_skill_owner();
+            let lent = lender.and_then(|id| {
+                let skills = &self.banks.fighters.get(&id)?.skills;
+                let slot = usize::from(fighter.dual.skill_slot());
+                Some((slot, skills.get(slot)?.clone()))
+            });
+            w.sound.lend_skill(lent);
             w.note_state(fighter, &scene(fighter));
             w.note_action(fighter, online, &scene(fighter), &mut self.random);
         }

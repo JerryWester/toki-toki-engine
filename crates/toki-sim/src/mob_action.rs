@@ -38,6 +38,7 @@ use toki_formats::bac::{
 };
 use toki_formats::bdm::BdmFile;
 use toki_formats::bsa::BsaFile;
+use toki_formats::combination::Combinations;
 use toki_formats::ean::{Ean, EanNode, KeyframeTrack};
 use toki_formats::esk::BoneTransform;
 use toki_formats::event_motions;
@@ -46,6 +47,7 @@ use toki_formats::skill::{AwokenNames, SkillAsset, SkillChanges, Transformation}
 
 use crate::camera_motion::CameraBank;
 use crate::checksum::{Checksum, StateHasher};
+use crate::dual::DualMove;
 use crate::hit::BdmBank;
 use crate::math;
 use crate::pose::{Rig, SLOT_BASE, SLOT_CHEST, SLOT_PELVIS};
@@ -357,6 +359,8 @@ pub struct SkillInfo {
     pub own_camera: bool,
     /// Its throw catches fighters that dodge basic attacks by themselves.
     pub catches_dodgers: bool,
+    /// The attack of two fighters that it is.
+    pub dual: Option<DualMove>,
 }
 
 /// A fighter's BAC files and the animation banks they play. Static data,
@@ -402,6 +406,10 @@ pub struct BacSet {
     pub common_shots: Option<Arc<ShotBank>>,
     /// Everything that skills can do to their user's stats.
     pub power_ups: Option<Arc<PowerUps>>,
+    /// All DUAL ultimates. Set before the skills.
+    pub duals: Option<Arc<Combinations>>,
+    /// The ids of those that the character knows in this skill set.
+    pub known_duals: Vec<i16>,
     /// What replaces this set while the awoken skill has the fighter
     /// transformed. Most have none.
     pub form: Option<Arc<BacSet>>,
@@ -445,6 +453,8 @@ impl Default for BacSet {
             skill_shots: Default::default(),
             common_shots: None,
             power_ups: None,
+            duals: None,
+            known_duals: Vec::new(),
             form: None,
             has_form_skills: false,
             share_base: SLOT_BASE_IDS[slot::CHARA],
@@ -470,7 +480,11 @@ impl BacSet {
         self.skill_bdm[index] = skill.bdm.clone();
         self.skill_anims[index] = skill.ean.as_ref().map(|e| AnimBank::from_ean(e, rig));
         self.skill_cameras[index] = skill.cam_ean.as_ref().map(CameraBank::from_ean);
+        let code = &skill.def.spec.code;
+        let duals = self.duals.as_ref();
+        let dual = duals.and_then(|all| Some(DualMove::new(all.skill(code)?, skill.bcm.as_ref())));
         self.skill_info[index] = Some(SkillInfo {
+            dual,
             name: skill.display_name().to_owned(),
             code: skill.def.spec.code.clone(),
             awoken_names: skill.awoken_names.clone(),
@@ -529,6 +543,20 @@ impl BacSet {
         }
         form.has_form_skills = true;
         self.form = Some(Arc::new(form));
+    }
+
+    /// This set with the skill that `other` has in a slot. In a DUAL ultimate
+    /// all play the skill of the one who began it, each with the character's
+    /// own animations (`MobCombi::Begin`, 0x140109e20, and `PlayStep`).
+    pub(crate) fn with_skill_of(&self, other: &Self, index: usize) -> Self {
+        let mut set = self.clone();
+        set.slots[slot::SKILL0 + index] = other.slots[slot::SKILL0 + index].clone();
+        set.skill_bdm[index] = other.skill_bdm[index].clone();
+        set.skill_anims[index] = other.skill_anims[index].clone();
+        set.skill_cameras[index] = other.skill_cameras[index].clone();
+        set.skill_info[index] = other.skill_info[index].clone();
+        set.skill_shots[index] = other.skill_shots[index].clone();
+        set
     }
 
     /// The set of the form so far, or one like this.

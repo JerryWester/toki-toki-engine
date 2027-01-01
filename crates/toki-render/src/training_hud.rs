@@ -20,11 +20,9 @@ use toki_formats::emb::Emb;
 use toki_formats::ems::{Blend, Ems, Pose, Sprite, sort_sprites};
 use toki_sim::{BattleWorld, ButtonMap, Fighter, HEALTH_SHOWN};
 
-use crate::button_text::{ButtonSet, Control, PLUS, Way, font_pictures};
+use crate::button_text::{ButtonSet, Control, PLUS, Way, button_pictures};
 use crate::frame_data::{FrameData, Frames};
-use crate::grip_pictures;
 use crate::hud::{self, Align, HudPlace, HudText, Side};
-use crate::menu::movie_textures;
 
 /// Which of the displays show, in the order of the game's setting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -126,12 +124,9 @@ impl TrainingHudArt {
         });
         let mut textures = textures.collect::<Result<Vec<_>, _>>().map_err(failed)?;
 
-        let (numbers, indices): (Vec<_>, Vec<_>) = font_pictures().chain([PLUS]).unzip();
-        let pictures = movie_textures(font, &indices);
-        let pictures = pictures.map_err(|e| format!("{}: {e}", Self::PATHS[2]))?;
-        let grips = grip_pictures::all().map(|(_, number, image)| (number, image));
+        let pictures = button_pictures(font).map_err(|e| format!("{}: {e}", Self::PATHS[2]))?;
         let mut icons = HashMap::new();
-        for (number, image) in numbers.into_iter().zip(pictures).chain(grips) {
+        for (number, image) in pictures {
             icons.insert(number, textures.len());
             textures.push(image);
         }
@@ -738,6 +733,7 @@ mod tests {
     use toki_sim::{PlayerInput, TrainingSettings};
 
     use super::*;
+    use crate::button_text::font_pictures;
     use crate::hud_font::HudFont;
 
     /// Art with the nodes of the displays and nothing on them.

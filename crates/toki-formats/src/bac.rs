@@ -436,6 +436,31 @@ pub struct BacPostEffect {
     pub offset: [f32; 3],
 }
 
+/// One of the two fighters that a [`BacDualSkill`] moves.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct BacDualSide {
+    /// The bone of the acting fighter that the other one is put at.
+    pub bone: u16,
+    /// Who is moved: 1 the starter, 2 the target, 3 the partner, 0 nobody.
+    pub who: i16,
+    /// The bone of the moved one that gets there.
+    pub moved_bone: u16,
+    pub offset: [f32; 3],
+}
+
+/// Type `0x18`: what goes on between the fighters of a DUAL ultimate
+/// (`0x38` bytes, `MobAction::vf34`, 0x1400f8c10).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BacDualSkill {
+    pub hdr: BacItemHeader,
+    pub flags: u32,
+    pub sides: [BacDualSide; 2],
+    /// The entry of the same file that comes next, or -1 to end.
+    pub next: i16,
+    /// How it ends: 0 standing, 1 bouncing off the ground, 2 lying.
+    pub end: i16,
+}
+
 /// Type `0x11`: ThrowHandler (`0x20` bytes, `BacType11Throw`, `MobAction.cpp:3280`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BacThrowHandler {
@@ -576,6 +601,7 @@ pub enum BacTypeItems {
     Physics(Vec<BacPhysics>),
     AuraEffect(Vec<BacAuraEffect>),
     HomingMovement(Vec<BacHomingMovement>),
+    DualSkill(Vec<BacDualSkill>),
     EyeMovement(Vec<BacEyeMovement>),
     Transparency2(Vec<BacTransparency2>),
     ChargeB(Vec<BacCharge>),
@@ -609,6 +635,7 @@ impl BacTypeItems {
             Self::Physics(_) => bac_type::PHYSICS,
             Self::AuraEffect(_) => bac_type::AURA_EFFECT,
             Self::HomingMovement(_) => bac_type::HOMING_MOVEMENT,
+            Self::DualSkill(_) => bac_type::DUAL_SKILL,
             Self::EyeMovement(_) => bac_type::EYE_MOVEMENT,
             Self::Transparency2(_) => bac_type::TRANSPARENCY_2,
             Self::ChargeB(_) => bac_type::CHARGE_B,
@@ -642,6 +669,7 @@ impl BacTypeItems {
             Self::Physics(v) => v.len(),
             Self::AuraEffect(v) => v.len(),
             Self::HomingMovement(v) => v.len(),
+            Self::DualSkill(v) => v.len(),
             Self::EyeMovement(v) => v.len(),
             Self::Transparency2(v) => v.len(),
             Self::ChargeB(v) => v.len(),
@@ -783,6 +811,7 @@ pub fn known_item_stride(type_id: u16) -> Option<usize> {
         bac_type::PHYSICS => Some(0x20),
         bac_type::AURA_EFFECT => Some(0x10),
         bac_type::HOMING_MOVEMENT => Some(0x30),
+        bac_type::DUAL_SKILL => Some(0x38),
         bac_type::EYE_MOVEMENT => Some(0x20),
         bac_type::TRANSPARENCY_2 => Some(0x40),
         bac_type::CHARGE_B => Some(0x10),
@@ -1173,6 +1202,28 @@ fn parse_type_items(d: &[u8], type_id: u16, count: u16, data_off: u64) -> Result
             }
             Ok(BacTypeItems::AuraEffect(out))
         }
+        bac_type::DUAL_SKILL => {
+            let mut out = Vec::with_capacity(n);
+            for i in 0..n {
+                let o = base + i * 0x38;
+                let side = |at: usize| -> Result<BacDualSide> {
+                    Ok(BacDualSide {
+                        bone: u16_at(d, at)?,
+                        who: i16_at(d, at + 2)?,
+                        moved_bone: u16_at(d, at + 4)?,
+                        offset: f32s_at::<3>(d, at + 8)?,
+                    })
+                };
+                out.push(BacDualSkill {
+                    hdr: BacItemHeader::parse(d, o)?,
+                    flags: u32_at(d, o + 0x08)?,
+                    sides: [side(o + 0x0C)?, side(o + 0x20)?],
+                    next: i16_at(d, o + 0x34)?,
+                    end: i16_at(d, o + 0x36)?,
+                });
+            }
+            Ok(BacTypeItems::DualSkill(out))
+        }
         bac_type::HOMING_MOVEMENT => {
             let mut out = Vec::with_capacity(n);
             for i in 0..n {
@@ -1316,6 +1367,7 @@ fn empty_type_items(type_id: u16, count: u16, data_off: u64) -> BacTypeItems {
         bac_type::PHYSICS => BacTypeItems::Physics(Vec::new()),
         bac_type::AURA_EFFECT => BacTypeItems::AuraEffect(Vec::new()),
         bac_type::HOMING_MOVEMENT => BacTypeItems::HomingMovement(Vec::new()),
+        bac_type::DUAL_SKILL => BacTypeItems::DualSkill(Vec::new()),
         bac_type::EYE_MOVEMENT => BacTypeItems::EyeMovement(Vec::new()),
         bac_type::TRANSPARENCY_2 => BacTypeItems::Transparency2(Vec::new()),
         bac_type::CHARGE_B => BacTypeItems::ChargeB(Vec::new()),

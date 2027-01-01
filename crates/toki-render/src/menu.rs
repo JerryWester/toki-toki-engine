@@ -388,7 +388,6 @@ impl Buttons {
         )
     }
 
-    #[cfg(test)]
     pub(crate) fn of(pictures: impl Iterator<Item = (u16, (usize, [f32; 2]))>) -> Self {
         Self(pictures.collect())
     }

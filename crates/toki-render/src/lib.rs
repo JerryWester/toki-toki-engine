@@ -14,6 +14,7 @@ mod dialog;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod display;
 pub mod distortion;
+pub mod dual_hud;
 pub mod frame_data;
 pub mod game_shader;
 pub mod gauge;
@@ -85,6 +86,7 @@ use crate::combo_counter::{ComboCounter, ComboCounterArt};
 use crate::cut_in::{CutInArt, CutIns};
 use crate::demo_text::DemoTextArt;
 use crate::distortion::DistortionPass;
+use crate::dual_hud::{DualHud, DualHudArt};
 use crate::game_shader::GameShaderCache;
 use crate::gauge::{GaugeArt, Gauges};
 use crate::heat_haze::HeatHazePass;
@@ -192,6 +194,8 @@ pub struct Renderer {
     shows_frame_data: bool,
     cut_ins: Option<(CutIns, SpritePass)>,
     demo_text: Option<(DemoTextArt, SpritePass)>,
+    /// The pass is there once the art is.
+    dual_hud: (DualHud, Option<SpritePass>),
     /// What casts say in a quest, with the sizes of the textures.
     talk: Option<(TalkArt, Vec<[u32; 2]>, SpritePass)>,
     quest_result: Option<QuestResultLayer>,
@@ -510,6 +514,7 @@ impl Renderer {
             shows_frame_data: false,
             cut_ins: None,
             demo_text: None,
+            dual_hud: Default::default(),
             talk: None,
             quest_result: None,
             white,
@@ -722,6 +727,13 @@ impl Renderer {
         self.demo_text = Some((art, pass));
     }
 
+    /// Draws the banner of DUAL ultimates with the game's art from now on.
+    pub fn set_dual_hud_art(&mut self, art: DualHudArt) {
+        let pass = SpritePass::new(&self.device, &self.queue, self.gamma_format, &art.textures);
+        self.dual_hud.0.set_art(art);
+        self.dual_hud.1 = Some(pass);
+    }
+
     /// Shows what is said in a quest, until the next battle.
     pub fn set_talk_art(&mut self, art: Option<TalkArt>) {
         self.talk = art.map(|art| {
@@ -867,6 +879,7 @@ impl Renderer {
         if let Some((displays, _)) = &mut self.training_hud {
             displays.restart();
         }
+        self.dual_hud.0.restart();
         if let Some((cut_ins, _)) = &mut self.cut_ins {
             cut_ins.restart();
         }
@@ -1233,8 +1246,9 @@ impl Renderer {
             let mut vfx_owners: HashMap<u32, VfxOwnerState> = HashMap::new();
             for fighter in &world.fighters {
                 let clip = fighter.mob_action.current_clip();
-                let borrowed = fighter.grab_anim_owner().and_then(|owner_id| {
-                    let ean = self.characters.get(&owner_id)?.ean(clip?.0)?;
+                let borrowed = clip.and_then(|clip| {
+                    let owner_id = fighter.anim_owner(clip.0)?;
+                    let ean = self.characters.get(&owner_id)?.ean(clip.0)?;
                     Some((owner_id, ean))
                 });
                 if let Some(chara) = self.characters.get_mut(&fighter.id) {
@@ -1663,6 +1677,14 @@ impl Renderer {
                 let own = self.pad_buttons.as_ref();
                 text.extend(fighter.and_then(|f| hud::skill_menu(f, own)));
             }
+            let (dual_hud, pass) = &mut self.dual_hud;
+            dual_hud.update(world, player);
+            let width = |line: &str, letters: f32| self.hud.text_width(line, letters, size);
+            let banner = dual_hud.draw(self.pad_buttons.as_ref(), size, width);
+            if let Some(pass) = pass {
+                layers.push((pass, banner.sprites.into()));
+            }
+            text.extend(banner.text);
             if let Some(quest) = &world.quest
                 && !has_clock
             {

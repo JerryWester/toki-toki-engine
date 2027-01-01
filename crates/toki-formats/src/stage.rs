@@ -41,6 +41,11 @@ pub fn eve_map_path(code: &str) -> String {
     format!("{STAGE_ROOT}/{code}_EVE.map")
 }
 
+/// Archive path to the places where DUAL ultimates end up (`CMB_PNT_*`).
+pub fn combination_map_path(code: &str) -> String {
+    format!("{STAGE_ROOT}/{code}_CMB.map")
+}
+
 /// Archive path to the places that quests use on a stage.
 pub fn quest_map_path(code: &str) -> String {
     format!("{STAGE_ROOT}/{code}_QST.map")
@@ -274,6 +279,21 @@ impl StageDef {
                     forward: obj.forward().into(),
                 },
             );
+        }
+    }
+
+    /// The places for DUAL ultimates, from the file at [`combination_map_path`].
+    /// Some of these files hold a copy of the stage's other objects too, which
+    /// don't count.
+    pub fn add_dual_places(&mut self, fmp: &Fmp) {
+        for obj in &fmp.objects {
+            if obj.name.starts_with("CMB_PNT_") {
+                let marker = SpawnMarker {
+                    position: obj.position().into(),
+                    forward: obj.forward().into(),
+                };
+                self.markers.insert(obj.name.clone(), marker);
+            }
         }
     }
 
