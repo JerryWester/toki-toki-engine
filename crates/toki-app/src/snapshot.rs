@@ -53,14 +53,14 @@ const SEARCHING: &str = "Searching for an opponent.";
 const SETTLED: u32 = 60;
 
 const USAGE: &str = "usage: toki-battle-snap <data.cpk> <out.png> --script SCRIPT --ticks N[,N...]
-    [--stage CODE] [--size WxH] [--training DISPLAYS] [--distance M] [--height M] [--eye X,Y,Z --look X,Y,Z] [--menu PRESSES[,...]]
+    [--stage CODE] [--size WxH] [--training DISPLAYS] [--distance M] [--height M] [--eye X,Y,Z --look X,Y,Z] [--follow yes] [--physics no] [--menu PRESSES[,...]]
        toki-battle-snap <data.cpk> <out.wav> --script SCRIPT --ticks LAST [...]
 Several ticks save out_N.png each; the sound goes up to the last. --distance puts the target that far ahead,
 --training all, count, input or hidden plays in training mode with those displays.
 +frames behind it, as in all+frames, shows the frame data too.
 --height lifts the first fighter into the air above it. --eye and --look
 place the camera from the first fighter's feet: right, up and towards the target; without them the
-battle camera films. --menu shows the pause menu after these presses: u, d, l and r for the directions,
+battle camera films. --follow yes has them go with the fighter. --physics no has hair and cloth hang still. --menu shows the pause menu after these presses: u, d, l and r for the directions,
 a, b, x and y for the buttons, - for none. Several save out_menu_N.png each. With +N at the end, N frames
 after the last press, while the menu still moves.
        toki-battle-snap <data.cpk> <out.png> --select PRESSES[,...] [--size WxH]
@@ -118,6 +118,10 @@ struct Options {
     /// How many fighters are in each team, in battles and select screens.
     teams: Vec<usize>,
     view: Option<(Vec3, Vec3)>,
+    /// The view goes with the first fighter.
+    follow: bool,
+    /// Hair and cloth swing.
+    physics: bool,
     /// One picture for each of these.
     menus: Vec<(Vec<Press>, u32)>,
     modes: Vec<(Vec<Press>, u32)>,
@@ -694,6 +698,8 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Error> {
         out_first: None,
         teams: Vec::new(),
         view: None,
+        follow: false,
+        physics: true,
         menus: Vec::new(),
         modes: Vec::new(),
         rooms: Vec::new(),
@@ -781,6 +787,8 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Error> {
                 let menu = |text| presses(text, select_press);
                 o.selects = value.split(',').map(menu).collect::<Result<_, _>>()?;
             }
+            "--physics" => o.physics = value != "no",
+            "--follow" => o.follow = value == "yes",
             "--eye" => eye = Some(vec3(&value)?),
             "--look" => look = Some(vec3(&value)?),
             _ => return Err(USAGE.into()),
@@ -1063,6 +1071,7 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), Error> {
     let (width, height) = o.size;
     let mut renderer = pollster::block_on(Renderer::offscreen(width, height))?;
     upload_bundle(&mut renderer, &bundle, &mut || None);
+    renderer.set_physics(o.physics);
     renderer.set_training_display(o.training.unwrap_or_default(), o.frame_data);
     // Nobody hears it, but the voices move the mouths.
     let (player, mut mixer) = toki_audio::mixer::mixer(SOUND_RATE);
@@ -1075,7 +1084,7 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), Error> {
     }
     let mut menu_seconds = 0.0;
 
-    let feet = world.fighters[0].position - Vec3::Y * FIGHTER_HALF_HEIGHT;
+    let mut feet = world.fighters[0].position - Vec3::Y * FIGHTER_HALF_HEIGHT;
     let ahead = world.fighters[0].facing.with_y(0.0).normalize_or(Vec3::Z);
     let right = Vec3::Y.cross(ahead);
     let mut camera = BattleCamera::default();
@@ -1131,6 +1140,9 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), Error> {
             let subject = watching.subject(world.player_index);
             camera.alone = cameras.alone(&world, subject);
             camera.inside = cameras.inside(subject);
+            if o.follow {
+                feet = world.fighters[0].feet();
+            }
             if let Some((eye, look)) = o.view {
                 let place = |p: Vec3| feet + right * p.x + Vec3::Y * p.y + ahead * p.z;
                 camera.eye = place(eye);
