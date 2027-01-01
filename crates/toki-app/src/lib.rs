@@ -69,7 +69,7 @@ use controls::{ControlMode, ControlSettings, DeviceState};
 use creator::Creator;
 #[cfg(not(target_arch = "wasm32"))]
 use demonstration::Demonstrator;
-use gamepads::Gamepads;
+use gamepads::{Gamepads, Sample};
 use glam::Vec3;
 #[cfg(not(target_arch = "wasm32"))]
 use modes::ModeMenu;
@@ -285,6 +285,8 @@ struct App {
     gamepads: Gamepads,
     /// Of the player's own gamepad. Presentation only, as the cameras.
     vibration: Vibration,
+    /// What the gamepad does when its vibration is switched on.
+    sample: Sample,
     /// The player last used the gamepad, and not the keyboard or the mouse.
     uses_gamepad: bool,
     /// Player 1's keys, button layout and flick assist.
@@ -701,6 +703,7 @@ impl App {
             control_mode: ControlMode::Fighter,
             gamepads: Gamepads::new(),
             vibration: Vibration::default(),
+            sample: Sample::default(),
             uses_gamepad: false,
             controls,
             #[cfg(not(target_arch = "wasm32"))]
@@ -886,8 +889,9 @@ impl App {
         self.vibration.watch(view, self.local_player, shakes);
     }
 
-    /// Shakes the gamepad as the battle asks for, while it is played with it.
-    fn vibrate(&mut self) {
+    /// Shakes the gamepad as the battle asks for, while it is played with it,
+    /// or to show that its vibration was switched on.
+    fn vibrate(&mut self, seconds: f32) {
         #[cfg(not(target_arch = "wasm32"))]
         let is_in_front = self.focused;
         #[cfg(target_arch = "wasm32")]
@@ -897,7 +901,8 @@ impl App {
             && is_in_front
             && self.battle_ready
             && !self.is_paused();
-        let levels = is_on.then(|| self.vibration.levels());
+        let sample = self.sample.run(seconds).filter(|_| is_in_front);
+        let levels = sample.or_else(|| is_on.then(|| self.vibration.levels()));
         self.gamepads.vibrate(levels.unwrap_or_default());
     }
 
@@ -1914,6 +1919,9 @@ impl App {
         let before = std::mem::replace(&mut self.settings, menu.settings.clone());
         let now = &self.settings;
         saved_settings::save(&now.changes_since(&before));
+        if now.vibration != before.vibration {
+            self.sample = Sample::when(now.vibration);
+        }
         if now.camera != before.camera {
             self.controls.camera = now.camera;
             self.battle_cameras.set_options(now.camera);
@@ -3670,7 +3678,7 @@ impl ApplicationHandler<AppEvent> for App {
                     (self.sound.battle).listen(self.camera.eye, self.camera.target);
                     self.open_menu_after_battle();
                 }
-                self.vibrate();
+                self.vibrate(frame_dt);
                 if let Some(screen) = self.renderer.as_mut().and_then(Renderer::quest_result) {
                     screen.run(frame_dt);
                 }

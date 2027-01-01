@@ -162,7 +162,8 @@ front. As in the game it only shakes while the gamepad is what you play with: a
 key or a mouse button ends that, and the gamepad's next input starts it again.
 Replays do not shake it.
 
-**Vibration** in Options, Game Settings switches it off. The log says whether the
+**Vibration** in Options, Game Settings switches it off. Switching it on shakes the gamepad
+at half strength for half a second, to show that it works. The log says whether the
 pad in use can vibrate. What some pads need for it, such as newer firmware, is in
 the [port's README](https://github.com/JerryWester/sdl3-cc-rs#what-works).
 

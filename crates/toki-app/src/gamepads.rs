@@ -115,6 +115,32 @@ impl Gamepads {
     }
 }
 
+/// A short vibration of half the strength, which shows that it is on. Not in
+/// the game.
+#[derive(Debug, Default)]
+pub struct Sample {
+    seconds_left: f32,
+}
+
+impl Sample {
+    const SECONDS: f32 = 0.5;
+    const LEVELS: (f32, f32) = (0.5, 0.5);
+
+    /// For a vibration that was switched on, or off, which ends it.
+    pub fn when(is_on: bool) -> Self {
+        Self {
+            seconds_left: if is_on { Self::SECONDS } else { 0.0 },
+        }
+    }
+
+    /// The motors for the next frame, which is this long.
+    pub fn run(&mut self, seconds: f32) -> Option<(f32, f32)> {
+        let is_running = self.seconds_left > 0.0;
+        self.seconds_left -= seconds;
+        is_running.then_some(Self::LEVELS)
+    }
+}
+
 /// A pad for the log.
 fn describe(gamepad: &Gamepad) -> String {
     let grips = [
@@ -195,6 +221,15 @@ mod tests {
         // The trigger stays held at 70 %, but doesn't begin there.
         let state = read(|_| false, axis, pad::RT);
         assert_eq!(state.buttons, pad::RT);
+    }
+
+    #[test]
+    fn switching_on_vibrates_for_half_a_second() {
+        let mut sample = Sample::when(true);
+        let frames: Vec<_> = (0..4).map(|_| sample.run(0.25)).collect();
+        let half = Some((0.5, 0.5));
+        assert_eq!(frames, [half, half, None, None]);
+        assert_eq!(Sample::when(false).run(0.25), None);
     }
 
     /// The system tells about devices, and none of them stops the game.
