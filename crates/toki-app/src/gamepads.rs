@@ -1,4 +1,4 @@
-//! Reads the gamepad into a [`DeviceState`].
+//! Reads the gamepad into a [`DeviceState`], and shakes it.
 //!
 //! [sdl3-cc-rs](https://github.com/JerryWester/sdl3-cc-rs), a port of SDL3's
 //! controller code to Rust, reads all pads on all systems, with their grip
@@ -43,6 +43,8 @@ pub struct Gamepads {
     last: Option<(GamepadId, u32)>,
     /// The pad last reported as one with unknown buttons.
     unknown: Option<GamepadId>,
+    /// What the motors were last told, by the pad.
+    motors: Option<(GamepadId, (u16, u16))>,
 }
 
 impl Gamepads {
@@ -53,6 +55,7 @@ impl Gamepads {
             port: port.ok(),
             last: None,
             unknown: None,
+            motors: None,
         }
     }
 
@@ -89,6 +92,27 @@ impl Gamepads {
         self.last = Some((id, state.buttons));
         state
     }
+
+    /// Runs the large motor on the left and the small one on the right this
+    /// strongly, from 0 to 1, until it is told something else.
+    pub fn vibrate(&mut self, (left, right): (f32, f32)) {
+        let Some((id, _)) = self.last else {
+            return;
+        };
+        let strength = |level: f32| (level.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16;
+        let motors = (strength(left), strength(right));
+        let before = self.motors.filter(|(last, _)| *last == id);
+        if before.map_or((0, 0), |(_, motors)| motors) == motors {
+            return;
+        }
+        self.motors = Some((id, motors));
+        let gamepad = self.port.as_mut().and_then(|port| port.get_mut(id));
+        if let Some(gamepad) = gamepad.filter(|gamepad| gamepad.can_rumble())
+            && let Err(err) = gamepad.rumble(motors.0, motors.1, None)
+        {
+            log::warn!("the gamepad does not vibrate: {err}");
+        }
+    }
 }
 
 /// A pad for the log.
@@ -101,11 +125,15 @@ fn describe(gamepad: &Gamepad) -> String {
     ];
     let grips = grips.iter().filter(|grip| gamepad.has_button(**grip));
     format!(
-        "gamepad {:?} (vendor {:04x}, product {:04x}, {} grip buttons)",
+        "gamepad {:?} (vendor {:04x}, product {:04x}, {} grip buttons, {})",
         gamepad.name(),
         gamepad.vendor_id(),
         gamepad.product_id(),
         grips.count(),
+        match gamepad.can_rumble() {
+            true => "vibrates",
+            false => "no vibration",
+        },
     )
 }
 
@@ -175,5 +203,6 @@ mod tests {
         let mut pads = Gamepads::new();
         assert!(pads.port.is_some());
         pads.poll();
+        pads.vibrate((1.0, 0.5));
     }
 }

@@ -273,6 +273,10 @@ pub mod functions {
     pub const HOLD_LOOP: u16 = 0x00;
     /// Hides the body, as a vanish does.
     pub const HIDE: u16 = 0x06;
+    /// Shake the gamepad of the fighter's player.
+    pub const VIBRATE_WEAK: u16 = 0x08;
+    pub const VIBRATE_MIDDLE: u16 = 0x09;
+    pub const VIBRATE_STRONG: u16 = 0x0a;
     /// Attacks do not turn after the fighter.
     pub const UNTRACKED: u16 = 0x17;
     /// The same, but once the button is up the rest of the part is skipped.
