@@ -22,7 +22,10 @@
 //!
 //! - **Tone curve**: extended Reinhard, exposure 1, white point 32, in its
 //!   "premapped" form: undone and redone around the effects. Bloom is added
-//!   after it is redone, so the curve only shows in the bright pass.
+//!   after it is redone, so the curve only shows in the bright pass and while a
+//!   move changes the exposure ([`PostPass::set_exposure`]). Then the light is
+//!   multiplied before the bright pass (0x180100cc1) and before the curve is
+//!   redone (0x1800d9900), and the white point changes for all steps.
 //! - **Gamma**: 1.0, that is none. The scene image is gamma-space colour from
 //!   the shaders to the screen, and blending happens in gamma space too.
 //!
@@ -43,6 +46,8 @@ use glam::{DVec3, Mat3, Mat4, Vec3, Vec4};
 use toki_formats::spm::{SpmColorCorrection, SpmGlare};
 use wgpu::util::DeviceExt;
 
+use crate::screen_effect::Exposure;
+
 /// Format of the scene picture and the picture of glow factors. Both hold
 /// gamma-space colour, so they must not be sRGB formats.
 pub const SCENE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
@@ -52,6 +57,14 @@ const BLOOM_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
 /// Extended Reinhard white point (`PostFxInterface::applyYebisPfxState`).
 const REINHARD_WHITE: f32 = 32.0;
+
+/// What YEBIS keeps the white point within.
+const WHITE_RANGE: [f32; 2] = [1.01, 4096.0];
+
+const NORMAL_EXPOSURE: Exposure = Exposure {
+    scale: 1.0,
+    white: REINHARD_WHITE,
+};
 
 /// Width of the bloom's source: a quarter of YEBIS's 1920 reference pixels, for
 /// the glare quality the game asks for.
@@ -169,9 +182,9 @@ fn daylight_rgb(kelvin: f32) -> DVec3 {
 }
 
 /// Undoes the tone curve for one channel.
-fn inv_reinhard(y: f32) -> f32 {
+fn inv_reinhard(y: f32, white: f32) -> f32 {
     let rest = 1.0 - y;
-    2.0 * y / (rest + (rest * rest + 4.0 * y / (REINHARD_WHITE * REINHARD_WHITE)).sqrt())
+    2.0 * y / (rest + (rest * rest + 4.0 * y / (white * white)).sqrt())
 }
 
 /// Sizes of the blur levels for a screen size.
@@ -223,6 +236,7 @@ pub(crate) struct PostUniform {
     output: [u32; 4],
     /// Columns.
     blur: [[f32; 4]; 3],
+    exposure: [f32; 4],
 }
 
 struct BloomLevel {
@@ -275,6 +289,7 @@ pub struct PostPass {
     layouts: Layouts,
     color_correction: Mat4,
     blur: Option<Mat3>,
+    exposure: Exposure,
     glare_intensity: f32,
     glare_threshold: f32,
     glare_enabled: bool,
@@ -442,6 +457,7 @@ impl PostPass {
             layouts,
             color_correction: Mat4::IDENTITY,
             blur: None,
+            exposure: NORMAL_EXPOSURE,
             glare_intensity: glare.intensity,
             glare_threshold: glare.threshold,
             glare_enabled: true,
@@ -480,6 +496,15 @@ impl PostPass {
         }
     }
 
+    /// Makes the picture brighter or darker. It stays until it is set again.
+    pub fn set_exposure(&mut self, queue: &wgpu::Queue, exposure: Option<Exposure>) {
+        let exposure = exposure.unwrap_or(NORMAL_EXPOSURE);
+        if self.exposure != exposure {
+            self.exposure = exposure;
+            self.upload_uniform(queue);
+        }
+    }
+
     /// Sets the stage's bloom, or turns bloom off.
     pub fn set_glare(&mut self, queue: &wgpu::Queue, glare: &SpmGlare, enabled: bool) {
         self.glare_intensity = glare.intensity;
@@ -489,19 +514,22 @@ impl PostPass {
     }
 
     fn upload_uniform(&self, queue: &wgpu::Queue) {
+        let [darkest, brightest] = WHITE_RANGE;
+        let white = self.exposure.white.clamp(darkest, brightest);
         let data = PostUniform {
             color_correction: self.color_correction.to_cols_array_2d(),
             glare: [
                 BLOOM_SCALE * self.glare_intensity,
                 // The game's threshold is a colour on the screen; the bright
                 // pass compares light from before the tone curve (0x1800c6550).
-                inv_reinhard(self.glare_threshold.clamp(0.0, 1.0)),
-                1.0 / (REINHARD_WHITE * REINHARD_WHITE),
+                inv_reinhard(self.glare_threshold.clamp(0.0, 1.0), white),
+                1.0 / (white * white),
                 f32::from(u8::from(self.glare_enabled)),
             ],
             output: [u32::from(self.output_is_srgb), 0, 0, 0],
             blur: (self.blur.unwrap_or_default().to_cols_array_2d())
                 .map(|[x, y, z]| [x, y, z, 0.0]),
+            exposure: [self.exposure.scale.max(0.0), 0.0, 0.0, 0.0],
         };
         queue.write_buffer(&self.layouts.uniform, 0, bytemuck::bytes_of(&data));
     }
@@ -814,10 +842,13 @@ mod tests {
     fn undoing_the_tone_curve_makes_white_32() {
         let curve = |x: f32| x * (1.0 + x / (REINHARD_WHITE * REINHARD_WHITE)) / (1.0 + x);
         for y in [0.0, 0.01, 0.25, 0.5, 0.75, 0.99, 1.0] {
-            assert!((curve(inv_reinhard(y)) - y).abs() < 1e-5, "{y}");
+            assert!(
+                (curve(inv_reinhard(y, REINHARD_WHITE)) - y).abs() < 1e-5,
+                "{y}"
+            );
         }
-        assert!((inv_reinhard(1.0) - REINHARD_WHITE).abs() < 1e-3);
-        assert!((inv_reinhard(0.3) - 0.4284).abs() < 1e-3);
+        assert!((inv_reinhard(1.0, REINHARD_WHITE) - REINHARD_WHITE).abs() < 1e-3);
+        assert!((inv_reinhard(0.3, REINHARD_WHITE) - 0.4284).abs() < 1e-3);
     }
 
     #[test]

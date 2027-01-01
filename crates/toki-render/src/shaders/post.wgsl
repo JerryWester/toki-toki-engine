@@ -12,6 +12,8 @@ struct PostUniform {
     output: vec4<u32>,
     // Where the blur of each place ends, for x and y from -1 to 1
     blur: mat3x3<f32>,
+    // x: factor of the light, 1 unless a move flashes
+    exposure: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> post: PostUniform;
@@ -52,6 +54,11 @@ fn inv_reinhard(y: vec3<f32>, inv_w2: f32) -> vec3<f32> {
     return (2.0 * c) / (one_minus + sqrt(one_minus * one_minus + 4.0 * c * inv_w2));
 }
 
+// Extended Reinhard.
+fn reinhard(x: vec3<f32>, inv_w2: f32) -> vec3<f32> {
+    return min(x * (1.0 + x * inv_w2) / (1.0 + x), vec3<f32>(1.0));
+}
+
 // The bloom's source, far smaller than the scene: each pixel averages a grid of
 // taps over the area it covers. The tone curve is undone before the threshold,
 // so a white pixel counts 32 times as much as a middle grey one.
@@ -66,7 +73,7 @@ fn fs_bright(in: VsOut) -> @location(0) vec4<f32> {
         scene += textureSampleLevel(scene_tex, samp, uv, 0.0).rgb;
         glow += textureSampleLevel(glare_tex, samp, uv, 0.0).rgb;
     }
-    let light = inv_reinhard(scene / 16.0, post.glare.z);
+    let light = inv_reinhard(scene / 16.0, post.glare.z) * post.exposure.x;
     let level = dot(light, vec3<f32>(1.0 / 3.0));
     let kept = max(level - post.glare.y, 0.0) / (level + 1e-6);
     return vec4<f32>(light * kept * glow / 16.0, 1.0);
@@ -135,6 +142,9 @@ fn fs_radial_blur(in: VsOut) -> @location(0) vec4<f32> {
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var scene = textureLoad(scene_tex, vec2<i32>(in.position.xy), 0).rgb;
+    if (post.exposure.x != 1.0) {
+        scene = reinhard(inv_reinhard(scene, post.glare.z) * post.exposure.x, post.glare.z);
+    }
     if (post.glare.w > 0.5) {
         let sum = textureSampleLevel(glare_tex, samp, in.uv, 0.0).rgb;
         let bloom = clamp(sum * post.glare.x, vec3<f32>(0.0), vec3<f32>(1.0));
