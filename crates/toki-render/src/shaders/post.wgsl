@@ -1,6 +1,6 @@
 // The passes of a battle frame's post-processing. `fs_radial_blur` runs while a
 // move blurs the picture, `fs_fxaa` smooths edges, `fs_bright` finds what glows, glare.wgsl blurs it, and `fs_main` screens the
-// result over the smoothed scene and applies the stage's colour correction matrix. The scene image holds
+// result to the smoothed scene and applies the stage's colour correction matrix. The scene image holds
 // gamma-space colour like the game's.
 
 struct PostUniform {
@@ -13,6 +13,7 @@ struct PostUniform {
     // Where the blur of each place ends, for x and y from -1 to 1
     blur: mat3x3<f32>,
     // x: factor of the light, 1 unless a move flashes
+    // y: steepness of the logarithmic tone curve, 0 while a move flashes
     exposure: vec4<f32>,
 };
 
@@ -59,9 +60,19 @@ fn reinhard(x: vec3<f32>, inv_w2: f32) -> vec3<f32> {
     return min(x * (1.0 + x * inv_w2) / (1.0 + x), vec3<f32>(1.0));
 }
 
+// Undoes the scene's tone curve. Outside of flashes that is YEBIS's logarithmic
+// one, `y = log(1 + x * (exp(k) - 1) / white) / k`.
+fn undo_tone_curve(y: vec3<f32>) -> vec3<f32> {
+    let k = post.exposure.y;
+    if (k == 0.0) {
+        return inv_reinhard(y, post.glare.z);
+    }
+    return (exp(y * k) - 1.0) / ((exp(k) - 1.0) * sqrt(post.glare.z));
+}
+
 // The bloom's source, far smaller than the scene: each pixel averages a grid of
 // taps over the area it covers. The tone curve is undone before the threshold,
-// so a white pixel counts 32 times as much as a middle grey one.
+// so a white pixel counts about 14 times as much as a middle grey one.
 @fragment
 fn fs_bright(in: VsOut) -> @location(0) vec4<f32> {
     let area = fwidth(in.uv);
@@ -73,7 +84,7 @@ fn fs_bright(in: VsOut) -> @location(0) vec4<f32> {
         scene += textureSampleLevel(scene_tex, samp, uv, 0.0).rgb;
         glow += textureSampleLevel(glare_tex, samp, uv, 0.0).rgb;
     }
-    let light = inv_reinhard(scene / 16.0, post.glare.z) * post.exposure.x;
+    let light = undo_tone_curve(scene / 16.0) * post.exposure.x;
     let level = dot(light, vec3<f32>(1.0 / 3.0));
     let kept = max(level - post.glare.y, 0.0) / (level + 1e-6);
     return vec4<f32>(light * kept * glow / 16.0, 1.0);
@@ -147,9 +158,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
     if (post.glare.w > 0.5) {
         let sum = textureSampleLevel(glare_tex, samp, in.uv, 0.0).rgb;
-        let bloom = clamp(sum * post.glare.x, vec3<f32>(0.0), vec3<f32>(1.0));
-        // Screen: bloom brightens towards white and never past it.
-        scene += (1.0 - scene) * bloom;
+        let bloom = sum * post.glare.x;
+        if (post.exposure.y == 0.0) {
+            // Screen: bloom brightens towards white and never past it.
+            scene += (1.0 - scene) * clamp(bloom, vec3<f32>(0.0), vec3<f32>(1.0));
+        } else {
+            // The colour matrix sees what is brighter than white.
+            scene += bloom;
+        }
     }
     let corrected = (post.color_correction * vec4<f32>(scene, 1.0)).rgb;
     let color = clamp(corrected, vec3<f32>(0.0), vec3<f32>(1.0));

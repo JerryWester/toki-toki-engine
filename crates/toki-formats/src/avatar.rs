@@ -189,6 +189,30 @@ pub fn own_colors<const N: usize>(part: Option<&BcsPart>, groups: [u16; N]) -> [
     })
 }
 
+/// The table of the toon ramps with the colours of a fighter in golden light:
+/// `MobStatsB0 +0x28` in the stats that every fighter starts from.
+const GOLD: i16 = 2;
+
+/// The table that the toon ramps of a fighter show during a transformation of
+/// this kind, `None` for the costume's (`Mob::GetFormColor`, 0x1400e1840).
+/// Created characters change more than that, see [`FormLook`].
+pub fn form_toon_table(kind: i16, code: &str) -> Option<i16> {
+    if Race::from_code(code).is_some() {
+        return None;
+    }
+    match kind {
+        // The brighter one of Super Saiyan 3.
+        2 | 3 if !matches!(code, "TG1" | "TG2") => Some(GOLD + 3),
+        0..=3 | 8 | 9 | 0x0d | 0x11 | 0x12 | 0x1a | 0x1b => Some(GOLD),
+        // Kaioken.
+        4..=6 if code == "GOK" => Some(8),
+        0x14 => Some(4),
+        0x15 => Some(5),
+        0x18 | 0x19 => Some(9),
+        _ => None,
+    }
+}
+
 /// How a transformation changes the look of a created character, besides the
 /// part set that it puts on (`Mob::StartForm`, 0x1400ca320).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -207,12 +231,10 @@ pub(crate) struct FormLook {
 impl FormLook {
     /// `form` is the kind of the transformation.
     pub fn new(form: i16, code: &str) -> Self {
-        /// `MobStatsB0 +0x28` in the stats that every fighter starts from.
-        const GOLD: usize = 2;
         const HAIR_AND_EYES: &[&str] = &["HAIR_", "eye_"];
         let has_hair = matches!(code, "HUM" | "HUF" | "SYM" | "SYF");
         let gold = Self {
-            toon_table: Some(GOLD),
+            toon_table: Some(GOLD as usize),
             off: HAIR_AND_EYES,
             ..Self::default()
         };
@@ -326,6 +348,18 @@ pub(crate) fn mark_own_look(transformation: &mut Transformation, code: &str) {
 mod tests {
     use super::*;
     use crate::bcs::{PartColors, PhysicsPart};
+
+    #[test]
+    fn super_saiyans_show_the_golden_table_of_their_toon_ramps() {
+        assert_eq!(form_toon_table(0, "GOK"), Some(2));
+        assert_eq!(form_toon_table(2, "GOK"), Some(5), "Super Saiyan 3");
+        assert_eq!(form_toon_table(2, "TG1"), Some(2));
+        assert_eq!(form_toon_table(4, "GOK"), Some(8), "Kaioken");
+        assert_eq!(form_toon_table(4, "KLL"), None);
+        assert_eq!(form_toon_table(7, "GOK"), None);
+        // `FormLook` does it for created characters.
+        assert_eq!(form_toon_table(0, "SYM"), None);
+    }
 
     #[test]
     fn only_majins_differ_by_gender_in_their_trait() {

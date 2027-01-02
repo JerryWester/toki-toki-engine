@@ -1546,7 +1546,8 @@ impl Renderer {
                 chara.become_chara(fighter.form().and_then(|f| f.chara()));
                 chara.wear(fighter.form().and_then(|f| f.part_set()));
                 chara.use_form_skills(fighter.mob_action.has_form_skills());
-                let toon_table = fighter.mob_action.toon_table();
+                let of_form = (fighter.form()).and_then(|f| chara.form_toon_table(f.kind()));
+                let toon_table = fighter.mob_action.toon_table().or(of_form);
                 chara.set_toon_table(&self.device, &self.queue, toon_table);
                 let yaw = (-fighter.facing.x).atan2(-fighter.facing.z);
                 let feet = fighter.feet() + Vec3::Y * fighter.raise();
@@ -1634,7 +1635,6 @@ impl Renderer {
             .copied()
             .map(DynamicPointLight::from)
             .collect();
-        let chara_lights: Vec<_> = lights.iter().map(|l| l.for_chara()).collect();
         let base_chara_light = lighting.chara_light_world(view_matrix);
         for fighter in &world.fighters {
             if let Some(chara) = self.characters.get_mut(&fighter.id) {
@@ -1642,7 +1642,7 @@ impl Renderer {
                     base_chara_light,
                     lighting.rim_color,
                     chara.chest_position().unwrap_or(fighter.position),
-                    &chara_lights,
+                    &dyn_lights,
                 );
                 // Characters in menus stay clean, even in the battles of a demonstration.
                 let battle_damage = if self.is_bare {

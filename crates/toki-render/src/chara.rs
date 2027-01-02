@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Quat, Vec3, Vec4};
+use toki_formats::avatar::form_toon_table;
 use toki_formats::chara::CharaAsset;
 use toki_formats::dds::DdsImage;
 use toki_formats::ean::{
@@ -462,6 +463,8 @@ pub struct CharaGpu {
     toon_ramps: Vec<ToonRamp>,
     /// The table that they show instead of the costume's.
     toon_table: Option<i16>,
+    /// [`CharaAsset::code`].
+    code: String,
     blender: AnimLayerBlender,
     pose_buffer: wgpu::Buffer,
     pose_bind_group: wgpu::BindGroup,
@@ -879,6 +882,7 @@ impl CharaGpu {
             action_blend: ActionBlend::default(),
             toon_ramps,
             toon_table: None,
+            code: asset.code.clone(),
             blender,
             pose_buffer,
             pose_bind_group,
@@ -1341,6 +1345,11 @@ impl CharaGpu {
     pub fn set_mouth(&mut self, mix: &[(i16, f32)]) {
         self.mouth.clear();
         self.mouth.extend_from_slice(mix);
+    }
+
+    /// The table for [`Self::set_toon_table`] in a transformation of this kind.
+    pub fn form_toon_table(&self, kind: i16) -> Option<i16> {
+        form_toon_table(kind, &self.code)
     }
 
     /// Colours the character with another table of its toon ramps, or the
