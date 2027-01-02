@@ -22,7 +22,8 @@ toki-toki-engine/
 │   ├── toki-render/    # Cross-platform WebGPU (wgpu) cel-shaded & stage renderer
 │   ├── toki-audio/     # Sound decoding, mixing and the sounds of a battle
 │   ├── toki-app/       # Native desktop binary + wasm-bindgen browser library
-│   └── toki-tools/     # Read-only CPK inspector (`toki-cpk`, never extracts files)
+│   ├── toki-tools/     # Read-only CPK inspector (`toki-cpk`, never extracts files)
+│   └── toki-updater/   # Downloads the newest build from GitHub and starts it
 ├── web/                # Vite + TypeScript web shell & in-place `data.cpk` loader
 └── orig/               # Local game assets (e.g., data.cpk — gitignored, read in place)
 ```
@@ -69,7 +70,13 @@ Set `TOKI_SUPERS` to numbers of supers, separated by commas, to give your own fi
 Set `TOKI_REPLAY` to a file name to record the battle, and run it again to play it back ([docs/REPLAYS.md](docs/REPLAYS.md)).
 
 ### Download a build
-Every push to `main` builds `toki-desktop` for Windows and Linux and `toki-matchmaker` for Linux ([builds.yml](.github/workflows/builds.yml)). Open the newest run of **Builds** in the Actions tab, signed in to GitHub, and take the files under **Artifacts**. Put it in the `bin` folder of the installed Xenoverse 2, or in the folder above, and start it there: it finds the game's `cpk` folder by itself. It can also start from a folder that holds `orig/`, or with `TOKI_CPK` set to the path of `data.cpk`. The Linux build needs glibc 2.35 or newer, and Vulkan or OpenGL drivers. **Run workflow** on the same page builds any other branch.
+Every push to `main` builds the game for Windows and Linux and puts it into the [nightly release](https://github.com/JerryWester/toki-toki-engine/releases/tag/nightly) ([builds.yml](.github/workflows/builds.yml)). Download `toki-updater` for your system from there and put it in the `bin` folder of the installed Xenoverse 2, or in the folder above. On Linux, make it executable (`chmod +x`) and start it from a terminal to see what it does.
+
+The updater downloads `toki-desktop` into its own folder if there is a newer one, updates itself, and starts the game. If that fails, it says why and waits, and the game stays as it was. `--no-start` only updates. It touches no other files: settings, created characters and replays are in the folders of your user account. It replaces any `toki-desktop` beside it, also one that you built yourself.
+
+The game finds the `cpk` folder of Xenoverse 2 by itself in these places. It can also start from a folder that holds `orig/`, or with `TOKI_CPK` set to the path of `data.cpk`. The Linux build needs glibc 2.35 or newer, and Vulkan or OpenGL drivers.
+
+For any other branch, use **Run workflow** under **Builds** in the Actions tab, signed in to GitHub. Its files are on the page of the run, under **Artifacts**.
 
 ### Build WASM and start the Vite web dev server
 Click **Select orig/data.cpk** and pick the file, then choose a stage from the **Stage** dropdown in the HUD — only the required byte slices are read in memory via `File.slice()`.

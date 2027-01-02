@@ -1,8 +1,10 @@
 name: Builds
 
-# Release builds of the game and of the matchmaking server, to download from the
-# page of the run (Actions tab, signed in to GitHub). They hold nothing from
-# Xenoverse 2: the game still needs its files (see the README).
+# Release builds of the game, its updater and the matchmaking server. Those of
+# `main` go to the "nightly" release, from which the updater takes them. Those of
+# other branches are on the page of the run (Actions tab, signed in to GitHub).
+# They hold nothing from Xenoverse 2: the game still needs its files (see the
+# README).
 
 on:
   push:
@@ -11,19 +13,20 @@ on:
   workflow_dispatch:
   # checks.yml covers the other pull requests.
   pull_request:
-    paths: [.github/workflows/builds.yml]
+    paths: [.github/workflows/builds.yml, .github/try-updater.sh, crates/toki-updater/**]
 
 permissions:
   contents: read
 
-# Only the newest commit of a branch is of interest.
+# Only the newest commit of a branch is of interest. A run of `main` still ends
+# first, because it may be in the middle of replacing the release.
 concurrency:
   group: builds-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   windows:
-    name: toki-desktop (Windows)
+    name: toki-desktop and toki-updater (Windows)
     runs-on: windows-latest
     env:
       # Otherwise it needs the Visual C++ Redistributable.
@@ -37,17 +40,23 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Build
-        run: cargo build --release --locked -p toki-app --bin toki-desktop
+        run: cargo build --release --locked -p toki-app --bin toki-desktop -p toki-updater --bin toki-updater
 
       - name: Pack
         id: pack
         shell: bash
         run: |
           # A static build doesn't load the Visual C++ runtime.
-          if grep -qia 'vcruntime140' target/release/toki-desktop.exe; then exit 1; fi
-          mkdir dist
-          cp target/release/toki-desktop.exe LICENSE dist/
+          if grep -lia 'vcruntime140' target/release/toki-{desktop,updater}.exe; then exit 1; fi
+          mkdir dist nightly
+          cp target/release/toki-{desktop,updater}.exe LICENSE dist/
+          cp target/release/toki-desktop.exe nightly/toki-desktop-windows-x64.exe
+          cp target/release/toki-updater.exe nightly/toki-updater-windows-x64.exe
           echo "name=toki-desktop-windows-x64-$(git rev-parse --short=7 HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Try the updater
+        shell: bash
+        run: .github/try-updater.sh nightly toki-updater-windows-x64.exe toki-desktop.exe
 
       - uses: actions/upload-artifact@v7
         with:
@@ -55,8 +64,16 @@ jobs:
           path: dist
           if-no-files-found: error
 
+      - uses: actions/upload-artifact@v7
+        if: github.ref == 'refs/heads/main'
+        with:
+          name: nightly-windows
+          path: nightly
+          if-no-files-found: error
+          retention-days: 1
+
   linux:
-    name: toki-desktop and toki-matchmaker (Linux)
+    name: toki-desktop, toki-updater and toki-matchmaker (Linux)
     # The game runs on systems with the glibc of this one (2.35) or a newer one,
     # so this is the oldest runner there is.
     runs-on: ubuntu-22.04
@@ -78,6 +95,9 @@ jobs:
       - name: Build toki-desktop
         run: cargo build --release --locked -p toki-app --features linux-devices --bin toki-desktop
 
+      - name: Build toki-updater
+        run: cargo build --release --locked -p toki-updater
+
       # With musl, the server is one static file that runs on any distribution.
       - name: Build toki-matchmaker
         run: cargo build --release --locked -p toki-matchmaker --target x86_64-unknown-linux-musl
@@ -89,10 +109,14 @@ jobs:
           commit=$(git rev-parse --short=7 HEAD)
           desktop=toki-desktop-linux-x64-$commit.tar.gz
           matchmaker=toki-matchmaker-linux-x64-$commit.tar.gz
-          tar -czf "$desktop" LICENSE -C target/release toki-desktop
+          tar -czf "$desktop" LICENSE -C target/release toki-desktop toki-updater
           tar -czf "$matchmaker" LICENSE -C target/x86_64-unknown-linux-musl/release toki-matchmaker
           echo "desktop=$desktop" >> "$GITHUB_OUTPUT"
           echo "matchmaker=$matchmaker" >> "$GITHUB_OUTPUT"
+          mkdir nightly
+          cp target/release/toki-desktop nightly/toki-desktop-linux-x64
+          cp target/release/toki-updater nightly/toki-updater-linux-x64
+          cp target/x86_64-unknown-linux-musl/release/toki-matchmaker nightly/toki-matchmaker-linux-x64
 
       # The game needs a screen and its files, so this only looks at what it
       # loads. The server has to start and keep running.
@@ -109,6 +133,9 @@ jobs:
           timeout 3 try/toki-matchmaker 127.0.0.1:7777 || code=$?
           test "$code" = 124
 
+      - name: Try the updater
+        run: .github/try-updater.sh nightly toki-updater-linux-x64 toki-desktop
+
       # Without `archive`, the download is the tar itself and not a zip of it.
       - uses: actions/upload-artifact@v7
         with:
@@ -121,3 +148,48 @@ jobs:
           path: ${{ steps.pack.outputs.matchmaker }}
           archive: false
           if-no-files-found: error
+
+      - uses: actions/upload-artifact@v7
+        if: github.ref == 'refs/heads/main'
+        with:
+          name: nightly-linux
+          path: nightly
+          if-no-files-found: error
+          retention-days: 1
+
+  nightly:
+    name: Nightly release
+    if: github.ref == 'refs/heads/main'
+    needs: [windows, linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: nightly-*
+          merge-multiple: true
+          path: nightly
+
+      # The updater (`crates/toki-updater`) goes by these names and by SHA256SUMS.
+      # A new release instead of new files in the old one, because that would keep
+      # its old date. It only becomes visible once it has all files.
+      - name: Replace the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cat > notes.md <<END
+          The newest build of \`main\`, from $GITHUB_SHA. Every push replaces it.
+
+          Download \`toki-updater\` for your system and put it in the \`bin\` folder of the installed Xenoverse 2. It downloads the game, starts it, and looks for a new build each time. On Linux, make it executable first (\`chmod +x\`).
+
+          Nothing from Xenoverse 2 is in here. The game needs the files of your own copy.
+          END
+          cd nightly
+          sha256sum -- * | tee ../SHA256SUMS
+          if gh release view nightly > /dev/null 2>&1; then
+            gh release delete nightly --cleanup-tag --yes
+          fi
+          gh release create nightly --prerelease --target "$GITHUB_SHA" \
+            --title "Nightly (${GITHUB_SHA::7})" --notes-file ../notes.md -- * ../SHA256SUMS
