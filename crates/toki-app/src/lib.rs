@@ -5,6 +5,9 @@
 mod address;
 #[cfg(not(target_arch = "wasm32"))]
 mod archive;
+#[cfg(target_arch = "wasm32")]
+#[path = "web_archive.rs"]
+mod archive;
 #[cfg(not(target_arch = "wasm32"))]
 mod catalog;
 #[cfg(not(target_arch = "wasm32"))]
@@ -25,8 +28,9 @@ mod modes;
 mod online;
 mod options;
 mod pause;
-#[cfg(not(target_arch = "wasm32"))]
 mod preview;
+// The browser version has no quests.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 mod quest;
 #[cfg(not(target_arch = "wasm32"))]
 mod quest_list;
@@ -39,7 +43,7 @@ mod room_visit;
 #[cfg(not(target_arch = "wasm32"))]
 mod rooms;
 mod saved_settings;
-// The browser has no data1.cpk, which the screens need.
+// The browser version has no created characters, quests and rooms.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 mod select;
 mod shader_store;
@@ -54,6 +58,14 @@ mod target_pick;
 #[cfg(not(target_arch = "wasm32"))]
 mod user_files;
 mod watching;
+#[cfg(target_arch = "wasm32")]
+mod web_files;
+#[cfg(target_arch = "wasm32")]
+mod web_log;
+// On other systems only its tests use it.
+#[cfg(any(target_arch = "wasm32", test))]
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+mod web_modes;
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -77,7 +89,6 @@ use modes::ModeMenu;
 use online::{Online, OnlineSettings};
 use options::Settings;
 use pause::{Choice, HeldBack, Offer, PadResult, PadWatch, PauseMenu, Press};
-#[cfg(not(target_arch = "wasm32"))]
 use preview::{Preview, PreviewThread};
 #[cfg(not(target_arch = "wasm32"))]
 use quest::ChosenQuest;
@@ -91,13 +102,13 @@ use replay::{FAST_FORWARD, ReplayMode, Target, View, clock};
 use room_visit::RoomVisit;
 #[cfg(not(target_arch = "wasm32"))]
 use rooms::{ListChoice, RoomBrowser};
-#[cfg(not(target_arch = "wasm32"))]
-use select::Fighter;
-use select::{Match, SelectMenu};
+use select::{Fighter, Match, SelectMenu};
 use sound::{GameSound, volumes_from_env};
-use stage_loader::BattleBundle;
 #[cfg(not(target_arch = "wasm32"))]
-use stage_loader::{SelectBundle, VoiceThread};
+use stage_loader::VoiceThread;
+#[cfg(target_arch = "wasm32")]
+use stage_loader::WebFiles;
+use stage_loader::{BattleBundle, SelectBundle};
 use target_pick::{Hints, Sight, TargetPicker};
 #[cfg(not(target_arch = "wasm32"))]
 use toki_audio::bank::Bank;
@@ -118,9 +129,9 @@ use toki_formats::portrait::PortraitKind;
 use toki_formats::power_up::PowerUps;
 #[cfg(not(target_arch = "wasm32"))]
 use toki_formats::skill::OtherSkills;
+use toki_formats::stage_list::stage_name;
 #[cfg(not(target_arch = "wasm32"))]
-use toki_formats::stage_list::StageChoice;
-use toki_formats::stage_list::{DEFAULT_STAGE, stage_name};
+use toki_formats::stage_list::{DEFAULT_STAGE, StageChoice};
 #[cfg(not(target_arch = "wasm32"))]
 use toki_net::replay::ReplayTick;
 use toki_render::loading::{LoadingClock, LoadingTime};
@@ -135,6 +146,10 @@ use toki_sim::{
     HEALTH_SHOWN, Homebrew, PlayerInput, SpawnTransform, Team, interpolate,
 };
 use watching::Watching;
+#[cfg(target_arch = "wasm32")]
+use web_files::{Picked, PickedFiles};
+#[cfg(target_arch = "wasm32")]
+use web_modes::{Files, ModeMenu};
 use web_time::Instant;
 use winit::application::ApplicationHandler;
 #[cfg(not(target_arch = "wasm32"))]
@@ -152,14 +167,9 @@ use winit::window::Fullscreen;
 use winit::window::{CursorGrabMode, Window, WindowAttributes, WindowId};
 
 #[cfg(target_arch = "wasm32")]
-use std::cell::RefCell;
+use std::rc::Rc;
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::prelude::*;
-
-#[cfg(target_arch = "wasm32")]
-thread_local! {
-    static APP_PROXY: RefCell<Option<EventLoopProxy<AppEvent>>> = const { RefCell::new(None) };
-}
 
 #[allow(dead_code)]
 enum AppEvent {
@@ -169,10 +179,13 @@ enum AppEvent {
     BattleError(String),
     #[cfg(not(target_arch = "wasm32"))]
     SelectLoaded(Box<SelectBundle>),
-    #[cfg(not(target_arch = "wasm32"))]
     SelectError(String),
-    #[cfg(not(target_arch = "wasm32"))]
     PreviewLoaded(Box<Preview>),
+    /// What came of the file window, or of looking for the last files.
+    #[cfg(target_arch = "wasm32")]
+    FilesPicked(Picked),
+    #[cfg(target_arch = "wasm32")]
+    FilesRead(Rc<WebFiles>, Box<SelectBundle>),
     #[cfg(not(target_arch = "wasm32"))]
     VoiceLoaded(Arc<Bank>),
 }
@@ -200,11 +213,18 @@ struct App {
     quest: Option<quest::QuestFiles>,
     /// The mode select, with the last choices. None if something else settled
     /// what is played.
-    #[cfg(not(target_arch = "wasm32"))]
     modes: Option<ModeMenu>,
     /// Whether it is shown instead of a battle.
-    #[cfg(not(target_arch = "wasm32"))]
     is_choosing_mode: bool,
+    #[cfg(target_arch = "wasm32")]
+    page: web_files::Page,
+    #[cfg(target_arch = "wasm32")]
+    picked: PickedFiles,
+    /// Those that are played with.
+    #[cfg(target_arch = "wasm32")]
+    files: Option<Rc<WebFiles>>,
+    #[cfg(target_arch = "wasm32")]
+    is_reading_battle: bool,
     /// What created characters can have.
     #[cfg(not(target_arch = "wasm32"))]
     catalog: Option<Arc<Catalog>>,
@@ -229,10 +249,8 @@ struct App {
     is_selecting: bool,
     /// The sounds and the music that go with it.
     select_sounds: BattleBanks,
-    #[cfg(not(target_arch = "wasm32"))]
     previews: Option<PreviewThread>,
     /// The character that the select shows, or will once it is loaded.
-    #[cfg(not(target_arch = "wasm32"))]
     previewed: Option<Fighter>,
     /// Where the mouse took hold of that character. The cursor stays there, and
     /// moving the mouse turns the character.
@@ -240,10 +258,8 @@ struct App {
     /// Whether a battle was chosen and the select screens are leaving.
     is_match_chosen: bool,
     /// How many fighters each side of an offline battle has.
-    #[cfg(not(target_arch = "wasm32"))]
     teams: Vec<usize>,
     /// That battle, if it was read before they have left.
-    #[cfg(not(target_arch = "wasm32"))]
     early_bundle: Option<Box<BattleBundle>>,
     /// What the options change.
     settings: Settings,
@@ -294,7 +310,8 @@ struct App {
     controls: ControlSettings,
     #[cfg(not(target_arch = "wasm32"))]
     stages: StageCycler,
-    /// Last text shown in the command debug overlay.
+    /// What the title bar shows of the commands.
+    #[cfg(not(target_arch = "wasm32"))]
     command_debug: String,
     pressed_keys: HashSet<KeyCode>,
     pressed_mouse: HashSet<MouseButton>,
@@ -336,7 +353,6 @@ const SPOKEN: (u32, u32) = (72, 18);
 
 /// How long the music of the select screens takes to fade, once they have left,
 /// in milliseconds.
-#[cfg(not(target_arch = "wasm32"))]
 const MUSIC_FADE: f32 = 500.0;
 
 /// Default controls plus `controls.cfg` (native: the working directory;
@@ -589,6 +605,15 @@ impl StageCycler {
     }
 }
 
+/// In a browser the title is that of the page.
+fn set_title(window: &Window, title: &str) {
+    window.set_title(title);
+    #[cfg(target_arch = "wasm32")]
+    if let Some(document) = web_sys::window().and_then(|w| w.document()) {
+        document.set_title(title);
+    }
+}
+
 /// A stage's name and code, for logs and titles.
 fn stage_label(code: &str) -> String {
     match stage_name(code) {
@@ -601,6 +626,7 @@ impl App {
     fn new(
         #[cfg(target_arch = "wasm32")] proxy: EventLoopProxy<AppEvent>,
         #[cfg(target_arch = "wasm32")] canvas_id: String,
+        #[cfg(target_arch = "wasm32")] page: web_files::Page,
         #[cfg(not(target_arch = "wasm32"))] stages: StageCycler,
         #[cfg(not(target_arch = "wasm32"))] online_settings: Option<OnlineSettings>,
         #[cfg(not(target_arch = "wasm32"))] replay: Option<ReplayMode>,
@@ -653,6 +679,17 @@ impl App {
             quest: None,
             #[cfg(not(target_arch = "wasm32"))]
             modes: None,
+            #[cfg(target_arch = "wasm32")]
+            modes: Some(ModeMenu::new()),
+            is_choosing_mode: cfg!(target_arch = "wasm32"),
+            #[cfg(target_arch = "wasm32")]
+            page,
+            #[cfg(target_arch = "wasm32")]
+            picked: PickedFiles::default(),
+            #[cfg(target_arch = "wasm32")]
+            files: None,
+            #[cfg(target_arch = "wasm32")]
+            is_reading_battle: false,
             #[cfg(not(target_arch = "wasm32"))]
             catalog: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -665,20 +702,14 @@ impl App {
             voices: None,
             #[cfg(not(target_arch = "wasm32"))]
             voices_heard: 0,
-            #[cfg(not(target_arch = "wasm32"))]
-            is_choosing_mode: false,
             select: None,
             is_selecting: false,
             select_sounds: BattleBanks::default(),
-            #[cfg(not(target_arch = "wasm32"))]
             previews: None,
-            #[cfg(not(target_arch = "wasm32"))]
             previewed: None,
             turned_from: None,
             is_match_chosen: false,
-            #[cfg(not(target_arch = "wasm32"))]
             teams: vec![1, 1],
-            #[cfg(not(target_arch = "wasm32"))]
             early_bundle: None,
             pad_watch: PadWatch::default(),
             held_back: HeldBack::default(),
@@ -710,6 +741,7 @@ impl App {
             controls,
             #[cfg(not(target_arch = "wasm32"))]
             stages,
+            #[cfg(not(target_arch = "wasm32"))]
             command_debug: String::new(),
             pressed_keys: HashSet::new(),
             pressed_mouse: HashSet::new(),
@@ -816,10 +848,10 @@ impl App {
             self.last_frame = Instant::now();
             self.accumulator = 0.0;
             if let Some(window) = &self.window {
-                window.set_title(&format!(
-                    "Toki-Toki Engine — {}",
-                    stage_label(&bundle.stage.code)
-                ));
+                set_title(
+                    window,
+                    &format!("Toki-Toki Engine — {}", stage_label(&bundle.stage.code)),
+                );
                 window.request_redraw();
             }
         } else {
@@ -976,7 +1008,6 @@ impl App {
 
     /// Whether one can go from here back to the mode select.
     fn can_change_mode(&self) -> bool {
-        #[cfg(not(target_arch = "wasm32"))]
         if self.modes.is_some() && !self.is_choosing_mode && !self.is_preview_battle() {
             return (self.is_selecting || self.battle_ready) && !self.is_loading();
         }
@@ -990,6 +1021,10 @@ impl App {
         if self.stages.loading {
             return true;
         }
+        #[cfg(target_arch = "wasm32")]
+        if self.is_reading_battle {
+            return true;
+        }
         false
     }
 
@@ -1000,13 +1035,13 @@ impl App {
         {
             self.online = None;
             self.online_settings = None;
-            self.early_bundle = None;
             if !self.has_replay_file {
                 self.replay = None;
             }
         }
         self.local_player = 0;
         self.is_match_chosen = false;
+        self.early_bundle = None;
         self.battle_ready = false;
         self.first_world = None;
         self.accumulator = 0.0;
@@ -1017,19 +1052,21 @@ impl App {
 
     /// Shows the mode select over the loading screen. Only its online pages have
     /// music.
-    #[cfg(not(target_arch = "wasm32"))]
     fn open_modes(&mut self) {
-        self.quick = None;
-        self.browser = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.quick = None;
+            self.browser = None;
+        }
         self.show_modes();
     }
 
     /// The same, but a room or the list of rooms can go over it.
-    #[cfg(not(target_arch = "wasm32"))]
     fn show_modes(&mut self) {
         self.leave_battle();
         self.is_selecting = false;
         self.is_choosing_mode = true;
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(modes) = &mut self.modes {
             modes.set_ranks(&BestRanks::load());
         }
@@ -1039,7 +1076,7 @@ impl App {
             ..self.select_sounds.clone()
         });
         if let Some(window) = &self.window {
-            window.set_title("Toki-Toki Engine — Mode Select");
+            set_title(window, "Toki-Toki Engine — Mode Select");
         }
         self.update_cursor_capture();
     }
@@ -1096,6 +1133,118 @@ impl App {
             }
             Some(modes::Choice::CloseGame) => event_loop.exit(),
         }
+    }
+
+    /// The same in a browser.
+    #[cfg(target_arch = "wasm32")]
+    fn note_modes(&mut self, chosen: Option<web_modes::Choice>, _: &ActiveEventLoop) {
+        if let Some(modes) = &mut self.modes {
+            self.sound.play_menu(modes.take_sounds());
+        }
+        match chosen {
+            None => {}
+            Some(web_modes::Choice::OpenFiles { is_plain }) => {
+                let proxy = self.proxy.clone();
+                self.page.open(is_plain, move |picked| {
+                    let _ = proxy.send_event(AppEvent::FilesPicked(picked));
+                });
+            }
+            Some(choice @ (web_modes::Choice::Training | web_modes::Choice::Battle(_))) => {
+                self.is_training = choice == web_modes::Choice::Training;
+                self.teams = match choice {
+                    web_modes::Choice::Battle(teams) => teams,
+                    _ => vec![1, 1],
+                };
+                self.is_choosing_mode = false;
+                self.open_select();
+            }
+            Some(web_modes::Choice::Options) => {
+                self.pause_menu = Some(PauseMenu::only_options(&self.settings));
+            }
+        }
+    }
+
+    /// Reads the files once all that it takes are there, or says in the mode
+    /// select what is missing.
+    #[cfg(target_arch = "wasm32")]
+    fn note_picked(&mut self, picked: Picked) {
+        let Some(modes) = &mut self.modes else {
+            return;
+        };
+        let problem = match picked {
+            Picked::Files(files) => match (self.picked.add(files), self.picked.whole()) {
+                (true, Ok((data, ui, voices))) => {
+                    modes.set_files(Files::Reading);
+                    let proxy = self.proxy.clone();
+                    wasm_bindgen_futures::spawn_local(async move {
+                        let read = async {
+                            let files = WebFiles::open(data, ui, voices).await?;
+                            let select = stage_loader::load_select_from_web(&files).await?;
+                            Ok((files, select))
+                        };
+                        let _ = proxy.send_event(match read.await {
+                            Ok((files, select)) => {
+                                AppEvent::FilesRead(Rc::new(files), Box::new(select))
+                            }
+                            Err(e) => AppEvent::SelectError(e),
+                        });
+                    });
+                    return;
+                }
+                (_, Err(missing)) => missing.to_owned(),
+                (false, Ok(_)) => "None of these is data.cpk, data0.cpk or data1.cpk.".to_owned(),
+            },
+            Picked::NeedsPermission => {
+                modes.set_files(Files::Remembered);
+                return;
+            }
+            Picked::Nothing => return,
+            Picked::Cancelled => {
+                modes.offer_plain_files();
+                return;
+            }
+            Picked::Denied => {
+                "The browser may not use the last files. Confirm to select them again.".to_owned()
+            }
+            Picked::Moved => {
+                "The last files are not where they were. Confirm to select them again.".to_owned()
+            }
+            Picked::NeedsKey => {
+                "The browser only opens its file window for a key or the mouse. Press Enter or click."
+                    .to_owned()
+            }
+            Picked::Failed(e) => {
+                log::error!("file window: {e}");
+                modes.offer_plain_files();
+                "The browser did not open its file window.".to_owned()
+            }
+        };
+        modes.set_files(Files::Problem(problem));
+    }
+
+    /// Reads a battle while the select screens leave.
+    #[cfg(target_arch = "wasm32")]
+    fn read_battle(&mut self, chosen: Match) {
+        let Some(files) = self.files.clone() else {
+            return;
+        };
+        self.is_reading_battle = true;
+        let proxy = self.proxy.clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            let Match {
+                stage,
+                fighters,
+                teams,
+                music,
+                ..
+            } = chosen;
+            let bundle =
+                stage_loader::load_battle_from_web(&files, &stage, &fighters, teams, music).await;
+            let _ = proxy.send_event(match bundle {
+                Ok(bundle) => AppEvent::BattleLoaded(Box::new(bundle)),
+                Err(e) => AppEvent::BattleError(e),
+            });
+        });
     }
 
     /// Whether a room or the list of rooms has the controls.
@@ -1244,7 +1393,7 @@ impl App {
         self.demonstrator = Some(Demonstrator::new(self.stages.cpk_path.clone()));
         self.sound.battle.begin(self.select_sounds.clone());
         if let Some(window) = &self.window {
-            window.set_title("Toki-Toki Engine — Create Character");
+            set_title(window, "Toki-Toki Engine — Create Character");
         }
     }
 
@@ -1324,7 +1473,6 @@ impl App {
         self.note_creator();
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     fn click_in_modes(&mut self, button: MouseButton, event_loop: &ActiveEventLoop) {
         let hint = (self.cursor().zip(self.renderer.as_ref()))
             .and_then(|((place, _), renderer)| renderer.hint_at(place));
@@ -1357,12 +1505,12 @@ impl App {
             None => select.reopen(&self.teams),
         }
         #[cfg(target_arch = "wasm32")]
-        select.reopen(&[1, 1]);
+        select.reopen(&self.teams);
         self.leave_battle();
         self.is_selecting = true;
         self.sound.battle.begin(self.select_sounds.clone());
         if let Some(window) = &self.window {
-            window.set_title("Toki-Toki Engine — Character Select");
+            set_title(window, "Toki-Toki Engine — Character Select");
         }
         self.update_cursor_capture();
     }
@@ -1374,9 +1522,11 @@ impl App {
             if let Some(voice) = select.take_voice() {
                 self.sound.battle.play_select_voice(voice);
             }
-            #[cfg(not(target_arch = "wasm32"))]
             if select.take_leave() && self.modes.is_some() {
+                #[cfg(target_arch = "wasm32")]
+                self.open_modes();
                 // Out of a room, the list of rooms comes next.
+                #[cfg(not(target_arch = "wasm32"))]
                 match self.quick.as_mut().filter(|quick| quick.room().is_some()) {
                     Some(quick) => {
                         quick.leave();
@@ -1407,7 +1557,7 @@ impl App {
                 self.stages.load();
             }
             #[cfg(target_arch = "wasm32")]
-            let _ = chosen;
+            self.read_battle(chosen);
         }
     }
 
@@ -1521,16 +1671,26 @@ impl App {
     }
 
     /// Shows another character at the right of the select once it is loaded.
-    #[cfg(not(target_arch = "wasm32"))]
     fn change_preview(&mut self) {
         let select = self.select.as_ref().filter(|_| self.is_selecting);
+        #[cfg(target_arch = "wasm32")]
+        let (fighter, is_empty, is_creating) = (
+            select.and_then(SelectMenu::fighter),
+            select.is_some_and(SelectMenu::is_on_switch),
+            false,
+        );
+        #[cfg(not(target_arch = "wasm32"))]
+        let is_creating = self.creator.is_some();
+        #[cfg(not(target_arch = "wasm32"))]
         let fighter = match &self.creator {
             Some(creator) => creator.fighter(),
             None => select.and_then(SelectMenu::fighter),
         };
+        #[cfg(not(target_arch = "wasm32"))]
         if let (Some(creator), Some(renderer)) = (&self.creator, &mut self.renderer) {
             renderer.look_at_face(creator.is_on_face());
         }
+        #[cfg(not(target_arch = "wasm32"))]
         let is_empty = match &self.creator {
             Some(_) => fighter.is_none(),
             None => select.is_some_and(SelectMenu::is_on_switch),
@@ -1547,7 +1707,7 @@ impl App {
             self.previewed = Some(fighter.clone());
             // A created character changes under one's eyes.
             if let Some(renderer) = &mut self.renderer
-                && self.creator.is_none()
+                && !is_creating
             {
                 renderer.set_preview(None);
             }
@@ -1574,16 +1734,41 @@ impl App {
         if is_leaving || !std::mem::take(&mut self.is_match_chosen) {
             return;
         }
+        self.sound.battle.player().stop_all(MUSIC_FADE);
+        self.previewed = None;
+        if let Some(renderer) = &mut self.renderer {
+            renderer.set_preview(None);
+        }
+        if let Some(bundle) = self.early_bundle.take() {
+            self.start_battle(*bundle);
+        }
+    }
+
+    /// Takes over what the menus need of the game's files.
+    fn install_select(&mut self, bundle: SelectBundle) {
         #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.sound.battle.player().stop_all(MUSIC_FADE);
-            self.previewed = None;
-            if let Some(renderer) = &mut self.renderer {
-                renderer.set_preview(None);
+        self.sound.wake();
+        self.select_sounds = bundle.sounds;
+        self.select = Some(SelectMenu::new(Arc::new(bundle.roster)));
+        if let Some(renderer) = &mut self.renderer {
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(font) = bundle.hud_font {
+                renderer.set_hud_font(font);
             }
-            if let Some(bundle) = self.early_bundle.take() {
-                self.start_battle(*bundle);
+            if let Some(art) = &bundle.menu_art {
+                renderer.set_menu_art(art);
             }
+            renderer.set_select_art(bundle.art);
+            if let Some(shaders) = bundle.shaders {
+                renderer.set_game_shaders(shaders, bundle.saved_shaders);
+                let start = Instant::now();
+                renderer.warm_up_characters(&mut loading_clock(self.started_at, true));
+                log::info!("Character shaders ready after {:.1?}", start.elapsed());
+                if let Some(blob) = renderer.take_unsaved_shaders() {
+                    shader_store::save(blob);
+                }
+            }
+            renderer.set_preview_lighting(bundle.lighting);
         }
     }
 
@@ -1597,6 +1782,10 @@ impl App {
             if self.is_preview_battle() && bundle.stage.code == demonstration::STAGE {
                 bundle.stage.particles = None;
             }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.is_reading_battle = false;
         }
         log::info!(
             "Loaded stage {} ({} draws, {} triangles) + {} characters",
@@ -1877,7 +2066,6 @@ impl App {
             }
             Choice::Modes => {
                 self.close_pause_menu();
-                #[cfg(not(target_arch = "wasm32"))]
                 self.open_modes();
             }
             Choice::CloseGame => event_loop.exit(),
@@ -2036,13 +2224,11 @@ impl App {
                     self.press_in_lobby(press);
                 }
             }
-            #[cfg(not(target_arch = "wasm32"))]
             PadResult::Pressed(input) if self.is_choosing_mode => {
                 let chosen = (self.modes.as_mut()).and_then(|modes| modes.press_pad(input));
                 self.note_modes(chosen, event_loop);
             }
             // There is nothing to pause.
-            #[cfg(not(target_arch = "wasm32"))]
             PadResult::Open if self.is_choosing_mode => {}
             PadResult::Pressed(input) => {
                 if self.is_selecting
@@ -2316,6 +2502,7 @@ impl App {
                 }
             }
         }
+        #[cfg(not(target_arch = "wasm32"))]
         self.update_command_debug();
     }
 
@@ -2515,8 +2702,9 @@ impl App {
         }
     }
 
-    /// Text for the command debug overlay: the player's position in the BCM
-    /// tree and the last command it committed.
+    /// What the title bar tells about the commands: the player's position in
+    /// the BCM tree and the last one it committed.
+    #[cfg(not(target_arch = "wasm32"))]
     fn command_debug_text(&self) -> String {
         let Some(f) = self.world.fighters.get(self.local_player) else {
             return String::new();
@@ -2589,28 +2777,18 @@ impl App {
         )
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn update_command_debug(&mut self) {
-        #[allow(unused_mut)]
         let mut text = self.command_debug_text();
-        #[cfg(not(target_arch = "wasm32"))]
         if let Some(online) = &self.online {
             text.push_str(&format!("\nonline: {}", online.status()));
         }
-        #[cfg(not(target_arch = "wasm32"))]
         if let Some(replay) = &self.replay {
             text.push_str(&format!("\n{}", replay.status()));
         }
         if text == self.command_debug {
             return;
         }
-        #[cfg(target_arch = "wasm32")]
-        if let Some(el) = web_sys::window()
-            .and_then(|w| w.document())
-            .and_then(|d| d.get_element_by_id("command-debug"))
-        {
-            el.set_text_content(Some(&text));
-        }
-        #[cfg(not(target_arch = "wasm32"))]
         if let Some(window) = &self.window {
             // The title bar carries the summary.
             let mut lines = text.lines();
@@ -2620,7 +2798,10 @@ impl App {
             let mode: String = (online.iter().chain(&replay))
                 .map(|status| format!(" | {status}"))
                 .collect();
-            window.set_title(&format!("Toki-Toki Engine{mode} | {}", summary.join(" | ")));
+            set_title(
+                window,
+                &format!("Toki-Toki Engine{mode} | {}", summary.join(" | ")),
+            );
         }
         self.command_debug = text;
     }
@@ -3124,10 +3305,10 @@ impl ApplicationHandler<AppEvent> for App {
                         self.battle_ready = true;
                         self.last_frame = Instant::now();
                         self.accumulator = 0.0;
-                        window.set_title(&format!(
-                            "Toki-Toki Engine — {}",
-                            stage_label(&bundle.stage.code)
-                        ));
+                        set_title(
+                            &window,
+                            &format!("Toki-Toki Engine — {}", stage_label(&bundle.stage.code)),
+                        );
                     }
                     renderer.set_pad_buttons(self.controls.bindings.buttons);
                     renderer.set_exact_hud(self.settings.exact_hud);
@@ -3176,7 +3357,17 @@ impl ApplicationHandler<AppEvent> for App {
                     }
                     window.request_redraw();
                 }
+                #[cfg(target_arch = "wasm32")]
+                renderer.set_menu_art(&menu::MenuArt::placeholder());
                 self.renderer = Some(*renderer);
+                #[cfg(target_arch = "wasm32")]
+                {
+                    self.open_modes();
+                    let proxy = self.proxy.clone();
+                    self.page.look_for_remembered(move |picked| {
+                        let _ = proxy.send_event(AppEvent::FilesPicked(picked));
+                    });
+                }
                 if let Some(renderer) = &mut self.renderer {
                     renderer.set_pad_buttons(self.controls.bindings.buttons);
                     renderer.set_exact_hud(self.settings.exact_hud);
@@ -3185,55 +3376,74 @@ impl ApplicationHandler<AppEvent> for App {
             }
             AppEvent::RendererError(err) => {
                 log::error!("WebGPU initialization failed: {err}");
+                #[cfg(target_arch = "wasm32")]
+                self.page.fail(&err);
                 event_loop.exit();
             }
-            #[cfg(not(target_arch = "wasm32"))]
             AppEvent::BattleLoaded(bundle) if self.is_match_chosen => {
                 self.early_bundle = Some(bundle);
             }
             AppEvent::BattleLoaded(bundle) => self.start_battle(*bundle),
             #[cfg(not(target_arch = "wasm32"))]
-            AppEvent::SelectLoaded(bundle) => {
-                self.sound.wake();
-                self.select_sounds = bundle.sounds;
-                self.select = Some(SelectMenu::new(Arc::new(bundle.roster)));
-                if let Some(renderer) = &mut self.renderer {
-                    if let Some(font) = bundle.hud_font {
-                        renderer.set_hud_font(font);
-                    }
-                    if let Some(art) = &bundle.menu_art {
-                        renderer.set_menu_art(art);
-                    }
-                    renderer.set_select_art(bundle.art);
-                    if let Some(shaders) = bundle.shaders {
-                        renderer.set_game_shaders(shaders, bundle.saved_shaders);
-                        let start = Instant::now();
-                        renderer.warm_up_characters(&mut loading_clock(self.started_at, true));
-                        log::info!("Character shaders ready after {:.1?}", start.elapsed());
-                        if let Some(blob) = renderer.take_unsaved_shaders() {
-                            shader_store::save(blob);
-                        }
-                    }
-                    renderer.set_preview_lighting(bundle.lighting);
-                }
+            AppEvent::SelectLoaded(mut bundle) => {
+                let SelectBundle {
+                    catalog, quests, ..
+                } = &mut *bundle;
+                let (catalog, quests) = (catalog.take(), std::mem::take(quests));
+                self.install_select(*bundle);
                 let proxy = self.stages.proxy.clone();
                 let done = move |preview| {
                     let _ = proxy.send_event(AppEvent::PreviewLoaded(Box::new(preview)));
                 };
                 self.previews = Some(PreviewThread::new(self.stages.cpk_path.clone(), done));
-                self.catalog = bundle.catalog;
+                self.catalog = catalog;
                 let proxy = self.stages.proxy.clone();
                 let done = move |bank| {
                     let _ = proxy.send_event(AppEvent::VoiceLoaded(bank));
                 };
                 self.voices = Some(VoiceThread::new(self.stages.cpk_path.clone(), done));
-                self.modes = Some(ModeMenu::new(bundle.quests));
+                self.modes = Some(ModeMenu::new(quests));
                 self.open_modes();
             }
             #[cfg(not(target_arch = "wasm32"))]
             AppEvent::SelectError(err) => {
                 log::warn!("no character select: {err}");
                 self.stages.load();
+            }
+            #[cfg(target_arch = "wasm32")]
+            AppEvent::SelectError(err) => {
+                log::error!("no character select: {err}");
+                if let Some(modes) = &mut self.modes {
+                    modes.set_files(Files::Problem(format!("These files can't be used: {err}")));
+                }
+            }
+            #[cfg(target_arch = "wasm32")]
+            AppEvent::FilesPicked(picked) => self.note_picked(picked),
+            #[cfg(target_arch = "wasm32")]
+            AppEvent::FilesRead(files, bundle) => {
+                self.install_select(*bundle);
+                let proxy = self.proxy.clone();
+                let done = move |preview| {
+                    let _ = proxy.send_event(AppEvent::PreviewLoaded(Box::new(preview)));
+                };
+                self.previews = Some(PreviewThread::new(files.data.another(), done));
+                self.files = Some(files);
+                if let Some(modes) = &mut self.modes {
+                    modes.set_files(Files::Ready);
+                }
+                // With the sounds, which were missing before.
+                self.open_modes();
+            }
+            #[cfg(target_arch = "wasm32")]
+            AppEvent::PreviewLoaded(preview) => {
+                if self.previewed.as_ref() == Some(&preview.fighter)
+                    && let Some(renderer) = &mut self.renderer
+                {
+                    renderer.set_preview(Some((&preview.asset, preview.camera)));
+                    if let Some(blob) = renderer.take_unsaved_shaders() {
+                        shader_store::save(blob);
+                    }
+                }
             }
             #[cfg(not(target_arch = "wasm32"))]
             AppEvent::PreviewLoaded(preview) => {
@@ -3269,6 +3479,10 @@ impl ApplicationHandler<AppEvent> for App {
                 {
                     self.stages.loading = false;
                 }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    self.is_reading_battle = false;
+                }
                 log::error!("Failed to load battle assets from CPK: {err}");
                 #[cfg(not(target_arch = "wasm32"))]
                 let event = (self.quick.as_mut()).map(OnlineGame::leave_because_not_loaded);
@@ -3284,7 +3498,7 @@ impl ApplicationHandler<AppEvent> for App {
                 #[cfg(target_arch = "wasm32")]
                 self.open_select();
                 if let Some(window) = &self.window {
-                    window.set_title("Toki-Toki Engine — Asset Load Error");
+                    set_title(window, "Toki-Toki Engine — Asset Load Error");
                 }
             }
         }
@@ -3357,7 +3571,6 @@ impl ApplicationHandler<AppEvent> for App {
                     }
                     return;
                 }
-                #[cfg(not(target_arch = "wasm32"))]
                 if self.is_choosing_mode {
                     if is_down {
                         self.click_in_modes(button, event_loop);
@@ -3415,9 +3628,9 @@ impl ApplicationHandler<AppEvent> for App {
                 self.last_cursor_pos = Some(position);
                 self.point_in_lobby();
             }
-            #[cfg(not(target_arch = "wasm32"))]
+            // The creator lies over it, but was asked before.
             WindowEvent::CursorMoved { position, .. }
-                if self.is_choosing_mode && self.creator.is_none() =>
+                if self.is_choosing_mode && self.turned_from.is_none() =>
             {
                 self.last_cursor_pos = Some(position);
                 if let (Some((place, size)), Some(modes)) = (self.cursor(), &mut self.modes) {
@@ -3612,6 +3825,13 @@ impl ApplicationHandler<AppEvent> for App {
                         }
                         return;
                     }
+                    #[cfg(target_arch = "wasm32")]
+                    if self.is_choosing_mode {
+                        let modes = self.modes.as_mut();
+                        let chosen = modes.and_then(|modes| modes.press_key(code, repeat));
+                        self.note_modes(chosen, event_loop);
+                        return;
+                    }
                     #[cfg(not(target_arch = "wasm32"))]
                     if self.is_choosing_mode {
                         let modes = self.modes.as_mut();
@@ -3699,7 +3919,6 @@ impl ApplicationHandler<AppEvent> for App {
                     screen.run(frame_dt);
                 }
 
-                #[cfg(not(target_arch = "wasm32"))]
                 self.change_preview();
                 #[cfg(not(target_arch = "wasm32"))]
                 self.demonstrate(frame_dt);
@@ -3718,11 +3937,14 @@ impl ApplicationHandler<AppEvent> for App {
                     // It waits until the select screens have left.
                     #[cfg(not(target_arch = "wasm32"))]
                     let page = page.or_else(|| Some(self.creator.as_ref()?.view()));
-                    #[cfg(not(target_arch = "wasm32"))]
                     let page = page.or_else(|| {
                         let is_shown = self.is_choosing_mode && !renderer.is_selecting();
                         let modes = self.modes.as_ref().filter(|_| is_shown)?;
-                        Some(lobby.unwrap_or_else(|| modes.view()))
+                        #[cfg(not(target_arch = "wasm32"))]
+                        if let Some(lobby) = lobby {
+                            return Some(lobby);
+                        }
+                        Some(modes.view())
                     });
                     #[cfg(not(target_arch = "wasm32"))]
                     let page = page.or_else(|| {
@@ -3830,105 +4052,22 @@ pub fn run_native() {
     event_loop.run_app(&mut app).expect("event loop error");
 }
 
-/// Launches the WebGPU battle viewport bound to the given HTML `<canvas>` id.
+/// Shows the engine in the `<canvas>` with this id. `page` has the player pick
+/// the game's files.
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen]
-pub fn start(canvas_id: &str) -> Result<(), JsValue> {
+pub fn start(canvas_id: &str, page: web_files::Page) -> Result<(), JsValue> {
     console_error_panic_hook::set_once();
-    let _ = console_log::init_with_level(log::Level::Info);
+    web_log::init();
 
     let event_loop = EventLoop::<AppEvent>::with_user_event()
         .build()
         .map_err(|e| JsValue::from_str(&format!("failed to create event loop: {e}")))?;
-    let proxy = event_loop.create_proxy();
-    APP_PROXY.with(|slot| *slot.borrow_mut() = Some(proxy.clone()));
-    let app = App::new(proxy, canvas_id.to_owned());
+    let app = App::new(event_loop.create_proxy(), canvas_id.to_owned(), page);
 
     use winit::platform::web::EventLoopExtWebSys;
     event_loop.spawn_app(app);
     Ok(())
-}
-
-/// Stages in a user-selected `data.cpk`, as `[code, label]` pairs in menu order.
-#[cfg(target_arch = "wasm32")]
-#[wasm_bindgen]
-pub async fn list_stages(file: web_sys::File) -> Result<js_sys::Array, JsValue> {
-    let stages = stage_loader::list_stages_in_web_file(&file)
-        .await
-        .map_err(|e| JsValue::from_str(&e))?;
-    Ok(stages
-        .iter()
-        .map(|s| js_sys::Array::of2(&s.code.as_str().into(), &s.label.as_str().into()))
-        .collect())
-}
-
-/// Code of the stage that `load_stage_from_cpk` loads when none is given.
-#[cfg(target_arch = "wasm32")]
-#[wasm_bindgen]
-pub fn default_stage() -> String {
-    DEFAULT_STAGE.to_owned()
-}
-
-/// Reads the stage + Goku/Vegeta directly from a user-selected `data.cpk` via `File.slice()`
-/// (no unpacking) and swaps them into the live WebGPU viewport.
-#[cfg(target_arch = "wasm32")]
-#[wasm_bindgen]
-pub async fn load_stage_from_cpk(
-    file: web_sys::File,
-    stage_code: Option<String>,
-) -> Result<String, JsValue> {
-    let code = stage_code
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| DEFAULT_STAGE.to_owned());
-
-    let bundle = stage_loader::load_battle_from_web_file(&file, &code)
-        .await
-        .map_err(|e| JsValue::from_str(&e))?;
-
-    let charas: Vec<String> = bundle
-        .characters
-        .iter()
-        .map(|(_, c)| format!("{}_{:03}", c.code, c.costume))
-        .collect();
-    let summary = format!(
-        "{}: {} draws + [{}]",
-        stage_label(&bundle.stage.code),
-        bundle.stage.draws.len(),
-        charas.join(", ")
-    );
-
-    let sent = APP_PROXY.with(|slot| {
-        slot.borrow()
-            .as_ref()
-            .map(|p| {
-                p.send_event(AppEvent::BattleLoaded(Box::new(bundle)))
-                    .is_ok()
-            })
-            .unwrap_or(false)
-    });
-    if !sent {
-        return Err(JsValue::from_str("engine event loop is not running"));
-    }
-
-    Ok(summary)
-}
-
-/// Validates the leading bytes of a Xenoverse 2 `.cpk` archive from the browser
-/// (e.g. a 64 KiB slice of `data.cpk`) and returns a human-readable header summary.
-#[cfg(target_arch = "wasm32")]
-#[wasm_bindgen]
-pub fn inspect_cpk_header(header_bytes: &[u8]) -> Result<String, JsValue> {
-    let header = toki_formats::cpk::CpkHeader::parse(header_bytes)
-        .map_err(|e| JsValue::from_str(&e.to_string()))?;
-    Ok(format!(
-        "CPK valid • header packet: {} bytes • @UTF table {}",
-        header.header_packet_size,
-        if header.utf_encrypted {
-            "encrypted"
-        } else {
-            "plaintext"
-        }
-    ))
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

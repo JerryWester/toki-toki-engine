@@ -29,6 +29,7 @@ pub mod lock_cursor;
 pub mod low_rez;
 pub mod menu;
 mod menu_motion;
+mod menu_placeholder;
 pub mod movie;
 pub mod options;
 #[cfg(not(target_arch = "wasm32"))]

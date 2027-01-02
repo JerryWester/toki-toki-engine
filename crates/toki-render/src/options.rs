@@ -21,10 +21,10 @@ use crate::hud::{
 use crate::menu::{
     ARCS, ARROW, BARS, BORDER, BORDER_COLOR, Buttons, CHECK, CLOUDS, COST, DETAILS, EMBLEM_DISC,
     EMBLEMS, FIELD, GLOW_DISC, GUIDE, Gradient, HEADER, Hint, ITEM, ITEM_CUT, LARGE_WINDOW,
-    OFF_TEXT, PAGE_PLATE, PANEL, PANEL_CUT, PLATE, PLATE_SIZE, PLATE_STRETCH, RING, Rect, SCROLL,
-    SELECTED, SELECTED_PAGE_PLATE, SELECTED_PLATE, SELECTED_TEXT, TAB, TAB_BUTTONS, TEXT_SIZE,
-    TICKS, VALUE, WINDOW, WINDOW_SIZE, WINDOW_STRETCH, cut_box, grown, lit, picture, quad,
-    stretched, text_color,
+    OFF_TEXT, OWN_EMBLEMS, PAGE_PLATE, PANEL, PANEL_CUT, PLATE, PLATE_SIZE, PLATE_STRETCH, RING,
+    Rect, SCROLL, SELECTED, SELECTED_PAGE_PLATE, SELECTED_PLATE, SELECTED_TEXT, TAB, TAB_BUTTONS,
+    TEXT_SIZE, TICKS, VALUE, WINDOW, WINDOW_SIZE, WINDOW_STRETCH, cut_box, grown, lit, picture,
+    quad, stretched, text_color,
 };
 use crate::menu_motion::{Moment, Moves, Pose, TITLE_DISC, TITLE_LINE, TITLE_RING};
 use crate::quest_menu::QuestPage;
@@ -537,6 +537,8 @@ pub enum Emblem {
     KanjiMartial,
     /// Of the game's list of quests.
     SpacePod,
+    /// The engine's own, for the files of the game.
+    Folder,
 }
 
 impl Emblem {
@@ -550,6 +552,7 @@ impl Emblem {
             Self::Scroll => [0, 1, 1],
             Self::KanjiMartial => [0, 2, 2],
             Self::SpacePod => [0, 2, 1],
+            Self::Folder => [OWN_EMBLEMS - EMBLEMS, 0, 0],
         }
     }
 

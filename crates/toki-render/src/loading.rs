@@ -46,12 +46,7 @@ impl LoadingUniform {
                 time.time_of_day / (12.0 * HOUR) % 1.0 * tau,
                 time.time_of_day / HOUR % 1.0 * tau,
             ],
-            // The web page has a card with the file button at the bottom.
-            center_y: if cfg!(target_arch = "wasm32") {
-                0.39
-            } else {
-                0.5
-            },
+            center_y: 0.5,
             linear: f32::from(format.has_srgb_suffix()),
         }
     }

@@ -183,7 +183,6 @@ impl PauseMenu {
     }
 
     /// Only the options. Closing them closes the menu.
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn only_options(settings: &Settings) -> Self {
         Self {
             options: Some(OptionsMenu::new()),
