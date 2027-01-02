@@ -89,9 +89,9 @@ use toki_render::vfx::loader::{build_vfx_package, package_dependency_paths};
 use toki_sim::ai::festival_mode;
 use toki_sim::{AiData, CameraParams, CameraStage, Heightfield, StageMesh, Team, Terrain};
 
-#[cfg(target_arch = "wasm32")]
-use crate::archive::complete;
 use crate::archive::{Archive, in_parallel};
+#[cfg(target_arch = "wasm32")]
+use crate::archive::{complete, read_start};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::catalog::Catalog;
 #[cfg(not(target_arch = "wasm32"))]
@@ -102,6 +102,8 @@ use crate::quest_list;
 use crate::select::Fighter;
 use crate::select::{Details, Roster, SelectNames};
 use crate::sound_loader::{self, voice_language};
+#[cfg(target_arch = "wasm32")]
+use crate::web_files::WholeFiles;
 
 pub const VFX_SPEC_PATH: &str = "data/vfx/vfx_spec.ers";
 pub const AURA_SETTING_PATH: &str = "data/system/aura_setting.aur";
@@ -1607,12 +1609,13 @@ pub fn load_vfx_package(cpk: &Archive, key: (i16, i32), path: &str) -> Option<Vf
     Some(build_vfx_package(key, path, eepk, &file))
 }
 
+/// The page of an account with thousands of games is far smaller.
+const MOST_PAGE_BYTES: u64 = 16 << 20;
+
 /// Looks beside the archive for the page with what somebody owns on Steam
 /// ([`OwnedDlc`]). Browsers save it under different names.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn owned_dlc(cpk_path: &std::path::Path) -> OwnedDlc {
-    // The page of an account with thousands of games is far smaller.
-    const MOST_BYTES: u64 = 16 << 20;
     let folder = cpk_path.parent().filter(|p| !p.as_os_str().is_empty());
     let folder = folder.unwrap_or(std::path::Path::new("."));
     let pages = std::fs::read_dir(folder).into_iter().flatten().flatten();
@@ -1624,7 +1627,7 @@ pub fn owned_dlc(cpk_path: &std::path::Path) -> OwnedDlc {
             .any(|e| ending.eq_ignore_ascii_case(e))
             && file
                 .metadata()
-                .is_ok_and(|m| m.is_file() && m.len() < MOST_BYTES)
+                .is_ok_and(|m| m.is_file() && m.len() < MOST_PAGE_BYTES)
     });
     let read = |file: std::fs::DirEntry| {
         let page = std::fs::read(file.path()).ok()?;
@@ -1821,15 +1824,23 @@ pub struct WebFiles {
     ui: Archive,
     /// `data0.cpk`.
     voices: Option<Archive>,
+    /// None without the page from Steam.
+    owned: Option<Result<OwnedDlc, String>>,
 }
 
 #[cfg(target_arch = "wasm32")]
 impl WebFiles {
-    pub async fn open(
-        data: web_sys::File,
-        ui: web_sys::File,
-        voices: Option<web_sys::File>,
-    ) -> Result<Self, String> {
+    pub async fn open(files: WholeFiles) -> Result<Self, String> {
+        let WholeFiles {
+            data,
+            ui,
+            voices,
+            owned,
+        } = files;
+        let owned = match owned {
+            Some(file) => Some(read_owned_dlc(&file).await),
+            None => None,
+        };
         let voices = match voices {
             Some(file) => (Archive::open(file).await)
                 .inspect_err(|e| log::warn!("no voices: {e}"))
@@ -1840,7 +1851,21 @@ impl WebFiles {
             data: Archive::open(data).await?,
             ui: Archive::open(ui).await?,
             voices,
+            owned,
         })
+    }
+
+    /// What the menu says once they are open.
+    pub fn about(&self) -> String {
+        match &self.owned {
+            Some(Ok(owned)) => format!(
+                "The files are open, with {} of your DLC packs. Confirm to select others.",
+                owned.packs()
+            ),
+            Some(Err(problem)) => format!("Opened without DLC: {problem}"),
+            None => "The files are open. For your DLC, also select the .json from Steam's store."
+                .to_owned(),
+        }
     }
 
     /// Those with sounds.
@@ -1850,14 +1875,28 @@ impl WebFiles {
     }
 }
 
-/// Reads the select screens out of files picked in the browser. Downloadable
-/// content and created characters are left out.
+/// Reads the page with what somebody owns on Steam.
+#[cfg(target_arch = "wasm32")]
+async fn read_owned_dlc(file: &web_sys::File) -> Result<OwnedDlc, String> {
+    let name = file.name();
+    let page = read_start(file, MOST_PAGE_BYTES).await;
+    let page = page.inspect_err(|e| log::warn!("{name}: {e}"));
+    let page = page.map_err(|_| format!("{name} can't be read."))?;
+    OwnedDlc::parse(&String::from_utf8_lossy(&page))
+        .ok_or_else(|| format!("{name} is not the list from Steam's store."))
+}
+
+/// Reads the select screens out of files picked in the browser. Created
+/// characters are left out.
 #[cfg(target_arch = "wasm32")]
 pub async fn load_select_from_web(files: &WebFiles) -> Result<SelectBundle, String> {
     let (cpk, ui) = (&files.data.another(), &files.ui.another());
     let both = &[cpk, ui];
-    let owned = OwnedDlc::default();
-    let roster = complete(both, || read_roster(cpk, ui, &select_names(ui), &owned));
+    let owned = match &files.owned {
+        Some(Ok(owned)) => owned,
+        _ => &OwnedDlc::default(),
+    };
+    let roster = complete(both, || read_roster(cpk, ui, &select_names(ui), owned));
     Ok(SelectBundle {
         roster: roster.await?,
         art: complete(&[ui], || read_select_art(ui)).await?,

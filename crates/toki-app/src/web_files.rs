@@ -88,6 +88,19 @@ pub struct PickedFiles {
     data: Option<web_sys::File>,
     ui: Option<web_sys::File>,
     voices: Option<web_sys::File>,
+    owned: Option<web_sys::File>,
+}
+
+/// What the engine reads.
+pub struct WholeFiles {
+    /// `data.cpk`.
+    pub data: web_sys::File,
+    /// `data1.cpk`.
+    pub ui: web_sys::File,
+    /// `data0.cpk`.
+    pub voices: Option<web_sys::File>,
+    /// The saved page with what somebody owns on Steam.
+    pub owned: Option<web_sys::File>,
 }
 
 impl PickedFiles {
@@ -95,10 +108,18 @@ impl PickedFiles {
     pub fn add(&mut self, files: Vec<web_sys::File>) -> bool {
         let mut has_any = false;
         for file in files {
-            let place = match &file.name().to_ascii_lowercase()[..] {
+            let name = file.name().to_ascii_lowercase();
+            let place = match &name[..] {
                 "data.cpk" => &mut self.data,
                 "data0.cpk" => &mut self.voices,
                 "data1.cpk" => &mut self.ui,
+                // Browsers save the page under different names.
+                _ if [".json", ".txt", ".htm", ".html"]
+                    .iter()
+                    .any(|end| name.ends_with(end)) =>
+                {
+                    &mut self.owned
+                }
                 _ => continue,
             };
             *place = Some(file);
@@ -107,13 +128,15 @@ impl PickedFiles {
         has_any
     }
 
-    /// `data.cpk`, `data1.cpk` and maybe `data0.cpk`, or what to tell the
-    /// player.
-    pub fn whole(
-        &self,
-    ) -> Result<(web_sys::File, web_sys::File, Option<web_sys::File>), &'static str> {
+    /// The files once those are there that it takes, or what to tell the player.
+    pub fn whole(&self) -> Result<WholeFiles, &'static str> {
         match (&self.data, &self.ui) {
-            (Some(data), Some(ui)) => Ok((data.clone(), ui.clone(), self.voices.clone())),
+            (Some(data), Some(ui)) => Ok(WholeFiles {
+                data: data.clone(),
+                ui: ui.clone(),
+                voices: self.voices.clone(),
+                owned: self.owned.clone(),
+            }),
             (Some(_), None) => Err("data1.cpk is still missing. Confirm to select it."),
             (None, Some(_)) => Err("data.cpk is still missing. Confirm to select it."),
             (None, None) => {

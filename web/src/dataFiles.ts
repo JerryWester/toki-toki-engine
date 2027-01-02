@@ -1,5 +1,6 @@
 /**
- * The browser's file window for the game's data*.cpk files. Where the browser
+ * The browser's file window for the game's data*.cpk files and the saved page
+ * from Steam's store with what somebody owns. Where the browser
  * has the File System Access API, the files are remembered for the next visit:
  * Chromium has it, and Firefox with the extension "File System Access" by
  * ichaoX. Elsewhere they have to be picked each time.
@@ -61,11 +62,22 @@ async function withStore<T>(
   }
 }
 
+const PAGE_ENDINGS = [".json", ".txt", ".htm", ".html"];
+
+/** What a file is remembered as. A new one takes the place of the last. */
+function placeOf(name: string): string | undefined {
+  const lower = name.toLowerCase();
+  if (/^data[01]?\.cpk$/.test(lower)) return lower;
+  return PAGE_ENDINGS.some((ending) => lower.endsWith(ending)) ? "owned" : undefined;
+}
+
 /** Losing them only costs another pick, so failures are only logged. */
 async function remember(handles: Handle[]): Promise<void> {
   for (const handle of handles) {
+    const place = placeOf(handle.name);
+    if (!place) continue;
     try {
-      await withStore("readwrite", (store) => store.put(handle, handle.name.toLowerCase()));
+      await withStore("readwrite", (store) => store.put(handle, place));
     } catch (error) {
       console.warn(`${handle.name} will not be remembered:`, error);
     }
@@ -112,7 +124,7 @@ function pickPlain(): Promise<Answer> {
     const input = document.createElement("input");
     input.type = "file";
     input.multiple = true;
-    input.accept = ".cpk";
+    input.accept = [".cpk", ...PAGE_ENDINGS].join(",");
     input.onchange = () => resolve(answer("files", [...(input.files ?? [])]));
     input.oncancel = () => resolve(answer("cancelled"));
     input.click();
@@ -127,13 +139,18 @@ async function pick(): Promise<Answer> {
       multiple: true,
       types: [
         {
-          description: "Files of the game (data*.cpk)",
-          accept: { "application/octet-stream": [".cpk"] },
+          description: "data*.cpk and your list from Steam",
+          accept: {
+            "application/octet-stream": [".cpk"],
+            "application/json": [".json"],
+            "text/plain": [".txt"],
+            "text/html": [".htm", ".html"],
+          },
         },
       ],
     })) as Handle[];
     const files = await read(handles);
-    await remember(handles.filter((handle) => /^data[01]?\.cpk$/i.test(handle.name)));
+    await remember(handles);
     return answer("files", files);
   } catch (error) {
     if (isNamed(error, "AbortError")) return answer("cancelled");

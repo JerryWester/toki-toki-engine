@@ -672,10 +672,10 @@ nobody has compared the result with the running game yet.
 - **Native UX:** Without `data1.cpk`, and online with `TOKI_PLAYER`, the matchup is fixed (`GOK_000` vs `VGT_000`), with a minimal dev HUD. The stage can be stepped through with PageUp/PageDown; it starts on the Cell Games Arena (`BFcel`). Stage names are a table in `toki-formats/src/stage_list.rs`, because the game's name files are not in `data.cpk`.
 - **Browser version:** The page is the canvas and nothing else. It begins with the mode select (`toki-app/src/web_modes.rs`), before it has any of the game's files.
   - Placeholder: until then the menus use pictures drawn by code (`toki-render/src/menu_placeholder.rs`), with the sizes and main colours of the game's. The folder beside the title is the engine's own and stays.
-  - "Open Data Files" opens the browser's file window (`web/src/dataFiles.ts`). It needs `data.cpk` and `data1.cpk`, and `data0.cpk` for voices. They can be picked one after another.
+  - "Open Data Files" opens the browser's file window (`web/src/dataFiles.ts`). It needs `data.cpk` and `data1.cpk`, and `data0.cpk` for voices. The page saved from Steam opens downloadable content, as on the desktop. They can be picked one after another.
   - The files are remembered where there is a File System Access API: Chromium, and Firefox with the extension "File System Access" by ichaoX (written from its documentation, not tried). Elsewhere they are picked at each visit. "Open Without Remembering" appears once the file window was closed without a choice, for folders that Chromium protects.
   - A page cannot read files in the middle of its work, so `web_archive.rs` repeats each step until nothing it asks for is missing.
-  - Left out: quests, created characters, online play, custom teams, downloadable content (the desktop version reads what you own from a file beside `data.cpk`), and your own font.
+  - Left out: quests, created characters, online play, custom teams, and your own font.
 
 ---
 

@@ -87,7 +87,7 @@ npm run build:wasm
 npm run dev
 ```
 
-Open the local URL shown by Vite in a WebGPU-capable browser, and choose "Open Data Files" in the menu. Select `data.cpk`, `data1.cpk` and, for voices, `data0.cpk`. Chromium-based browsers remember them for the next visit, and Firefox should too with the extension [File System Access](https://addons.mozilla.org/firefox/addon/file-system-access/).
+Open the local URL shown by Vite in a WebGPU-capable browser, and choose "Open Data Files" in the menu. Select `data.cpk`, `data1.cpk` and, for voices, `data0.cpk`. For your downloadable content, also select the page saved from Steam (see above). Chromium-based browsers remember them for the next visit, and Firefox should too with the extension [File System Access](https://addons.mozilla.org/firefox/addon/file-system-access/).
 
 ### Run tests
 ```bash

@@ -1173,12 +1173,12 @@ impl App {
         };
         let problem = match picked {
             Picked::Files(files) => match (self.picked.add(files), self.picked.whole()) {
-                (true, Ok((data, ui, voices))) => {
+                (true, Ok(files)) => {
                     modes.set_files(Files::Reading);
                     let proxy = self.proxy.clone();
                     wasm_bindgen_futures::spawn_local(async move {
                         let read = async {
-                            let files = WebFiles::open(data, ui, voices).await?;
+                            let files = WebFiles::open(files).await?;
                             let select = stage_loader::load_select_from_web(&files).await?;
                             Ok((files, select))
                         };
@@ -1192,7 +1192,7 @@ impl App {
                     return;
                 }
                 (_, Err(missing)) => missing.to_owned(),
-                (false, Ok(_)) => "None of these is data.cpk, data0.cpk or data1.cpk.".to_owned(),
+                (false, Ok(_)) => "None of these is data.cpk, data0.cpk, data1.cpk or your list from Steam.".to_owned(),
             },
             Picked::NeedsPermission => {
                 modes.set_files(Files::Remembered);
@@ -3427,10 +3427,10 @@ impl ApplicationHandler<AppEvent> for App {
                     let _ = proxy.send_event(AppEvent::PreviewLoaded(Box::new(preview)));
                 };
                 self.previews = Some(PreviewThread::new(files.data.another(), done));
-                self.files = Some(files);
                 if let Some(modes) = &mut self.modes {
-                    modes.set_files(Files::Ready);
+                    modes.set_files(Files::Ready(files.about()));
                 }
+                self.files = Some(files);
                 // With the sounds, which were missing before.
                 self.open_modes();
             }

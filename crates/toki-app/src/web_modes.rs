@@ -130,7 +130,8 @@ pub enum Files {
     /// Those of an earlier visit are known, but the browser wants to ask.
     Remembered,
     Reading,
-    Ready,
+    /// With what there is to say about them.
+    Ready(String),
     /// What is missing or went wrong.
     Problem(String),
 }
@@ -214,7 +215,7 @@ impl ModeMenu {
             Action::Options => true,
             Action::Files | Action::PlainFiles => self.files != Files::Reading,
             Action::Missing => false,
-            _ => self.files == Files::Ready,
+            _ => matches!(self.files, Files::Ready(_)),
         }
     }
 
@@ -226,14 +227,14 @@ impl ModeMenu {
             }
             (Action::Files | Action::PlainFiles, Files::Problem(problem)) => problem.clone(),
             (Action::Files, Files::None) => {
-                "Select data.cpk, data1.cpk and, for the voices, data0.cpk from your own game."
+                "Select data.cpk and data1.cpk, plus data0.cpk for voices and Steam's .json for DLC."
                     .into()
             }
             (Action::Files, Files::Remembered) => {
                 "Use the files of your last visit again. The browser asks for your permission."
                     .into()
             }
-            (Action::Files, Files::Ready) => "The files are open. Confirm to select others.".into(),
+            (Action::Files, Files::Ready(about)) => about.clone(),
             (Action::Missing | Action::Options | Action::PlainFiles, _) => line.description.into(),
             _ if !self.is_on(line.action) => NEEDS_FILES.into(),
             _ => line.description.into(),
@@ -411,7 +412,7 @@ mod tests {
     #[test]
     fn the_files_open_training_and_battles() {
         let mut menu = ModeMenu::new();
-        menu.set_files(Files::Ready);
+        menu.set_files(Files::Ready("They are open.".into()));
         assert_eq!(
             labels_on(&menu),
             ["Open Data Files", "Training", "Battle", "Options"]

@@ -172,6 +172,11 @@ async fn read_toc(file: &web_sys::File) -> Result<CpkToc, String> {
     CpkToc::parse(&header, &toc).map_err(|e| e.to_string())
 }
 
+/// Reads a file, but no more than this much of it.
+pub async fn read_start(file: &web_sys::File, most: u64) -> Result<Vec<u8>, String> {
+    read_range(file, 0, most)?.await
+}
+
 /// Begins to read a part of a file.
 fn read_range(
     file: &web_sys::File,
