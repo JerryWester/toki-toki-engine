@@ -1,5 +1,6 @@
 //! WebGPU (`wgpu`) renderer targeting both native GPUs and browser WebGPU.
 
+pub mod bg_edge;
 mod builtin_shader;
 pub mod button_text;
 pub mod camera;
@@ -51,6 +52,7 @@ mod secondary;
 pub mod select;
 pub mod shadow;
 pub mod skill_palette;
+mod smaa;
 pub mod split;
 pub mod sprite;
 pub mod sspl;
@@ -81,6 +83,7 @@ use toki_formats::stage::{StageAsset, StageLighting};
 use toki_formats::wgsl_cache::WgslCache;
 use toki_sim::{BattleCamera, BattleWorld, ButtonMap, FIGHTER_HALF_HEIGHT, Fighter, SplitView};
 
+use crate::bg_edge::BgEdgePass;
 use crate::camera::{CameraUniform, SceneTargets, SceneView};
 use crate::chara::{ActionBlend, CharaGpu, CharaPipeline};
 use crate::chara_edge::{CharaEdgePass, stencil_reference};
@@ -162,6 +165,7 @@ pub struct Renderer {
     vfx_observer: BattleVfxObserver,
     sub_buffer: CharaSubBufferPass,
     low_rez: LowRezPass,
+    bg_edge: BgEdgePass,
     chara_edge: CharaEdgePass,
     screen_fill: ScreenFillPass,
     distortion: DistortionPass,
@@ -479,6 +483,7 @@ impl Renderer {
         let vfx = VfxSystem::new(&device, &queue, &scene_targets);
         let sub_buffer = CharaSubBufferPass::new(&device, width, height);
         let low_rez = LowRezPass::new(&device, width, height, &depth_only_view);
+        let bg_edge = BgEdgePass::new(&device, width, height);
         let screen_fill = ScreenFillPass::new(&device);
         let distortion = DistortionPass::new(&device, config.format, gamma_format);
         let heat_haze = HeatHazePass::new(&device, &queue);
@@ -514,6 +519,7 @@ impl Renderer {
             vfx_observer: BattleVfxObserver::default(),
             sub_buffer,
             low_rez,
+            bg_edge,
             chara_edge,
             screen_fill,
             distortion,
@@ -623,7 +629,12 @@ impl Renderer {
                 surface.configure(&self.device, &self.config);
             }
         }
-        (self.post).set_quality(&self.device, graphics.fxaa, graphics.glare);
+        self.post.set_quality(
+            &self.device,
+            &self.queue,
+            graphics.anti_aliasing,
+            graphics.glare,
+        );
         if graphics.shadows != before.shadows {
             self.shadow.set_quality(&self.device, graphics.shadows);
             let (device, map) = (&self.device, &self.shadow.view());
@@ -1150,6 +1161,7 @@ impl Renderer {
         self.depth_only_view = depth_only_view;
         self.post.resize(&self.device, width, height);
         self.sub_buffer.resize(&self.device, width, height);
+        self.bg_edge.resize(&self.device, width, height);
         self.low_rez
             .resize(&self.device, width, height, &self.depth_only_view);
     }
@@ -1827,6 +1839,19 @@ impl Renderer {
 
         if shows_stage {
             self.vfx.draw_craters(&mut pass);
+            drop(pass);
+            self.bg_edge.draw(
+                &self.device,
+                &self.queue,
+                &mut encoder,
+                color,
+                &self.depth_view,
+                &self.depth_only_view,
+                &lighting.edge_line,
+                self.graphics.hdr_filter,
+                projection,
+            );
+            pass = begin_main_pass(&mut encoder, color, glare, &self.depth_view, None);
         }
 
         let sspl_active = has_stage_lights(&dyn_lights);
@@ -1894,11 +1919,11 @@ impl Renderer {
 
         let shapes: Vec<_> = self.vfx_observer.screen.shapes().collect();
         if shapes.is_empty() {
-            self.post.draw(&mut encoder, view);
+            self.post.draw(&self.device, &mut encoder, view);
         } else {
             let size = (self.config.width, self.config.height);
             let picture = self.distortion.picture(&self.device, size);
-            self.post.draw(&mut encoder, picture);
+            self.post.draw(&self.device, &mut encoder, picture);
             let gamma_view = target.create_view(&wgpu::TextureViewDescriptor {
                 format: Some(self.gamma_format),
                 ..Default::default()

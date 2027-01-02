@@ -185,7 +185,11 @@ impl Renderer {
         );
         drop(pass);
         let picture = new_picture(device, size, self.config.format);
-        (self.post).draw(&mut encoder, &picture.create_view(&Default::default()));
+        (self.post).draw(
+            &self.device,
+            &mut encoder,
+            &picture.create_view(&Default::default()),
+        );
         let cut_out = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("portrait"),
             size: picture.size(),

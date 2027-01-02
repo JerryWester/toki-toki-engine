@@ -63,7 +63,7 @@ Several ticks save out_N.png each; the sound goes up to the last. --distance put
 --height lifts the first fighter into the air above it. --eye and --look
 place the camera from the first fighter's feet: right, up and towards the target; without them the
 battle camera films. --follow yes has them go with the fighter. --physics no has hair and cloth hang still.
---graphics sets options of the graphics page by the names in settings.cfg, as in shadow_quality=high,fxaa=no. --menu shows the pause menu after these presses: u, d, l and r for the directions,
+--graphics sets options of the graphics page by the names in settings.cfg, as in shadow_quality=high,anti_aliasing=smaa. --menu shows the pause menu after these presses: u, d, l and r for the directions,
 a, b, x and y for the buttons, - for none. Several save out_menu_N.png each. With +N at the end, N frames
 after the last press, while the menu still moves.
        toki-battle-snap <data.cpk> <out.png> --select PRESSES[,...] [--size WxH]

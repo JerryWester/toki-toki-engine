@@ -59,6 +59,7 @@ use toki_formats::png;
 use toki_formats::shader_archive::{ShaderArchive, archive_paths};
 use toki_formats::stage::{DYN_TOON_LIGHT_PATH, StageAsset, StageDef, build_stage, map_path};
 use toki_formats::wgsl_cache::WgslCache;
+use toki_render::bg_edge::BgEdgePass;
 use toki_render::camera::{CameraUniform, SceneTargets, SceneView};
 use toki_render::chara::{CharaGpu, CharaPipeline};
 use toki_render::chara_edge::stencil_reference;
@@ -750,6 +751,7 @@ fn main() -> Result<(), Error> {
     let mut post = PostPass::new(&device, COLOR, w, h);
     let sub_buffer_pass = CharaSubBufferPass::new(&device, w, h);
     let low_rez = LowRezPass::new(&device, w, h, &depth_only_view);
+    let bg_edge = BgEdgePass::new(&device, w, h);
     let correction = if color_correction {
         post::color_correction(&lighting.color_correction)
     } else {
@@ -769,7 +771,7 @@ fn main() -> Result<(), Error> {
     let scene_glare = post.glare_view();
     // The frame of `Renderer::render`, cut into parts that can be timed.
     type Part<'a> = (&'a str, &'a dyn Fn(&mut wgpu::CommandEncoder));
-    let parts: [Part; 11] = [
+    let parts: [Part; 12] = [
         ("shadows", &|e| {
             let mut pass = shadow_map.begin(&queue, e, &scene.shadow, time);
             if shadows {
@@ -821,6 +823,22 @@ fn main() -> Result<(), Error> {
                 gpu.draw(&mut pass, &pipeline, &camera_bg, no_outline);
             }
         }),
+        ("stage outlines", &|e| {
+            if stage.is_some() {
+                let (line, hdr_filter) = (&lighting.edge_line, true);
+                bg_edge.draw(
+                    &device,
+                    &queue,
+                    e,
+                    scene_color,
+                    &depth_view,
+                    &depth_only_view,
+                    line,
+                    hdr_filter,
+                    projection,
+                );
+            }
+        }),
         ("depth copy", &|e| {
             if stage.is_some_and(StageGpu::needs_scene_depth) || vfx.has_draws() || sspl_active {
                 scene_depth.capture(&device, e, &depth_only_view);
@@ -857,7 +875,7 @@ fn main() -> Result<(), Error> {
                 sub_buffer_pass.merge(e, scene_color, scene_glare, true);
             }
         }),
-        ("post-processing", &|e| post.draw(e, &color_view)),
+        ("post-processing", &|e| post.draw(&device, e, &color_view)),
     ];
     let draw_part = |(_, record): &Part| {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());

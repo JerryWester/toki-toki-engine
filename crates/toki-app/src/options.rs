@@ -12,7 +12,7 @@ use toki_render::button_text::pad_picture;
 use toki_render::graphics::Graphics;
 use toki_render::menu::Hint;
 use toki_render::options::{Answer, Dialog, Kind, Options, Pushed, Row, Target, Value};
-use toki_render::post::GlareLevel;
+use toki_render::post::{AntiAliasing, GlareLevel};
 use toki_render::shadow::ShadowQuality;
 use toki_render::training_hud::TrainingDisplay;
 use toki_sim::input::pad;
@@ -23,8 +23,9 @@ use crate::address::{self, DEFAULT_NAME, DEFAULT_SERVER, Of, server_address};
 use crate::controls::{Bindings, ControlSettings, Function, Input, PAD_NAMES, flick_name};
 use crate::pause::Press;
 use crate::saved_settings::{
-    DISPLAY_MODE, ENHANCED_GRAPHICS, EXACT_HUD, FXAA, GLARE_LEVEL, PARTICLES, PHYSICS, PLAYER_NAME,
-    RECORD_REPLAYS, SERVER, SHADOW_QUALITY, VIBRATION, VSYNC, glare_name, shadow_name,
+    ANTI_ALIASING, DISPLAY_MODE, ENHANCED_GRAPHICS, EXACT_HUD, GLARE_LEVEL, HDR_FILTER, PARTICLES,
+    PHYSICS, PLAYER_NAME, RECORD_REPLAYS, SERVER, SHADOW_QUALITY, VIBRATION, VSYNC,
+    anti_aliasing_name, glare_name, shadow_name,
 };
 
 /// Steps of a volume. The game has 5, and starts at the loudest.
@@ -126,7 +127,11 @@ impl Settings {
                 (VIBRATION, yes_no(s.vibration)),
                 (DISPLAY_MODE, display(s.fullscreen)),
                 (VSYNC, yes_no(s.graphics.vsync)),
-                (FXAA, yes_no(s.graphics.fxaa)),
+                (
+                    ANTI_ALIASING,
+                    anti_aliasing_name(s.graphics.anti_aliasing).to_owned(),
+                ),
+                (HDR_FILTER, yes_no(s.graphics.hdr_filter)),
                 (SHADOW_QUALITY, shadow_name(s.graphics.shadows).to_owned()),
                 (GLARE_LEVEL, glare_name(s.graphics.glare).to_owned()),
                 (PARTICLES, yes_no(s.graphics.particles)),
@@ -344,7 +349,7 @@ const GAME: [Line; 8] = [
 ];
 
 /// The names and the order of the game, as far as the engine has them.
-const GRAPHICS: [Line; 7] = [
+const GRAPHICS: [Line; 8] = [
     line(
         "Display Mode",
         "Play in a window, or on the whole screen.",
@@ -356,9 +361,19 @@ const GRAPHICS: [Line; 7] = [
         Setting::Switch(|s| &mut s.graphics.vsync, ["OFF", "ON"]),
     ),
     line(
-        "FXAA",
-        "Smooth jagged edges. When off, the picture is a little sharper.",
-        Setting::Switch(|s| &mut s.graphics.fxaa, ["OFF", "ON"]),
+        // The game has FXAA alone, and calls the line that.
+        "Anti-Aliasing",
+        "Smooth jagged edges. FXAA is what the game has. SMAA keeps the picture sharper.",
+        Setting::Choice(
+            &["OFF", "FXAA", "SMAA"],
+            |s| place(&AntiAliasing::ALL, s.graphics.anti_aliasing),
+            |s, i| s.graphics.anti_aliasing = AntiAliasing::ALL[i],
+        ),
+    ),
+    line(
+        "HDR Filter",
+        "Stronger colors and a sharper picture on most stages. Works on any monitor.",
+        Setting::Switch(|s| &mut s.graphics.hdr_filter, ["OFF", "ON"]),
     ),
     line(
         "Shadow Quality",
@@ -1238,6 +1253,7 @@ mod tests {
         let expected = [
             "Borderless Fullscreen",
             "OFF",
+            "SMAA",
             "OFF",
             "MEDIUM",
             "HIGH",
