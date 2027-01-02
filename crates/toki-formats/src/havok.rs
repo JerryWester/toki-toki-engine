@@ -16,6 +16,8 @@ use crate::{FormatError, Result};
 pub struct ShapeMesh {
     pub vertices: Vec<Vec3>,
     pub triangles: Vec<[u32; 3]>,
+    /// How far the shape reaches beyond its surface (`hknpShape::m_convexRadius`).
+    pub margin: f32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -141,6 +143,8 @@ impl<'a> Tagfile<'a> {
     }
 }
 
+/// Field offset in `hknpShape`.
+const CONVEX_RADIUS: usize = 8;
 /// Field offsets in `hknpConvexShape` and `hknpConvexPolytopeShape`.
 const CONVEX_VERTICES: usize = 24;
 const CONVEX_FACES: usize = 32;
@@ -151,7 +155,7 @@ pub fn read_shape(d: &[u8]) -> Result<ShapeMesh> {
     let tag = Tagfile::parse(d)?;
     // Item 0 is unused; item 1 is the root object.
     let root = *tag.items.get(1).ok_or(BAD_INDEX)?;
-    let mesh = match tag.type_name(root) {
+    let mut mesh = match tag.type_name(root) {
         "hknpConvexPolytopeShape" | "hknpTriangleShape" => read_polytope(&tag, root.offset)?,
         // Bare point sets, only ever used for a flat quad.
         "hknpConvexShape" => {
@@ -160,11 +164,13 @@ pub fn read_shape(d: &[u8]) -> Result<ShapeMesh> {
             ShapeMesh {
                 vertices,
                 triangles,
+                margin: 0.0,
             }
         }
         "hknpExternMeshShape" => read_extern_mesh(&tag)?,
         _ => return Err(FormatError::Unsupported("Havok shape type")),
     };
+    [mesh.margin] = f32s_at(d, root.offset + CONVEX_RADIUS)?;
     let count = mesh.vertices.len() as u32;
     if mesh.triangles.iter().flatten().any(|&i| i >= count) {
         return Err(BAD_INDEX);
@@ -194,6 +200,7 @@ fn read_polytope(tag: &Tagfile, root: usize) -> Result<ShapeMesh> {
     Ok(ShapeMesh {
         vertices,
         triangles,
+        margin: 0.0,
     })
 }
 
@@ -220,6 +227,7 @@ fn read_extern_mesh(tag: &Tagfile) -> Result<ShapeMesh> {
     Ok(ShapeMesh {
         vertices,
         triangles,
+        margin: 0.0,
     })
 }
 
@@ -271,6 +279,7 @@ pub(crate) mod tests {
     /// A polytope with a single quad face in the XZ plane, side `2 * half`.
     pub(crate) fn quad_tagfile(half: f32) -> Vec<u8> {
         let mut root = vec![0u8; 40];
+        root[8..12].copy_from_slice(&0.01f32.to_le_bytes());
         root[24] = 2;
         root[32] = 3;
         root[36] = 4;
@@ -295,6 +304,7 @@ pub(crate) mod tests {
         let mesh = read_shape(&quad_tagfile(2.0)).unwrap();
         assert_eq!(mesh.vertices[2], Vec3::new(2.0, 0.0, 2.0));
         assert_eq!(mesh.triangles, [[0, 1, 2], [0, 2, 3]]);
+        assert_eq!(mesh.margin, 0.01);
     }
 
     #[test]
