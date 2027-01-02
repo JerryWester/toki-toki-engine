@@ -9,6 +9,7 @@ members = [
     "crates/toki-audio",
     "crates/toki-app",
     "crates/toki-tools",
+    "crates/toki-updater",
 ]
 
 [workspace.package]

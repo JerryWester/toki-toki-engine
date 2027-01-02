@@ -167,9 +167,9 @@ cargo build --release -p toki-matchmaker
 pm2 start target/release/toki-matchmaker --interpreter none -- 7777
 ```
 
-Or without Rust on the server: the Builds workflow on GitHub makes a
-`toki-matchmaker-linux-x64` archive for every push to `main` (see the README).
-Its program runs on any x86-64 Linux.
+Or without Rust on the server: the [nightly release](https://github.com/JerryWester/toki-toki-engine/releases/tag/nightly)
+has `toki-matchmaker-linux-x64`, which runs on any x86-64 Linux after a
+`chmod +x`.
 
 `RUST_LOG=debug` shows more in its log. The log has no addresses of players
 otherwise.
