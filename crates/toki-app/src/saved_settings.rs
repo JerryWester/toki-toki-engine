@@ -30,6 +30,7 @@ pub const VIBRATION: &str = "vibration";
 pub const DISPLAY_MODE: &str = "display_mode";
 pub const VSYNC: &str = "vsync";
 pub const FXAA: &str = "fxaa";
+pub const HDR_FILTER: &str = "hdr_filter";
 /// See [`shadow_name`].
 pub const SHADOW_QUALITY: &str = "shadow_quality";
 /// See [`glare_name`].
@@ -142,6 +143,7 @@ impl SavedSettings {
                 .find(|g| self.has(GLARE_LEVEL, glare_name(*g)))
                 .unwrap_or_default(),
             particles: !self.has(PARTICLES, "no"),
+            hdr_filter: !self.has(HDR_FILTER, "no"),
         }
     }
 
@@ -181,7 +183,7 @@ impl SavedSettings {
                 // Neither a control nor a volume.
                 SERVER | PLAYER_NAME => continue,
                 EXACT_HUD | PHYSICS | RECORD_REPLAYS | VIBRATION | VSYNC | FXAA | PARTICLES
-                | ENHANCED_GRAPHICS => {
+                | HDR_FILTER | ENHANCED_GRAPHICS => {
                     errors.extend(self.check(name, value, &["yes", "no"]));
                     continue;
                 }
@@ -374,6 +376,7 @@ mod tests {
                 shadows: ShadowQuality::High,
                 glare: GlareLevel::Off,
                 particles: false,
+                hdr_filter: false,
             },
             enhanced_graphics: false,
             bindings,

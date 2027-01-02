@@ -18,8 +18,8 @@
 
 use glam::{Mat4, Vec3, Vec4};
 use toki_formats::spm::{
-    Hemisphere, SpmColorCorrection, SpmEntry, SpmFog, SpmGlare, SpmGlareParam, SpmHeightFog,
-    SpmLight, SpmShadow,
+    Hemisphere, SpmColorCorrection, SpmEdgeLine, SpmEntry, SpmFog, SpmGlare, SpmGlareParam,
+    SpmHeightFog, SpmLight, SpmShadow,
 };
 
 /// A directional light in the units of `Eva::EmShaderContext`.
@@ -229,6 +229,8 @@ pub struct SceneLighting {
     pub color_correction: SpmColorCorrection,
     /// MRT glare / bloom parameters (see [`crate::post`] and [`crate::game_shader`]).
     pub glare: SpmGlare,
+    /// The outlines of the stage (see [`crate::bg_edge`]).
+    pub edge_line: SpmEdgeLine,
 }
 
 impl SceneLighting {
@@ -251,6 +253,7 @@ impl SceneLighting {
             shadow: SpmShadow::default(),
             color_correction: SpmColorCorrection::default(),
             glare: SpmGlare::default(),
+            edge_line: SpmEdgeLine::default(),
         }
     }
 
@@ -268,6 +271,7 @@ impl SceneLighting {
             shadow: e.shadow,
             color_correction: e.color_correction,
             glare: e.glare,
+            edge_line: e.edge_line,
         }
     }
 

@@ -18,6 +18,9 @@ pub struct Graphics {
     pub glare: GlareLevel,
     /// Snow, embers, confetti and the like, which the game calls "Massive Particles".
     pub particles: bool,
+    /// Stronger colors and a sharper stage, where the stage has that
+    /// ([`crate::bg_edge`]). It has nothing to do with HDR monitors.
+    pub hdr_filter: bool,
 }
 
 /// The game's defaults.
@@ -29,6 +32,7 @@ impl Default for Graphics {
             shadows: ShadowQuality::Low,
             glare: GlareLevel::Low,
             particles: true,
+            hdr_filter: true,
         }
     }
 }

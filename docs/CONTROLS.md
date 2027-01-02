@@ -83,7 +83,7 @@ All hints at the bottom right can be clicked.
   match to [a file](REPLAYS.md). For the controls, see
   [Changing the controls](#changing-the-controls).
   **Graphics Settings** has Display Mode (`F11` changes it too) and Vsync, both
-  not in the browser, FXAA, Shadow Quality, Glare Level, Massive Particles (snow,
+  not in the browser, FXAA, HDR Filter, Shadow Quality, Glare Level, Massive Particles (snow,
   embers, confetti) and Enhanced Graphics (better water and reflections, more
   loose rocks; counts from the next battle on). They are saved as well.
 - **Close Game** is only in the desktop build.
