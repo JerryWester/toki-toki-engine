@@ -982,6 +982,41 @@ pub struct GameDraw {
     material: DrawMaterial,
     /// Constant buffers with material values.
     own: Vec<CbufferSlot>,
+    /// What is bound, if the shadow map is part of it.
+    bound: Vec<(u32, Bound)>,
+}
+
+/// What is bound at a place of a [`GameDraw`]. Clones share it.
+#[derive(Clone)]
+enum Bound {
+    Buffer(wgpu::Buffer),
+    Texture(wgpu::TextureView),
+    Sampler(wgpu::Sampler),
+    ShadowMap,
+}
+
+fn bind(
+    device: &wgpu::Device,
+    technique: &GameTechnique,
+    bound: &[(u32, Bound)],
+    shadow_map: &wgpu::TextureView,
+) -> wgpu::BindGroup {
+    let entries: Vec<_> = (bound.iter())
+        .map(|(binding, bound)| wgpu::BindGroupEntry {
+            binding: *binding,
+            resource: match bound {
+                Bound::Buffer(buffer) => buffer.as_entire_binding(),
+                Bound::Texture(view) => wgpu::BindingResource::TextureView(view),
+                Bound::Sampler(sampler) => wgpu::BindingResource::Sampler(sampler),
+                Bound::ShadowMap => wgpu::BindingResource::TextureView(shadow_map),
+            },
+        })
+        .collect();
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("game-shader-bg"),
+        layout: &technique.layout,
+        entries: &entries,
+    })
 }
 
 /// A constant buffer: which binding of its technique it backs, and what it holds.
@@ -1072,28 +1107,24 @@ impl GameDraw {
         sampler: impl Fn(&wgsl::ResourceBinding) -> Option<&'a wgpu::Sampler>,
     ) -> Option<Self> {
         // Textures first: a missing one gives up before any buffer is made.
-        let mut views: Vec<Option<wgpu::BindingResource>> = Vec::new();
+        let mut views: Vec<Option<Bound>> = Vec::new();
         for b in technique.bindings() {
             views.push(match &b.kind {
                 ResourceKind::Uniform { .. } => None,
                 ResourceKind::Texture {
                     sample: TextureSample::Depth,
                     ..
-                } => Some(wgpu::BindingResource::TextureView(&scene.shadow.view)),
+                } => Some(Bound::ShadowMap),
                 ResourceKind::Texture {
                     dim: TextureDim::Cube,
                     ..
-                } => Some(wgpu::BindingResource::TextureView(
-                    texture(b).unwrap_or(&scene.cube),
-                )),
-                ResourceKind::Texture { .. } => {
-                    Some(wgpu::BindingResource::TextureView(texture(b)?))
-                }
+                } => Some(Bound::Texture(texture(b).unwrap_or(&scene.cube).clone())),
+                ResourceKind::Texture { .. } => Some(Bound::Texture(texture(b)?.clone())),
                 ResourceKind::Sampler { comparison: true } => {
-                    Some(wgpu::BindingResource::Sampler(&scene.shadow.sampler))
+                    Some(Bound::Sampler(scene.shadow.sampler.clone()))
                 }
-                ResourceKind::Sampler { .. } => Some(wgpu::BindingResource::Sampler(
-                    sampler(b).unwrap_or(&scene.linear_sampler),
+                ResourceKind::Sampler { .. } => Some(Bound::Sampler(
+                    sampler(b).unwrap_or(&scene.linear_sampler).clone(),
                 )),
             });
         }
@@ -1130,28 +1161,24 @@ impl GameDraw {
             }));
         }
 
-        let entries: Vec<wgpu::BindGroupEntry> = technique
+        let mut bound: Vec<(u32, Bound)> = technique
             .bindings()
             .iter()
             .zip(views)
             .zip(&slots)
             .filter_map(|((b, view), slot)| {
-                let resource = match slot {
-                    Some(Slot::Shared(i)) => shared.slots[*i].1.buffer.as_entire_binding(),
-                    Some(Slot::Own(i)) => own[*i].buffer.as_entire_binding(),
+                let bound = match slot {
+                    Some(Slot::Shared(i)) => Bound::Buffer(shared.slots[*i].1.buffer.clone()),
+                    Some(Slot::Own(i)) => Bound::Buffer(own[*i].buffer.clone()),
                     None => view?,
                 };
-                Some(wgpu::BindGroupEntry {
-                    binding: b.binding,
-                    resource,
-                })
+                Some((b.binding, bound))
             })
             .collect();
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("game-shader-bg"),
-            layout: &technique.layout,
-            entries: &entries,
-        });
+        let bind_group = bind(device, &technique, &bound, &scene.shadow.view());
+        if !(bound.iter()).any(|(_, bound)| matches!(bound, Bound::ShadowMap)) {
+            bound.clear();
+        }
         let state = MaterialState {
             mirrored: material.mirrored,
             fighter: material.fighter,
@@ -1167,7 +1194,15 @@ impl GameDraw {
             },
             technique,
             own,
+            bound,
         })
+    }
+
+    /// Reads this shadow map from now on, if it reads one.
+    pub(crate) fn bind_shadow(&mut self, device: &wgpu::Device, map: &wgpu::TextureView) {
+        if !self.bound.is_empty() {
+            self.bind_group = bind(device, &self.technique, &self.bound, map);
+        }
     }
 
     /// The pipelines that draw this as a crater, in the order of [`CarveStep::ALL`].

@@ -123,6 +123,7 @@ use toki_formats::stage_list::StageChoice;
 use toki_formats::stage_list::{DEFAULT_STAGE, stage_name};
 #[cfg(not(target_arch = "wasm32"))]
 use toki_net::replay::ReplayTick;
+use toki_render::graphics;
 use toki_render::loading::{LoadingClock, LoadingTime};
 use toki_render::{Renderer, menu};
 #[cfg(not(target_arch = "wasm32"))]
@@ -456,15 +457,11 @@ fn clipboard_text() -> String {
     })
 }
 
-/// Switches between windowed and borderless fullscreen on the monitor the
-/// window is on. The desktop's resolution and refresh rate are kept.
+/// Borderless fullscreen on the monitor the window is on, which keeps the
+/// desktop's resolution and refresh rate, or nothing for a window.
 #[cfg(not(target_arch = "wasm32"))]
-fn toggle_fullscreen(window: &Window) {
-    let next = match window.fullscreen() {
-        Some(_) => None,
-        None => Some(Fullscreen::Borderless(None)),
-    };
-    window.set_fullscreen(next);
+fn display_mode(fullscreen: bool) -> Option<Fullscreen> {
+    fullscreen.then_some(Fullscreen::Borderless(None))
 }
 
 /// Loads stages in the background for the desktop build, which has no menu
@@ -636,6 +633,9 @@ impl App {
                 physics: saved.physics(),
                 record_replays: saved.record_replays(),
                 vibration: saved.vibration(),
+                fullscreen: saved.fullscreen(),
+                graphics: saved.graphics(),
+                enhanced_graphics: graphics::enhanced(),
                 ..Settings::new(&controls, sound.volumes())
             },
             menu_scroll: 0.0,
@@ -1905,6 +1905,22 @@ impl App {
         }
     }
 
+    /// The shortcut for the option of the same name.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn toggle_fullscreen(&mut self) {
+        let Some(window) = &self.window else {
+            return;
+        };
+        let fullscreen = window.fullscreen().is_none();
+        window.set_fullscreen(display_mode(fullscreen));
+        let before = self.settings.clone();
+        self.settings.fullscreen = fullscreen;
+        saved_settings::save(&self.settings.changes_since(&before));
+        if let Some(menu) = &mut self.pause_menu {
+            menu.settings.fullscreen = fullscreen;
+        }
+    }
+
     fn apply_settings(&mut self) {
         let Some(menu) = &self.pause_menu else {
             return;
@@ -1945,8 +1961,16 @@ impl App {
         if let Some(quick) = &mut self.quick {
             quick.set_server(&now.server);
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(window) = &self.window
+            && now.fullscreen != before.fullscreen
+        {
+            window.set_fullscreen(display_mode(now.fullscreen));
+        }
+        graphics::set_enhanced(now.enhanced_graphics);
         self.controls.bindings.clone_from(&now.bindings);
         if let Some(renderer) = &mut self.renderer {
+            renderer.set_graphics(now.graphics);
             renderer.set_pad_buttons(now.bindings.buttons);
             renderer.set_exact_hud(now.exact_hud);
             renderer.set_physics(now.physics);
@@ -3081,7 +3105,8 @@ impl ApplicationHandler<AppEvent> for App {
 
         #[cfg(not(target_arch = "wasm32"))]
         {
-            attrs = attrs.with_inner_size(LogicalSize::new(1280, 720));
+            attrs = (attrs.with_inner_size(LogicalSize::new(1280, 720)))
+                .with_fullscreen(display_mode(self.settings.fullscreen));
         }
 
         // No size here: it would override the page's style, which makes the
@@ -3118,6 +3143,7 @@ impl ApplicationHandler<AppEvent> for App {
         {
             match pollster::block_on(Renderer::new(Arc::clone(&window), width, height)) {
                 Ok(mut renderer) => {
+                    renderer.set_graphics(self.settings.graphics);
                     if let Some(bundle) = self.pending_bundle.take() {
                         let mut clock = loading_clock(self.started_at, true);
                         upload_bundle(&mut renderer, &bundle, &mut clock);
@@ -3162,6 +3188,7 @@ impl ApplicationHandler<AppEvent> for App {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: AppEvent) {
         match event {
             AppEvent::RendererReady(mut renderer) => {
+                renderer.set_graphics(self.settings.graphics);
                 if let Some(bundle) = self.pending_bundle.take() {
                     let mut clock = loading_clock(self.started_at, true);
                     upload_bundle(&mut renderer, &bundle, &mut clock);
@@ -3553,9 +3580,8 @@ impl ApplicationHandler<AppEvent> for App {
                     // gains focus, which switching modes can itself cause.
                     #[cfg(not(target_arch = "wasm32"))]
                     if is_fullscreen_shortcut(code, &self.pressed_keys) {
-                        if let (false, false, Some(window)) = (repeat, _is_synthetic, &self.window)
-                        {
-                            toggle_fullscreen(window);
+                        if !repeat && !_is_synthetic {
+                            self.toggle_fullscreen();
                         }
                         return;
                     }
@@ -3815,6 +3841,7 @@ pub fn run_native() {
                 .ok();
         }
     }
+    choose_enhanced();
     if cpk_path.exists() && has_choice {
         stages.load_select();
     } else if cpk_path.exists() {
@@ -3830,6 +3857,13 @@ pub fn run_native() {
     event_loop.run_app(&mut app).expect("event loop error");
 }
 
+/// Takes over the saved choice, which whatever loads a battle asks for.
+fn choose_enhanced() {
+    if let Some(enhanced) = saved_settings::load().enhanced_graphics() {
+        graphics::init_enhanced(enhanced);
+    }
+}
+
 /// Launches the WebGPU battle viewport bound to the given HTML `<canvas>` id.
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen]
@@ -3842,6 +3876,7 @@ pub fn start(canvas_id: &str) -> Result<(), JsValue> {
         .map_err(|e| JsValue::from_str(&format!("failed to create event loop: {e}")))?;
     let proxy = event_loop.create_proxy();
     APP_PROXY.with(|slot| *slot.borrow_mut() = Some(proxy.clone()));
+    choose_enhanced();
     let app = App::new(proxy, canvas_id.to_owned());
 
     use winit::platform::web::EventLoopExtWebSys;

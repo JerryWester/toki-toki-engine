@@ -3,8 +3,8 @@
 //!
 //! What follows the game (`dbxv2_slop_decomp` and `DBXV2.exe`):
 //!
-//! - One 2048x2048 depth map (1024 << the shadow quality setting, default 1),
-//!   lit by the *stage's* light for fighters too (`Scene::MakeLightMatrix`).
+//! - One square depth map, 1024 << the shadow quality setting wide (default 1,
+//!   [`ShadowQuality`]), lit by the *stage's* light for fighters too (`Scene::MakeLightMatrix`).
 //! - Colour, distance, fade, bias and filter width come from the stage's
 //!   `.spm` ([`SpmShadow`]). `MapShadow` adds bias when the camera is within
 //!   three units of what it looks at.
@@ -17,12 +17,38 @@
 //! sizes differ a little from the game's. The second fit the game has
 //! (`CommonSceneShadow`, for stages with a scene box) is not covered.
 
+use std::sync::{Arc, Mutex, PoisonError};
+
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3, Vec4};
 use toki_formats::spm::SpmShadow;
 
-/// Width and height of the shadow map at the game's default quality.
-pub const SHADOW_MAP_SIZE: u32 = 2048;
+/// The game's "Shadow Quality". Better ones only have a larger map, which makes
+/// sharper edges.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ShadowQuality {
+    /// Nothing casts a shadow.
+    Off,
+    /// The default of the game.
+    #[default]
+    Low,
+    Medium,
+    High,
+}
+
+impl ShadowQuality {
+    pub const ALL: [Self; 4] = [Self::Off, Self::Low, Self::Medium, Self::High];
+
+    /// Width and height of the map (`1 x 1` when off, as in the game).
+    fn size(self) -> u32 {
+        match self {
+            Self::Off => 1,
+            Self::Low => 2048,
+            Self::Medium => 4096,
+            Self::High => 8192,
+        }
+    }
+}
 
 const SHADOW_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
@@ -47,8 +73,21 @@ impl ShadowFrame {
         projection: Mat4,
         eye: Vec3,
         target: Vec3,
+        map: &ShadowMap,
     ) -> Self {
-        let size = SHADOW_MAP_SIZE as f32;
+        Self::with_size(settings, light, view, projection, eye, target, map.size())
+    }
+
+    fn with_size(
+        settings: &SpmShadow,
+        light: Vec3,
+        view: Mat4,
+        projection: Mat4,
+        eye: Vec3,
+        target: Vec3,
+        size: u32,
+    ) -> Self {
+        let size = size as f32;
         let bias = settings.bias + (9.0 - eye.distance_squared(target)).max(0.0) * 0.0004;
         Self {
             view_proj: fit(light, view, projection, settings.far),
@@ -146,10 +185,10 @@ pub(crate) struct ShadowUniform {
 }
 
 /// The shadow map with what is needed to draw into it and read it. Clones
-/// share the same map.
+/// share the same map, also after [`Self::set_quality`].
 #[derive(Clone)]
 pub struct ShadowMap {
-    pub(crate) view: wgpu::TextureView,
+    map: Arc<Mutex<Map>>,
     pub(crate) sampler: wgpu::Sampler,
     uniform: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
@@ -157,14 +196,22 @@ pub struct ShadowMap {
     shader: wgpu::ShaderModule,
 }
 
-impl ShadowMap {
-    pub fn new(device: &wgpu::Device) -> Self {
+#[derive(Clone)]
+struct Map {
+    view: wgpu::TextureView,
+    size: u32,
+}
+
+impl Map {
+    fn new(device: &wgpu::Device, quality: ShadowQuality) -> Self {
+        // Not every graphics card, or browser, has the largest.
+        let size = (quality.size()).min(device.limits().max_texture_dimension_2d);
         let view = device
             .create_texture(&wgpu::TextureDescriptor {
                 label: Some("shadow-map"),
                 size: wgpu::Extent3d {
-                    width: SHADOW_MAP_SIZE,
-                    height: SHADOW_MAP_SIZE,
+                    width: size,
+                    height: size,
                     depth_or_array_layers: 1,
                 },
                 mip_level_count: 1,
@@ -177,6 +224,13 @@ impl ShadowMap {
                 texture_binding_view_dimension: None,
             })
             .create_view(&wgpu::TextureViewDescriptor::default());
+        Self { view, size }
+    }
+}
+
+impl ShadowMap {
+    pub fn new(device: &wgpu::Device, quality: ShadowQuality) -> Self {
+        let map = Map::new(device, quality);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("shadow-sampler"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -216,13 +270,37 @@ impl ShadowMap {
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/shadow.wgsl").into()),
         });
         Self {
-            view,
+            map: Arc::new(Mutex::new(map)),
             sampler,
             uniform,
             bind_group,
             layout,
             shader,
         }
+    }
+
+    /// Makes another map. What reads it is bound to the old one until
+    /// [`crate::game_shader::GameDraw::bind_shadow`].
+    pub(crate) fn set_quality(&self, device: &wgpu::Device, quality: ShadowQuality) {
+        *self.map.lock().unwrap_or_else(PoisonError::into_inner) = Map::new(device, quality);
+    }
+
+    fn current(&self) -> Map {
+        let map = self.map.lock().unwrap_or_else(PoisonError::into_inner);
+        map.clone()
+    }
+
+    pub(crate) fn view(&self) -> wgpu::TextureView {
+        self.current().view
+    }
+
+    /// Whether anything is to be drawn into it.
+    pub fn is_on(&self) -> bool {
+        self.size() > 1
+    }
+
+    fn size(&self) -> u32 {
+        self.current().size
     }
 
     /// A pipeline that draws casters into the map. `group1` is the caster's
@@ -293,7 +371,7 @@ impl ShadowMap {
             label: Some("shadow-pass"),
             color_attachments: &[],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: &self.view,
+                view: &self.view(),
                 depth_ops: Some(wgpu::Operations {
                     load: wgpu::LoadOp::Clear(1.0),
                     store: wgpu::StoreOp::Store,
@@ -328,7 +406,8 @@ mod tests {
 
     fn frame(light: Vec3, eye: Vec3, target: Vec3, up: Vec3) -> (Mat4, ShadowFrame) {
         let view = lh::view::look_at_mat4(eye, target, up);
-        let f = ShadowFrame::new(&SETTINGS, light, view, projection(), eye, target);
+        let size = ShadowQuality::Low.size();
+        let f = ShadowFrame::with_size(&SETTINGS, light, view, projection(), eye, target, size);
         (view, f)
     }
 

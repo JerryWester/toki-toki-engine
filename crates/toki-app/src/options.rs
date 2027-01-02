@@ -4,12 +4,16 @@
 //! The pages, rows and texts are those of the game's options in training. What the
 //! engine has nothing for is left out. The game has no rows for the stamina
 //! breaks, exact HUD values, physics and replays, and can't leave a function without a button.
+//! Its graphics settings are in two tabs.
 
 use toki_audio::battle::MenuSound;
 use toki_audio::mixer::Volumes;
 use toki_render::button_text::pad_picture;
+use toki_render::graphics::Graphics;
 use toki_render::menu::Hint;
 use toki_render::options::{Answer, Dialog, Kind, Options, Pushed, Row, Target, Value};
+use toki_render::post::GlareLevel;
+use toki_render::shadow::ShadowQuality;
 use toki_render::training_hud::TrainingDisplay;
 use toki_sim::input::pad;
 use toki_sim::{CameraOptions, CpuStatus, FlickAssist, HealthRule, Refill, TrainingSettings};
@@ -18,7 +22,10 @@ use winit::keyboard::KeyCode;
 use crate::address::{self, DEFAULT_NAME, DEFAULT_SERVER, Of, server_address};
 use crate::controls::{Bindings, ControlSettings, Function, Input, PAD_NAMES, flick_name};
 use crate::pause::Press;
-use crate::saved_settings::{EXACT_HUD, PHYSICS, PLAYER_NAME, RECORD_REPLAYS, SERVER, VIBRATION};
+use crate::saved_settings::{
+    DISPLAY_MODE, ENHANCED_GRAPHICS, EXACT_HUD, FXAA, GLARE_LEVEL, PARTICLES, PHYSICS, PLAYER_NAME,
+    RECORD_REPLAYS, SERVER, SHADOW_QUALITY, VIBRATION, VSYNC, glare_name, shadow_name,
+};
 
 /// Steps of a volume. The game has 5, and starts at the loudest.
 const VOLUME_STEPS: u8 = 10;
@@ -45,6 +52,11 @@ pub struct Settings {
     pub record_replays: bool,
     /// The gamepad shakes.
     pub vibration: bool,
+    /// The window covers the screen.
+    pub fullscreen: bool,
+    pub graphics: Graphics,
+    /// See [`toki_render::graphics::enhanced`].
+    pub enhanced_graphics: bool,
     pub bindings: Bindings,
     /// The address of the matchmaking server.
     pub server: String,
@@ -69,6 +81,9 @@ impl Settings {
             physics: true,
             record_replays: false,
             vibration: true,
+            fullscreen: false,
+            graphics: Graphics::default(),
+            enhanced_graphics: true,
             music: steps(volumes.music),
             effects: steps(volumes.effects),
             voices: steps(volumes.voices),
@@ -95,6 +110,7 @@ impl Settings {
     pub fn changes_since(&self, before: &Self) -> Vec<(String, String)> {
         let yes_no = |yes| if yes { "yes" } else { "no" }.to_owned();
         let percent = |steps| format!("{}%", u32::from(steps) * 100 / u32::from(VOLUME_STEPS));
+        let display = |full| if full { "borderless" } else { "windowed" }.to_owned();
         let all = |s: &Self| {
             [
                 ("camera_speed", s.camera.speed.to_string()),
@@ -108,6 +124,13 @@ impl Settings {
                 (PHYSICS, yes_no(s.physics)),
                 (RECORD_REPLAYS, yes_no(s.record_replays)),
                 (VIBRATION, yes_no(s.vibration)),
+                (DISPLAY_MODE, display(s.fullscreen)),
+                (VSYNC, yes_no(s.graphics.vsync)),
+                (FXAA, yes_no(s.graphics.fxaa)),
+                (SHADOW_QUALITY, shadow_name(s.graphics.shadows).to_owned()),
+                (GLARE_LEVEL, glare_name(s.graphics.glare).to_owned()),
+                (PARTICLES, yes_no(s.graphics.particles)),
+                (ENHANCED_GRAPHICS, yes_no(s.enhanced_graphics)),
                 (SERVER, s.server.clone()),
                 (PLAYER_NAME, s.player_name.clone()),
             ]
@@ -137,6 +160,9 @@ impl Default for Settings {
             exact_hud: false,
             record_replays: false,
             vibration: true,
+            fullscreen: false,
+            graphics: Graphics::default(),
+            enhanced_graphics: true,
             bindings: Bindings::default(),
             server: DEFAULT_SERVER.to_owned(),
             player_name: DEFAULT_NAME.to_owned(),
@@ -153,13 +179,14 @@ enum Page {
     Controls,
     Camera,
     Game,
+    Graphics,
     Online,
     /// On its own, not behind the first page.
     Training,
 }
 
 /// The pages in the order of the first one, with their labels and texts.
-const PAGES: [(Page, &str, &str); 4] = [
+const PAGES: [(Page, &str, &str); 5] = [
     (Page::Controls, "Control Settings", "Select Input Settings."),
     (
         Page::Camera,
@@ -167,6 +194,11 @@ const PAGES: [(Page, &str, &str); 4] = [
         "Select camera operation settings.",
     ),
     (Page::Game, "Game Settings", "Adjust in-game settings."),
+    (
+        Page::Graphics,
+        "Graphics Settings",
+        "Adjust how the game looks.",
+    ),
     // The game has no such page.
     (
         Page::Online,
@@ -186,7 +218,7 @@ impl Page {
         match self {
             Self::Pages => Kind::Pages,
             Self::Controls => Kind::Buttons,
-            Self::Camera | Self::Game | Self::Online => Kind::Values,
+            Self::Camera | Self::Game | Self::Graphics | Self::Online => Kind::Values,
             Self::Training => Kind::Training,
         }
     }
@@ -197,6 +229,7 @@ impl Page {
             Self::Controls => "Control Settings",
             Self::Camera => "Camera Settings",
             Self::Game => "Game Settings",
+            Self::Graphics => "Graphics Settings",
             Self::Online => "Online Settings",
             Self::Training => "Training Settings",
         }
@@ -206,7 +239,7 @@ impl Page {
         match self {
             Self::Pages => vec![Hint::Confirm, Hint::Return],
             Self::Controls => vec![Hint::Rebind, Hint::Clear, Hint::Return, Hint::Default],
-            Self::Camera | Self::Game => vec![Hint::Return, Hint::Default],
+            Self::Camera | Self::Game | Self::Graphics => vec![Hint::Return, Hint::Default],
             Self::Online => vec![Hint::Confirm, Hint::Return, Hint::Default],
             Self::Training => vec![Hint::Return],
         }
@@ -307,6 +340,53 @@ const GAME: [Line; 8] = [
         "Record Replays",
         "Save a replay file of each match, from the next one on. Training is not recorded.",
         Setting::Switch(|s| &mut s.record_replays, ["OFF", "ON"]),
+    ),
+];
+
+/// The names and the order of the game, as far as the engine has them.
+const GRAPHICS: [Line; 7] = [
+    line(
+        "Display Mode",
+        "Play in a window, or on the whole screen.",
+        Setting::Switch(|s| &mut s.fullscreen, ["Windowed", "Borderless Fullscreen"]),
+    ),
+    line(
+        "Vsync",
+        "Have each picture wait for the monitor, so that none is torn.",
+        Setting::Switch(|s| &mut s.graphics.vsync, ["OFF", "ON"]),
+    ),
+    line(
+        "FXAA",
+        "Smooth jagged edges. When off, the picture is a little sharper.",
+        Setting::Switch(|s| &mut s.graphics.fxaa, ["OFF", "ON"]),
+    ),
+    line(
+        "Shadow Quality",
+        "Set how sharp shadows are. Higher settings need a faster graphics card.",
+        Setting::Choice(
+            &["OFF", "LOW", "MEDIUM", "HIGH"],
+            |s| place(&ShadowQuality::ALL, s.graphics.shadows),
+            |s, i| s.graphics.shadows = ShadowQuality::ALL[i],
+        ),
+    ),
+    line(
+        "Glare Level",
+        "Set how far bright things glow. A faint glow stays even when off.",
+        Setting::Choice(
+            &["OFF", "LOW", "HIGH"],
+            |s| place(&GlareLevel::ALL, s.graphics.glare),
+            |s, i| s.graphics.glare = GlareLevel::ALL[i],
+        ),
+    ),
+    line(
+        "Massive Particles",
+        "Show snow, embers, confetti and the like on stages.",
+        Setting::Switch(|s| &mut s.graphics.particles, ["OFF", "ON"]),
+    ),
+    line(
+        "Enhanced Graphics",
+        "Better water and reflections, and more loose rocks. Applies from the next battle.",
+        Setting::Switch(|s| &mut s.enhanced_graphics, ["OFF", "ON"]),
     ),
 ];
 
@@ -635,6 +715,8 @@ impl OptionsMenu {
             Page::Camera => &CAMERA,
             // The browser build has no replays, so it goes without the last row.
             Page::Game => &GAME[..GAME.len() - usize::from(cfg!(target_arch = "wasm32"))],
+            // A browser decides about the window, and always waits for the monitor.
+            Page::Graphics => &GRAPHICS[if cfg!(target_arch = "wasm32") { 2 } else { 0 }..],
             Page::Online => &ONLINE,
             Page::Training => &TRAINING,
             _ => &[],
@@ -659,7 +741,7 @@ impl OptionsMenu {
                 let controls = controls.map(|c| row(c.label, value(c)));
                 [device].into_iter().chain(controls).collect()
             }
-            Page::Camera | Page::Game | Page::Online | Page::Training => {
+            Page::Camera | Page::Game | Page::Graphics | Page::Online | Page::Training => {
                 // The rows only know how to reach what they change.
                 let mut settings = settings.clone();
                 let mut line_row = |line: &Line| {
@@ -695,7 +777,7 @@ impl OptionsMenu {
                 Some(control) => control.description,
                 None => "Switch device type.",
             },
-            Page::Camera | Page::Game | Page::Online | Page::Training => {
+            Page::Camera | Page::Game | Page::Graphics | Page::Online | Page::Training => {
                 self.lines()[self.selected].description
             }
         }
@@ -1097,7 +1179,7 @@ impl OptionsMenu {
                 return Some(MenuSound::Open);
             }
             Page::Controls => return self.change(1, settings),
-            Page::Camera | Page::Game | Page::Online | Page::Training => {
+            Page::Camera | Page::Game | Page::Graphics | Page::Online | Page::Training => {
                 return match self.lines().get(self.selected)?.setting {
                     Setting::Switch(..) | Setting::Flick(_) | Setting::Choice(..) => {
                         self.change(1, settings)
@@ -1139,6 +1221,34 @@ mod tests {
         menu.press(Press::Confirm, &mut settings);
         assert_eq!(menu.page, page);
         (menu, settings)
+    }
+
+    #[test]
+    fn the_graphics_page_changes_and_resets() {
+        let (mut menu, mut settings) = open(Page::Graphics);
+        let value = |menu: &OptionsMenu, settings: &Settings| {
+            menu.view(settings).rows[menu.selected].value.clone()
+        };
+        let mut seen = Vec::new();
+        for _ in 0..GRAPHICS.len() {
+            menu.press(Press::Right, &mut settings);
+            seen.push(value(&menu, &settings));
+            menu.press(Press::Down, &mut settings);
+        }
+        let expected = [
+            "Borderless Fullscreen",
+            "OFF",
+            "OFF",
+            "MEDIUM",
+            "HIGH",
+            "OFF",
+            "OFF",
+        ];
+        assert_eq!(seen, expected.map(|name| Value::Choice(name.into())));
+        let changes = settings.changes_since(&Settings::default());
+        assert_eq!(changes.len(), GRAPHICS.len());
+        menu.press(Press::Default, &mut settings);
+        assert_eq!(settings, Settings::default());
     }
 
     #[test]

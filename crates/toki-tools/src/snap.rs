@@ -74,7 +74,7 @@ use toki_render::post::{self, PostPass, SCENE_FORMAT};
 use toki_render::reflection::{MirrorImage, ReflectionMap};
 use toki_render::scene_depth::SceneDepth;
 use toki_render::screen_reflection::ScreenReflection;
-use toki_render::shadow::{ShadowFrame, ShadowMap};
+use toki_render::shadow::{ShadowFrame, ShadowMap, ShadowQuality};
 use toki_render::skill_palette::{Page, SkillPalette, SkillPaletteArt, SkillRow, WHILE_OUT};
 use toki_render::sprite::SpritePass;
 use toki_render::sspl::{SsplPass, has_stage_lights};
@@ -258,7 +258,7 @@ fn main() -> Result<(), Error> {
     let (mut stage_code, mut shader_cache): (Option<String>, Option<String>) = (None, None);
     let mut color_correction = true;
     let mut glare = true;
-    let enhanced_water = toki_render::enhanced_water();
+    let enhanced_water = toki_render::graphics::enhanced();
     let mut shadows = true;
     let mut culling = true;
     let mut show_hud = false;
@@ -423,6 +423,7 @@ fn main() -> Result<(), Error> {
                 .map(|e| e.path.clone())
                 .ok_or(name)?;
             archive.add_file(&game.read(&path)?)?;
+            archive.enhanced = true;
         }
         for p in &paths {
             archive.add_file(&game.read(p)?)?;
@@ -469,6 +470,7 @@ fn main() -> Result<(), Error> {
     let view = glam::camera::lh::view::look_at_mat4(eye, look, Vec3::Y);
     let projection =
         glam::camera::lh::proj::directx::perspective(40f32.to_radians(), aspect, 0.1, 5000.0);
+    let shadow_map = ShadowMap::new(&device, ShadowQuality::default());
     let scene = SceneView {
         view,
         projection,
@@ -480,6 +482,7 @@ fn main() -> Result<(), Error> {
             projection,
             eye,
             look,
+            &shadow_map,
         ),
         lighting: &lighting,
         time,
@@ -514,7 +517,6 @@ fn main() -> Result<(), Error> {
         }],
     });
 
-    let shadow_map = ShadowMap::new(&device);
     let mirror_image = if enhanced_water {
         MirrorImage::game(size)
     } else {

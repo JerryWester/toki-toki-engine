@@ -40,13 +40,11 @@ impl Limits {
         most: 500,
     };
 
-    /// The enhanced ones; `TOKI_ENHANCED_ROCKS=0` brings back the others until there is a
-    /// setting for it.
-    pub fn chosen() -> Self {
-        if std::env::var("TOKI_ENHANCED_ROCKS").is_ok_and(|v| v == "0") {
-            Self::PLAIN
-        } else {
+    pub fn of(enhanced: bool) -> Self {
+        if enhanced {
             Self::ENHANCED
+        } else {
+            Self::PLAIN
         }
     }
 }
