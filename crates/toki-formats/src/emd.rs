@@ -33,6 +33,7 @@ pub struct EmdVertex {
     pub uv: [f32; 2],
     pub uv2: [f32; 2],
     pub tangent: [f32; 3],
+    /// Red, green, blue and alpha.
     pub color: [u8; 4],
     pub blend_indices: [u8; 4],
     pub blend_weights: [f32; 4],
@@ -222,7 +223,9 @@ fn read_vertex(d: &[u8], mut o: usize, flags: u32) -> Result<EmdVertex> {
     }
     if flags & COLOR != 0 {
         check(d, o, 4)?;
-        v.color = [d[o], d[o + 1], d[o + 2], d[o + 3]];
+        // Blue first in the file: format 87, `B8G8R8A8_UNORM`, in the vertex
+        // declarations at 0x180113df0 of `xgcore.dll`.
+        v.color = [d[o + 2], d[o + 1], d[o], d[o + 3]];
         o += 4;
     }
     if flags & BLEND_WEIGHT != 0 {
@@ -426,6 +429,6 @@ mod tests {
         assert_eq!(d.len(), vertex_stride(flags));
         let v = read_vertex(&d, 0, flags).unwrap();
         assert_eq!(v.tangent, [0.0, 0.0, 1.0]);
-        assert_eq!(v.color, [1, 2, 3, 4]);
+        assert_eq!(v.color, [3, 2, 1, 4]);
     }
 }
