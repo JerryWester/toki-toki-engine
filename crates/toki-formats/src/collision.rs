@@ -273,6 +273,8 @@ impl ColliderTree<'_> {
 pub struct LooseBody {
     /// The corners of its convex shape.
     pub points: Vec<Vec3>,
+    /// How far the shape reaches beyond them.
+    pub margin: f32,
     /// In kilograms.
     pub mass: f32,
     pub center_of_mass: Vec3,
@@ -309,7 +311,7 @@ impl LooseBody {
         if count == 0 || u32_at(d, shapes)? == 0 {
             return Ok(None);
         }
-        let points = read_part(d, offset_at(shapes + 4)?)?.vertices;
+        let shape = read_part(d, offset_at(shapes + 4)?)?;
 
         let material = offset_at(0x1C)? + u16_at(d, body)? as usize * MATERIAL_STRIDE;
         let [friction, _, restitution] = f32s_at::<3>(d, material + 0x08)?;
@@ -324,7 +326,8 @@ impl LooseBody {
         let turn = Vec3::from(f32s_at::<3>(d, body + 0x44)?);
         let w = (1.0 - turn.length_squared()).max(0.0).sqrt();
         Ok(Some(Self {
-            points,
+            points: shape.vertices,
+            margin: shape.margin,
             mass,
             center_of_mass,
             unit_inertia,
@@ -397,6 +400,7 @@ fn prism(ring: &[Vec3], centre: Vec3, top: f32, bottom: f32) -> ShapeMesh {
     ShapeMesh {
         vertices,
         triangles,
+        margin: 0.0,
     }
 }
 

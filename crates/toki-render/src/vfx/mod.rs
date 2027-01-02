@@ -989,6 +989,15 @@ impl VfxSystem {
         self.lights.retain(|l| !l.finished);
     }
 
+    /// Reads this shadow map from now on.
+    pub(crate) fn bind_shadow(&mut self, device: &wgpu::Device, map: &wgpu::TextureView) {
+        for draw in self.draw_cache.values_mut() {
+            if let Some(game) = &mut draw.game {
+                game.bind_shadow(device, map);
+            }
+        }
+    }
+
     /// Active VFX dynamic point lights evaluated on the last [`Self::update`].
     pub fn active_lights(&self) -> &[ActiveVfxLight] {
         &self.active_lights

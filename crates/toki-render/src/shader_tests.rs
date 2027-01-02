@@ -60,6 +60,20 @@ fn post_shader_matches_uniform() {
 }
 
 #[test]
+fn bg_edge_shader_matches_uniform() {
+    let m = parse("bg_edge.wgsl", include_str!("shaders/bg_edge.wgsl"));
+    assert_eq!(
+        struct_size(&m, "BgEdge") as usize,
+        std::mem::size_of::<crate::bg_edge::BgEdgeUniform>()
+    );
+}
+
+#[test]
+fn smaa_shader_validates() {
+    parse("smaa.wgsl", include_str!("shaders/smaa.wgsl"));
+}
+
+#[test]
 fn heat_haze_shader_validates() {
     parse("heat_haze.wgsl", include_str!("shaders/heat_haze.wgsl"));
 }

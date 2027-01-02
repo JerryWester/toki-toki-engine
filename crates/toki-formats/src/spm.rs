@@ -188,6 +188,60 @@ impl Default for SpmGlare {
     }
 }
 
+/// How the outlines of a stage are drawn: the rows of a table in
+/// `taskProcBgEdgeLine` (`render_pass_x64` 0x1805a0b88). No stage asks for the
+/// other four, which look for edges in another way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SpmEdgeKind {
+    /// 0: the picture takes on the color of the lines.
+    #[default]
+    Blend,
+    /// 1: the lines take what their color lacks to white from the picture.
+    Darken,
+    /// 6: as 0, always with the filter, and a blurred picture far away.
+    Haze,
+}
+
+/// The outlines of a stage, and the "HDR Filter" that goes with them
+/// (`GameRenderPassTargetState`).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct SpmEdgeLine {
+    pub enabled: bool,
+    pub kind: SpmEdgeKind,
+    /// How far around a pixel it looks for an edge, in pixels of a screen 1280
+    /// wide.
+    pub width: f32,
+    pub strength: f32,
+    pub color: [f32; 3],
+    pub filter: SpmHdrFilter,
+    /// Only for [`SpmEdgeKind::Haze`].
+    pub haze: SpmEdgeHaze,
+}
+
+/// What the "HDR Filter" does with a stage's colors, in this order.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct SpmHdrFilter {
+    pub enabled: bool,
+    /// These become 0 and 1.
+    pub black: f32,
+    pub white: f32,
+    /// 0 is grey, 1 leaves colours alone.
+    pub saturation: f32,
+    /// Share of an S-shaped curve; less than 0 flattens.
+    pub contrast: f32,
+    pub sharpen: f32,
+}
+
+/// Distances are in meters.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct SpmEdgeHaze {
+    pub blur: f32,
+    /// Where the blur starts, and where it has its full size.
+    pub range: [f32; 2],
+    /// Where the blurred picture starts to show, and where nothing else does.
+    pub fade: [f32; 2],
+}
+
 /// One entry of a `.spm` file.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SpmEntry {
@@ -208,6 +262,7 @@ pub struct SpmEntry {
     pub shadow: SpmShadow,
     pub color_correction: SpmColorCorrection,
     pub glare: SpmGlare,
+    pub edge_line: SpmEdgeLine,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -308,6 +363,49 @@ impl EntryReader<'_> {
         }
     }
 
+    /// `m_state_unk14` at `+0x1a`, `m_target_unk24` at `+0x1c8` and what follows
+    /// it, `m_target_unk40` at `+0x338`, and `m_target_unk64` at `+0x444`.
+    fn edge_line(&self) -> SpmEdgeLine {
+        let kind = match i32_at(self.data, 0x1C8) {
+            Ok(1) => SpmEdgeKind::Darken,
+            Ok(6) => SpmEdgeKind::Haze,
+            _ => SpmEdgeKind::Blend,
+        };
+        let [width, strength] = self.floats(0x1CC, [0.0; 2]);
+        let [black, white, saturation, contrast, sharpen] =
+            self.floats(0x33C, [0.0, 1.0, 1.0, 0.0, 0.0]);
+        // What is switched off has no effect.
+        let is_on = |offset| i32_at(self.data, offset).is_ok_and(|v| v != 0);
+        let [blur, near, far] = match is_on(0x444) {
+            true => self.floats(0x448, [0.0, 0.0, 1.0]),
+            false => [0.0, 0.0, 1.0],
+        };
+        let fade = match is_on(0x454) {
+            true => self.floats(0x458, [f32::MAX / 2.0, f32::MAX]),
+            false => [f32::MAX / 2.0, f32::MAX],
+        };
+        SpmEdgeLine {
+            enabled: self.flag(0x1A),
+            kind,
+            width,
+            strength,
+            color: self.floats(0x1D4, [0.0; 3]),
+            filter: SpmHdrFilter {
+                enabled: is_on(0x338),
+                black,
+                white,
+                saturation,
+                contrast,
+                sharpen,
+            },
+            haze: SpmEdgeHaze {
+                blur,
+                range: [near, far],
+                fade,
+            },
+        }
+    }
+
     fn hemisphere(&self, offset: usize) -> Hemisphere {
         Hemisphere {
             upper: self.floats(offset, [1.0; 4]),
@@ -369,6 +467,7 @@ impl Spm {
             shadow: r.shadow(),
             color_correction: r.color_correction(),
             glare: r.glare(),
+            edge_line: r.edge_line(),
         })
     }
 }
@@ -398,6 +497,41 @@ mod tests {
         let mut d = file(0x390, |e| put(e, 0xE0, &[0.25, 0.75]));
         d[..4].copy_from_slice(b"#SPE");
         assert_eq!(Spm::parse(&d).unwrap().entries[0].rim_back, 0.75);
+    }
+
+    #[test]
+    fn reads_outlines_and_filter() {
+        let edge_line = |fill: &dyn Fn(&mut [u8])| {
+            let d = file(0x460, |e| {
+                e[0x1A] = 1;
+                put(e, 0x1CC, &[1.03, 1.61, 0.4, 0.5, 0.6]);
+                e[0x338] = 1;
+                put(e, 0x33C, &[0.1, 0.9, 1.2, -0.2, 4.0]);
+                put(e, 0x448, &[5.0, 1500.0, 5000.0]);
+                fill(e);
+            });
+            Spm::parse(&d).unwrap().entries[0].edge_line
+        };
+        let line = edge_line(&|_| ());
+        assert!(line.enabled && line.filter.enabled);
+        assert_eq!((line.width, line.strength), (1.03, 1.61));
+        assert_eq!(line.color, [0.4, 0.5, 0.6]);
+        assert_eq!((line.filter.black, line.filter.sharpen), (0.1, 4.0));
+        // Its switch is off.
+        assert_eq!((line.kind, line.haze.blur), (SpmEdgeKind::Blend, 0.0));
+        let line = edge_line(&|e| {
+            e[0x1C8] = 6;
+            e[0x444] = 1;
+            e[0x454] = 1;
+            put(e, 0x458, &[100.0, 500.0]);
+        });
+        assert_eq!(line.kind, SpmEdgeKind::Haze);
+        assert_eq!((line.haze.blur, line.haze.range), (5.0, [1500.0, 5000.0]));
+        assert_eq!(line.haze.fade, [100.0, 500.0]);
+
+        // Stages without, and files that end before the filter.
+        let plain = Spm::parse(&file(0x300, |_| ())).unwrap().entries[0].edge_line;
+        assert!(!plain.enabled && !plain.filter.enabled);
     }
 
     #[test]

@@ -680,6 +680,9 @@ impl StageGpu {
             particles: stage
                 .particles
                 .as_ref()
+                // The game has drifting grass only with its enhanced graphics
+                // (`MassiveParticlesInterface::IsPresetDisableOption`).
+                .filter(|p| targets.water_noise.is_some() || p.def.preset != "GrassFlow")
                 .and_then(|p| StageParticles::new(device, queue, targets, p)),
             shared_cbuffers,
             reflected_cbuffers,
@@ -929,6 +932,16 @@ impl StageGpu {
         self.draw_sorted(pass, camera_bg, &self.draws, Layer::MainBlend, eye, true);
         self.draw_layer(pass, camera_bg, &self.draws, Layer::MainAdditive, true);
         self.draw_layer(pass, camera_bg, &self.draws, Layer::MainSubtract, true);
+    }
+
+    /// Reads this shadow map from now on.
+    pub(crate) fn bind_shadow(&mut self, device: &wgpu::Device, map: &wgpu::TextureView) {
+        let all = [&mut self.draws, &mut self.reflected, &mut self.rocks.draws];
+        for draw in all.into_iter().flatten() {
+            if let Some(game) = &mut draw.game {
+                game.bind_shadow(device, map);
+            }
+        }
     }
 
     /// Moves the stage's particles on to `tick` of the battle.

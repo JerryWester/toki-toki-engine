@@ -50,6 +50,8 @@ pub struct ShaderArchive {
     /// Lower-case shader name with extension → DXBC bytecode.
     shaders: BTreeMap<String, Vec<u8>>,
     tables: Vec<Sds>,
+    /// Whether [`ENHANCED_WATER_FILE`] is in here.
+    pub enhanced: bool,
 }
 
 impl ShaderArchive {

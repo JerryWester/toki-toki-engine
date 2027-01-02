@@ -19,6 +19,7 @@ use toki_formats::stage_list::DEFAULT_STAGE;
 use toki_net::{ListedRoom, Member, PartyState, RoomList, RoomSettings, Sought, Status};
 use toki_render::Renderer;
 use toki_render::display::Display;
+use toki_render::graphics;
 use toki_render::menu::{Hint, Page};
 use toki_render::select::SelectView;
 use toki_render::training_hud::TrainingDisplay;
@@ -41,6 +42,7 @@ use crate::preview::PreviewLoader;
 use crate::quest::{ChosenQuest, QuestFiles, QuestOptions};
 use crate::quick_match;
 use crate::rooms::{self, Conditions, RoomState};
+use crate::saved_settings::SavedSettings;
 use crate::select::{self, Fighter, Roster, SelectMenu};
 use crate::watching::Watching;
 use crate::{begin_match, set_up_battle, slow_motion_from, stage_loader, upload_bundle};
@@ -53,14 +55,15 @@ const SEARCHING: &str = "Searching for an opponent.";
 const SETTLED: u32 = 60;
 
 const USAGE: &str = "usage: toki-battle-snap <data.cpk> <out.png> --script SCRIPT --ticks N[,N...]
-    [--stage CODE] [--size WxH] [--training DISPLAYS] [--distance M] [--height M] [--eye X,Y,Z --look X,Y,Z] [--follow yes] [--physics no] [--menu PRESSES[,...]]
+    [--stage CODE] [--size WxH] [--training DISPLAYS] [--distance M] [--height M] [--eye X,Y,Z --look X,Y,Z] [--follow yes] [--physics no] [--graphics NAME=VALUE,...] [--menu PRESSES[,...]]
        toki-battle-snap <data.cpk> <out.wav> --script SCRIPT --ticks LAST [...]
 Several ticks save out_N.png each; the sound goes up to the last. --distance puts the target that far ahead,
 --training all, count, input or hidden plays in training mode with those displays.
 +frames behind it, as in all+frames, shows the frame data too.
 --height lifts the first fighter into the air above it. --eye and --look
 place the camera from the first fighter's feet: right, up and towards the target; without them the
-battle camera films. --follow yes has them go with the fighter. --physics no has hair and cloth hang still. --menu shows the pause menu after these presses: u, d, l and r for the directions,
+battle camera films. --follow yes has them go with the fighter. --physics no has hair and cloth hang still.
+--graphics sets options of the graphics page by the names in settings.cfg, as in shadow_quality=high,anti_aliasing=smaa. --menu shows the pause menu after these presses: u, d, l and r for the directions,
 a, b, x and y for the buttons, - for none. Several save out_menu_N.png each. With +N at the end, N frames
 after the last press, while the menu still moves.
        toki-battle-snap <data.cpk> <out.png> --select PRESSES[,...] [--size WxH]
@@ -126,6 +129,8 @@ struct Options {
     follow: bool,
     /// Hair and cloth swing.
     physics: bool,
+    /// The options of the graphics page.
+    graphics: SavedSettings,
     /// One picture for each of these.
     menus: Vec<(Vec<Press>, u32)>,
     modes: Vec<(Vec<Press>, u32)>,
@@ -706,6 +711,7 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Error> {
         view: None,
         follow: false,
         physics: true,
+        graphics: SavedSettings::default(),
         menus: Vec::new(),
         modes: Vec::new(),
         rooms: Vec::new(),
@@ -796,6 +802,14 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Error> {
                 o.selects = value.split(',').map(menu).collect::<Result<_, _>>()?;
             }
             "--physics" => o.physics = value != "no",
+            "--graphics" => {
+                o.graphics = SavedSettings::parse(&value.replace(',', "\n"));
+                let errors = (o.graphics).apply(&mut Default::default(), &mut Default::default());
+                if !errors.is_empty() {
+                    return Err(errors.join("; ").into());
+                }
+                graphics::init_enhanced(o.graphics.enhanced_graphics().unwrap_or(true));
+            }
             "--follow" => o.follow = value == "yes",
             "--eye" => eye = Some(vec3(&value)?),
             "--look" => look = Some(vec3(&value)?),
@@ -1104,6 +1118,8 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), Error> {
     let (width, height) = o.size;
     let mut renderer = pollster::block_on(Renderer::offscreen(width, height))?;
     upload_bundle(&mut renderer, &bundle, &mut || None);
+    // After the upload, as when they are changed during a battle.
+    renderer.set_graphics(o.graphics.graphics());
     renderer.set_physics(o.physics);
     renderer.set_training_display(o.training.unwrap_or_default(), o.frame_data);
     // Nobody hears it, but the voices move the mouths.

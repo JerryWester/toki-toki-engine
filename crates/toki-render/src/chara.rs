@@ -1322,6 +1322,20 @@ impl CharaGpu {
         self.tick = tick;
     }
 
+    /// Reads this shadow map from now on, in all its clothes and forms.
+    pub(crate) fn bind_shadow(&mut self, device: &wgpu::Device, map: &wgpu::TextureView) {
+        for draw in &mut self.draws {
+            if let Some(game) = &mut draw.game {
+                game.bind_shadow(device, map);
+            }
+        }
+        let clothes = self.wardrobe.iter_mut().map(|(_, chara)| chara);
+        let forms = self.others.iter_mut().map(|(_, chara)| chara);
+        for chara in clothes.chain(forms) {
+            chara.bind_shadow(device, map);
+        }
+    }
+
     /// The clips of the face that a voice moves the mouth with, each with its
     /// share (`toki_audio::lips::MouthMix`), until the next call.
     pub fn set_mouth(&mut self, mix: &[(i16, f32)]) {
