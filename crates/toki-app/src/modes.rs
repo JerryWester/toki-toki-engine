@@ -275,7 +275,7 @@ const CREATE_ROOM: [Line; 8] = [
 const ROOM_TEAMS: [Line; 9] = [
     line(
         "Preset",
-        "These are your teams now. Others can be chosen with left and right.",
+        "The room has these teams now. Press left or right to see other presets.",
         Action::Preset,
     ),
     line(
