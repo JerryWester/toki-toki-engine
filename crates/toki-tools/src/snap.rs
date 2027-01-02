@@ -875,7 +875,7 @@ fn main() -> Result<(), Error> {
                 sub_buffer_pass.merge(e, scene_color, scene_glare, true);
             }
         }),
-        ("post-processing", &|e| post.draw(e, &color_view)),
+        ("post-processing", &|e| post.draw(&device, e, &color_view)),
     ];
     let draw_part = |(_, record): &Part| {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());

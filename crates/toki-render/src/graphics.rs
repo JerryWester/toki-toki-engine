@@ -4,7 +4,7 @@
 
 use std::sync::atomic::{AtomicU8, Ordering};
 
-use crate::post::GlareLevel;
+use crate::post::{AntiAliasing, GlareLevel};
 use crate::shadow::ShadowQuality;
 
 /// What the renderer can change while it runs ([`crate::Renderer::set_graphics`]).
@@ -12,8 +12,7 @@ use crate::shadow::ShadowQuality;
 pub struct Graphics {
     /// Each picture waits for the monitor. Browsers always do.
     pub vsync: bool,
-    /// Smooths the edges.
-    pub fxaa: bool,
+    pub anti_aliasing: AntiAliasing,
     pub shadows: ShadowQuality,
     pub glare: GlareLevel,
     /// Snow, embers, confetti and the like, which the game calls "Massive Particles".
@@ -28,7 +27,7 @@ impl Default for Graphics {
     fn default() -> Self {
         Self {
             vsync: true,
-            fxaa: true,
+            anti_aliasing: AntiAliasing::Fxaa,
             shadows: ShadowQuality::Low,
             glare: GlareLevel::Low,
             particles: true,

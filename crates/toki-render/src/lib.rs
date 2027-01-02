@@ -52,6 +52,7 @@ mod secondary;
 pub mod select;
 pub mod shadow;
 pub mod skill_palette;
+mod smaa;
 pub mod split;
 pub mod sprite;
 pub mod sspl;
@@ -628,7 +629,12 @@ impl Renderer {
                 surface.configure(&self.device, &self.config);
             }
         }
-        (self.post).set_quality(&self.device, graphics.fxaa, graphics.glare);
+        self.post.set_quality(
+            &self.device,
+            &self.queue,
+            graphics.anti_aliasing,
+            graphics.glare,
+        );
         if graphics.shadows != before.shadows {
             self.shadow.set_quality(&self.device, graphics.shadows);
             let (device, map) = (&self.device, &self.shadow.view());
@@ -1913,11 +1919,11 @@ impl Renderer {
 
         let shapes: Vec<_> = self.vfx_observer.screen.shapes().collect();
         if shapes.is_empty() {
-            self.post.draw(&mut encoder, view);
+            self.post.draw(&self.device, &mut encoder, view);
         } else {
             let size = (self.config.width, self.config.height);
             let picture = self.distortion.picture(&self.device, size);
-            self.post.draw(&mut encoder, picture);
+            self.post.draw(&self.device, &mut encoder, picture);
             let gamma_view = target.create_view(&wgpu::TextureViewDescriptor {
                 format: Some(self.gamma_format),
                 ..Default::default()

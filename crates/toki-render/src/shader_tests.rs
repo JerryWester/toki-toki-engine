@@ -69,6 +69,11 @@ fn bg_edge_shader_matches_uniform() {
 }
 
 #[test]
+fn smaa_shader_validates() {
+    parse("smaa.wgsl", include_str!("shaders/smaa.wgsl"));
+}
+
+#[test]
 fn heat_haze_shader_validates() {
     parse("heat_haze.wgsl", include_str!("shaders/heat_haze.wgsl"));
 }

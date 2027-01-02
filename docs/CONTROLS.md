@@ -83,7 +83,7 @@ All hints at the bottom right can be clicked.
   match to [a file](REPLAYS.md). For the controls, see
   [Changing the controls](#changing-the-controls).
   **Graphics Settings** has Display Mode (`F11` changes it too) and Vsync, both
-  not in the browser, FXAA, HDR Filter, Shadow Quality, Glare Level, Massive Particles (snow,
+  not in the browser, Anti-Aliasing (OFF, FXAA or SMAA), HDR Filter, Shadow Quality, Glare Level, Massive Particles (snow,
   embers, confetti) and Enhanced Graphics (better water and reflections, more
   loose rocks; counts from the next battle on). They are saved as well.
 - **Close Game** is only in the desktop build.
@@ -196,7 +196,8 @@ record_replays = no    # yes | no
 vibration = yes        # yes | no
 display_mode = windowed # windowed | borderless
 vsync = yes            # yes | no
-fxaa = yes             # yes | no
+anti_aliasing = fxaa   # off | fxaa | smaa
+hdr_filter = yes       # yes | no
 shadow_quality = low   # off | low | medium | high
 glare_level = low      # off | low | high
 massive_particles = yes # yes | no

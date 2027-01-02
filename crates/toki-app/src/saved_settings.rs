@@ -7,7 +7,7 @@
 
 use toki_audio::mixer::Volumes;
 use toki_render::graphics::Graphics;
-use toki_render::post::GlareLevel;
+use toki_render::post::{AntiAliasing, GlareLevel};
 use toki_render::shadow::ShadowQuality;
 
 use crate::controls::ControlSettings;
@@ -29,7 +29,10 @@ pub const VIBRATION: &str = "vibration";
 /// `windowed` or `borderless`.
 pub const DISPLAY_MODE: &str = "display_mode";
 pub const VSYNC: &str = "vsync";
-pub const FXAA: &str = "fxaa";
+/// See [`anti_aliasing_name`].
+pub const ANTI_ALIASING: &str = "anti_aliasing";
+/// `yes` or `no`, from when there was nothing else. Only read.
+const OLD_FXAA: &str = "fxaa";
 pub const HDR_FILTER: &str = "hdr_filter";
 /// See [`shadow_name`].
 pub const SHADOW_QUALITY: &str = "shadow_quality";
@@ -38,6 +41,14 @@ pub const GLARE_LEVEL: &str = "glare_level";
 /// Whether stages have snow, embers and the like.
 pub const PARTICLES: &str = "massive_particles";
 pub const ENHANCED_GRAPHICS: &str = "enhanced_graphics";
+
+pub fn anti_aliasing_name(kind: AntiAliasing) -> &'static str {
+    match kind {
+        AntiAliasing::Off => "off",
+        AntiAliasing::Fxaa => "fxaa",
+        AntiAliasing::Smaa => "smaa",
+    }
+}
 
 pub fn shadow_name(quality: ShadowQuality) -> &'static str {
     match quality {
@@ -131,11 +142,15 @@ impl SavedSettings {
 
     /// The default stands for what is missing or wrong.
     pub fn graphics(&self) -> Graphics {
+        let was_off = self.has(OLD_FXAA, "no");
         let shadows = ShadowQuality::ALL.into_iter();
         let glares = GlareLevel::ALL.into_iter();
         Graphics {
             vsync: !self.has(VSYNC, "no"),
-            fxaa: !self.has(FXAA, "no"),
+            anti_aliasing: (AntiAliasing::ALL.into_iter())
+                .find(|kind| self.has(ANTI_ALIASING, anti_aliasing_name(*kind)))
+                .or(was_off.then_some(AntiAliasing::Off))
+                .unwrap_or_default(),
             shadows: (shadows.rev())
                 .find(|q| self.has(SHADOW_QUALITY, shadow_name(*q)))
                 .unwrap_or_default(),
@@ -182,13 +197,18 @@ impl SavedSettings {
                 "voice_volume" => &mut volumes.voices,
                 // Neither a control nor a volume.
                 SERVER | PLAYER_NAME => continue,
-                EXACT_HUD | PHYSICS | RECORD_REPLAYS | VIBRATION | VSYNC | FXAA | PARTICLES
+                EXACT_HUD | PHYSICS | RECORD_REPLAYS | VIBRATION | VSYNC | OLD_FXAA | PARTICLES
                 | HDR_FILTER | ENHANCED_GRAPHICS => {
                     errors.extend(self.check(name, value, &["yes", "no"]));
                     continue;
                 }
                 DISPLAY_MODE => {
                     errors.extend(self.check(name, value, &["windowed", "borderless"]));
+                    continue;
+                }
+                ANTI_ALIASING => {
+                    let names = AntiAliasing::ALL.map(anti_aliasing_name);
+                    errors.extend(self.check(name, value, &names));
                     continue;
                 }
                 SHADOW_QUALITY => {
@@ -372,7 +392,7 @@ mod tests {
             fullscreen: true,
             graphics: Graphics {
                 vsync: false,
-                fxaa: false,
+                anti_aliasing: AntiAliasing::Smaa,
                 shadows: ShadowQuality::High,
                 glare: GlareLevel::Off,
                 particles: false,
@@ -397,6 +417,21 @@ mod tests {
         let (back, errors) = read(&saved.to_text());
         let left = back.changes_since(&Settings::default());
         assert_eq!((left, errors), (vec![], vec![]));
+    }
+
+    #[test]
+    fn the_old_fxaa_switch_still_counts() {
+        let kind = |text| {
+            let (settings, errors) = read(text);
+            assert_eq!(errors, [] as [String; 0]);
+            settings.graphics.anti_aliasing
+        };
+        assert_eq!(kind("fxaa = no\n"), AntiAliasing::Off);
+        assert_eq!(kind("fxaa = yes\n"), AntiAliasing::Fxaa);
+        assert_eq!(
+            kind("fxaa = no\nanti_aliasing = smaa\n"),
+            AntiAliasing::Smaa
+        );
     }
 
     #[test]

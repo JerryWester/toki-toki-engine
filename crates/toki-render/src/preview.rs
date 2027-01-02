@@ -323,7 +323,11 @@ impl Preview {
         let Some((_, picture)) = &self.picture else {
             return;
         };
-        (tools.post).draw(encoder, &picture.create_view(&Default::default()));
+        (tools.post).draw(
+            tools.device,
+            encoder,
+            &picture.create_view(&Default::default()),
+        );
         // The menu is mixed without sRGB decoding.
         let raw = raw_view(picture);
         overlay(

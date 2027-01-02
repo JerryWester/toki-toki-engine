@@ -36,7 +36,7 @@
 //! factors stay sharp, which is a guess.
 //!
 //! Before step 4 the scene goes through **FXAA**, unless the player turned it
-//! off: the game's option of that name turns on YEBIS's own (`SetAntialiasEnable`, 0x1800aa530,
+//! off or chose [`crate::smaa`] in its place: the game's option of that name turns on YEBIS's own (`SetAntialiasEnable`, 0x1800aa530,
 //! shader `ps_Fxaa2`). That it runs before the bloom is added, and that the
 //! bright pass reads the scene from before it, are guesses.
 //!
@@ -50,6 +50,7 @@ use toki_formats::spm::{SpmColorCorrection, SpmGlare};
 use wgpu::util::DeviceExt;
 
 use crate::screen_effect::Exposure;
+use crate::smaa::Smaa;
 
 /// Format of the scene picture and the picture of glow factors. Both hold
 /// gamma-space colour, so they must not be sRGB formats.
@@ -94,6 +95,21 @@ impl GlareLevel {
             Self::High => (1440, 8),
         }
     }
+}
+
+/// What smooths jagged edges.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AntiAliasing {
+    Off,
+    /// What the game has, and its default.
+    #[default]
+    Fxaa,
+    /// Ours: sharper, and smoother along slanted lines ([`crate::smaa`]).
+    Smaa,
+}
+
+impl AntiAliasing {
+    pub const ALL: [Self; 3] = [Self::Off, Self::Fxaa, Self::Smaa];
 }
 
 /// What YEBIS multiplies the sum of the blur levels with, besides the intensity.
@@ -288,7 +304,7 @@ struct Targets {
     glare_view: wgpu::TextureView,
     /// The scene while a move blurs it.
     blurred_view: wgpu::TextureView,
-    /// The scene after FXAA.
+    /// The scene with smooth edges.
     smooth_view: wgpu::TextureView,
     bright_view: wgpu::TextureView,
     sum_view: wgpu::TextureView,
@@ -297,7 +313,7 @@ struct Targets {
     /// The same with the blurred scene.
     blurred_bg: wgpu::BindGroup,
     levels: Vec<BloomLevel>,
-    /// The bloom with the scene after FXAA.
+    /// The bloom with the scene with smooth edges.
     smooth_post_bg: wgpu::BindGroup,
     /// The same with the scene, and with the blurred one.
     scene_post_bg: wgpu::BindGroup,
@@ -330,7 +346,9 @@ pub struct PostPass {
     glare_threshold: f32,
     glare_enabled: bool,
     output_is_srgb: bool,
-    has_fxaa: bool,
+    anti_aliasing: AntiAliasing,
+    /// Made when it is first chosen.
+    smaa: Option<Smaa>,
     glare_level: GlareLevel,
     size: (u32, u32),
     targets: Targets,
@@ -502,7 +520,8 @@ impl PostPass {
             glare_threshold: glare.threshold,
             glare_enabled: true,
             output_is_srgb: output_format.has_srgb_suffix(),
-            has_fxaa: true,
+            anti_aliasing: AntiAliasing::default(),
+            smaa: None,
             glare_level,
             size: (width, height),
             targets,
@@ -512,11 +531,23 @@ impl PostPass {
     pub fn resize(&mut self, device: &wgpu::Device, width: u32, height: u32) {
         self.size = (width, height);
         self.targets = build_targets(device, &self.layouts, self.glare_level, width, height);
+        if let Some(smaa) = &mut self.smaa {
+            smaa.resize(device, self.size);
+        }
     }
 
-    /// Whether the edges are smoothed, and how good the bloom is.
-    pub fn set_quality(&mut self, device: &wgpu::Device, fxaa: bool, glare: GlareLevel) {
-        self.has_fxaa = fxaa;
+    /// How the edges are smoothed, and how good the bloom is.
+    pub fn set_quality(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        anti_aliasing: AntiAliasing,
+        glare: GlareLevel,
+    ) {
+        self.anti_aliasing = anti_aliasing;
+        if anti_aliasing == AntiAliasing::Smaa && self.smaa.is_none() {
+            self.smaa = Some(Smaa::new(device, queue, self.size));
+        }
         if self.glare_level != glare {
             self.glare_level = glare;
             self.resize(device, self.size.0, self.size.1);
@@ -589,30 +620,40 @@ impl PostPass {
 
     /// Blurs the scene if a move does so, makes the bloom, if there is any, smooths the edges
     /// and draws the finished frame over the whole of `output`.
-    pub fn draw(&self, encoder: &mut wgpu::CommandEncoder, output: &wgpu::TextureView) {
+    pub fn draw(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        output: &wgpu::TextureView,
+    ) {
         let t = &self.targets;
-        let (scene_bg, sharp_bg) = if self.blur.is_some() {
+        let (scene, scene_bg, sharp_bg) = if self.blur.is_some() {
             draw_screen(
                 &mut begin_pass(encoder, "post-radial-blur", &t.blurred_view),
                 &self.radial_blur_pipeline,
                 &t.scene_bg,
             );
-            (&t.blurred_bg, &t.blurred_post_bg)
+            (&t.blurred_view, &t.blurred_bg, &t.blurred_post_bg)
         } else {
-            (&t.scene_bg, &t.scene_post_bg)
+            (&t.scene_view, &t.scene_bg, &t.scene_post_bg)
         };
         if self.glare_enabled {
             self.draw_bloom(encoder, scene_bg);
         }
-        let post_bg = if self.has_fxaa {
-            draw_screen(
-                &mut begin_pass(encoder, "post-fxaa", &t.smooth_view),
-                &self.fxaa_pipeline,
-                scene_bg,
-            );
-            &t.smooth_post_bg
-        } else {
-            sharp_bg
+        let post_bg = match (self.anti_aliasing, &self.smaa) {
+            (AntiAliasing::Off, _) => sharp_bg,
+            (AntiAliasing::Smaa, Some(smaa)) => {
+                smaa.draw(device, encoder, scene, &t.smooth_view);
+                &t.smooth_post_bg
+            }
+            _ => {
+                draw_screen(
+                    &mut begin_pass(encoder, "post-fxaa", &t.smooth_view),
+                    &self.fxaa_pipeline,
+                    scene_bg,
+                );
+                &t.smooth_post_bg
+            }
         };
         let mut pass = begin_pass(encoder, "post-pass", output);
         draw_screen(&mut pass, &self.post_pipeline, post_bg);
@@ -658,7 +699,7 @@ impl PostPass {
 }
 
 /// Starts drawing over a cleared `target`.
-fn begin_pass<'e>(
+pub(crate) fn begin_pass<'e>(
     encoder: &'e mut wgpu::CommandEncoder,
     label: &str,
     target: &wgpu::TextureView,
@@ -682,7 +723,7 @@ fn begin_pass<'e>(
 }
 
 /// One triangle over the whole target.
-fn draw_screen(
+pub(crate) fn draw_screen(
     pass: &mut wgpu::RenderPass,
     pipeline: &wgpu::RenderPipeline,
     bind_group: &wgpu::BindGroup,
