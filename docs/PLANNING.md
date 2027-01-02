@@ -153,7 +153,7 @@ Small and independent of each other. Details in `PLACEHOLDERS.md` 1.1, 1.2 and 4
 - Next: Jerry compares it with the game, because all recordings in `orig/` are
   silent. Then the reverb of the music, if the difference can be heard, and a
   menu for the volumes (3G).
-- Voices need `data0.cpk` beside `data.cpk`. The browser version has none.
+- Voices need `data0.cpk` beside `data.cpk`. In the browser it is picked with the others.
 - `toki-cpk sounds` checks every sound file, `toki-cpk sounds BANK` lists a bank,
   and `toki-cpk bac` shows when a move plays which cue.
 
@@ -220,7 +220,7 @@ Jerry wants these eventually. Don't start them unasked.
   options and close.
 - Training and the offline battle go on to the game's character and stage select
   (`select.rs` in both crates). What is left out is in `PLACEHOLDERS.md`,
-  section 6. The browser version has no `data1.cpk`, so it has none.
+  section 6.
 - The pause menu (`toki-app/src/pause.rs`, drawn by `toki-render/src/menu.rs`)
   has resume, restart, the training settings, options, the ways back
   to the character select and to the mode select, and close.
@@ -252,8 +252,8 @@ Jerry wants these eventually. Don't start them unasked.
   `toki-render/src/movie.rs` plays them; the scripts are not run, so each screen
   repeats in Rust what its script does. The select screens work that way. The
   pause menu and the options are older and draw the pictures of the movies
-  themselves (`CMN_MENU_BATTLE_en.iggytex`). The browser version has no
-  `data1.cpk`, so it needs plain boxes.
+  themselves (`CMN_MENU_BATTLE_en.iggytex`). The browser version
+  has stand-ins for them until the files are open (`menu_placeholder.rs`).
 - **Done when** a battle can be set up and started without environment variables.
 
 ### 3H. CaC builder: done, with leftovers

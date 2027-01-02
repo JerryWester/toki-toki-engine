@@ -9,7 +9,7 @@ use fontdue::{Font, FontSettings};
 use toki_formats::dds::RgbaImage;
 
 use crate::hud_font;
-use crate::menu::{BORDER_COLOR, ITEM, PANEL, PLATE_SIZE, SELECTED, WINDOW_SIZE};
+use crate::menu::{BORDER_COLOR, ITEM, PANEL, PLATE_SIZE, WINDOW_SIZE};
 
 type Color = [f32; 4];
 type Point = [f32; 2];
@@ -224,13 +224,29 @@ fn selected_plate() -> RgbaImage {
     painting.done()
 }
 
-/// The plate of a mode or a page of the options.
-fn page_plate(colors: [Color; 2], edge: Color) -> RgbaImage {
+/// The plate of a mode or a page of the options, with a point at the left and
+/// a round end at the right. The colours go from the left to the right.
+fn page_plate(colors: [Color; 3], edge: Color) -> RgbaImage {
     let mut painting = Painting::new([412.0, PLATE_SIZE], 2.0);
-    let shape = cut([17.0, 9.0, 398.0, 49.5], 10.0);
+    let [left, top, right, bottom] = [17.0, 9.0, 398.0, 49.5];
+    let round = rounded([left, top, right, bottom], [0.0, 18.0, 18.0, 0.0]);
+    let middle = (top + bottom) / 2.0;
+    let shape = move |[x, y]: Point| {
+        let point = (left - x + (y - middle).abs() * 0.8) / 0.8_f32.hypot(1.0);
+        round([x, y]).max(point)
+    };
     painting.glow(shape, 5.0, faded(edge, 0.35));
-    painting.fill(shape, colors);
-    painting.outline(shape, 1.5, edge);
+    let scale = painting.scale;
+    painting.paint(|[x, y]| {
+        let inside = (0.5 - shape([x, y]) * scale).clamp(0.0, 1.0);
+        let share = 2.0 * (x - left) / (right - left);
+        let color = match share < 1.0 {
+            true => mixed(colors[0], colors[1], share),
+            false => mixed(colors[1], colors[2], share - 1.0),
+        };
+        faded(color, inside)
+    });
+    painting.outline(shape, 2.0, edge);
     painting.done()
 }
 
@@ -585,8 +601,22 @@ pub(crate) fn textures() -> Vec<RgbaImage> {
         tab_buttons(),
         scroll(),
         field(),
-        page_plate(PANEL.map(|color| faded(color, 0.9)), BORDER_COLOR),
-        page_plate(SELECTED, [1.0, 0.97, 0.85, 1.0]),
+        page_plate(
+            [
+                [0.32, 0.3, 0.04, 0.92],
+                [0.07, 0.05, 0.03, 0.85],
+                [0.3, 0.2, 0.12, 0.92],
+            ],
+            [0.93, 0.85, 0.62, 1.0],
+        ),
+        page_plate(
+            [
+                [1.0, 0.97, 0.75, 1.0],
+                [0.96, 0.88, 0.3, 1.0],
+                [1.0, 0.96, 0.7, 1.0],
+            ],
+            [1.0, 0.99, 0.9, 1.0],
+        ),
         pill([64.0, 32.0], [DARK; 2], dark_edge),
         header(),
         pill([64.0, 32.0], [faded(DARK, 0.6); 2], dark_edge),
