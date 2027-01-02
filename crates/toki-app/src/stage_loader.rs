@@ -248,7 +248,7 @@ fn shader_archive<'a>(
     let mut archive = ShaderArchive::new();
     for (path, bytes) in files {
         match bytes.map(|b| archive.add_file(b.as_ref()).map_err(|e| e.to_string())) {
-            Ok(Ok(())) => {}
+            Ok(Ok(())) => archive.enhanced |= is_enhanced(path),
             Ok(Err(e)) | Err(e) => log::warn!("{path}: {e}"),
         }
     }
@@ -1236,12 +1236,17 @@ pub fn list_stages_in_cpk(cpk_path: &std::path::Path) -> Result<Vec<StageChoice>
     Ok(available_stages(&cpk.toc))
 }
 
+/// Whether the shaders of the enhanced water are in this file.
+fn is_enhanced(path: &str) -> bool {
+    path.to_ascii_lowercase().ends_with(ENHANCED_WATER_FILE)
+}
+
 /// The shader archives to read, in load order. The first file with a shader
 /// wins, so the enhanced water goes before the plain archives.
 fn shader_paths(toc: &CpkToc) -> Vec<&str> {
     let all = || toc.entries.iter().map(|e| e.path.as_str());
-    let enhanced = toki_render::enhanced_water()
-        .then(|| all().find(|p| p.to_ascii_lowercase().ends_with(ENHANCED_WATER_FILE)))
+    let enhanced = toki_render::graphics::enhanced()
+        .then(|| all().find(|p| is_enhanced(p)))
         .flatten();
     enhanced.into_iter().chain(archive_paths(all())).collect()
 }
@@ -1249,29 +1254,32 @@ fn shader_paths(toc: &CpkToc) -> Vec<&str> {
 /// The game's shaders, unless they are switched off.
 #[cfg(not(target_arch = "wasm32"))]
 fn game_shaders(cpk: &Archive) -> Option<Arc<ShaderArchive>> {
-    /// Those that were read last, and where they came from.
-    static LAST: Mutex<Option<(Arc<CpkToc>, Arc<ShaderArchive>)>> = Mutex::new(None);
+    /// Those that were read last, from which files of which archive.
+    type Last = (Arc<CpkToc>, Vec<String>, Arc<ShaderArchive>);
+    static LAST: Mutex<Option<Last>> = Mutex::new(None);
 
     if !game_shaders_enabled() {
         return None;
     }
     let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some((toc, shaders)) = &*last
-        && Arc::ptr_eq(toc, &cpk.toc)
-    {
-        return Some(shaders.clone());
-    }
+    // The enhanced graphics have one more.
     let paths: Vec<String> = shader_paths(&cpk.toc)
         .into_iter()
         .map(str::to_owned)
         .collect();
-    let files = cpk.read_all(paths);
+    if let Some((toc, files, shaders)) = &*last
+        && Arc::ptr_eq(toc, &cpk.toc)
+        && *files == paths
+    {
+        return Some(shaders.clone());
+    }
+    let files = cpk.read_all(paths.clone());
     let files = files.iter().map(|(path, file)| {
         let file = file.as_ref().map(|f| &f[..]);
         (path.as_str(), file.map_err(|e| e.to_string()))
     });
     let shaders = Arc::new(shader_archive(files)?);
-    *last = Some((cpk.toc.clone(), shaders.clone()));
+    *last = Some((cpk.toc.clone(), paths, shaders.clone()));
     Some(shaders)
 }
 

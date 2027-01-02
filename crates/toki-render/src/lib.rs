@@ -18,6 +18,7 @@ pub mod dual_hud;
 pub mod frame_data;
 pub mod game_shader;
 pub mod gauge;
+pub mod graphics;
 pub mod grip_pictures;
 pub mod heat_haze;
 pub mod hud;
@@ -90,6 +91,7 @@ use crate::distortion::DistortionPass;
 use crate::dual_hud::{DualHud, DualHudArt};
 use crate::game_shader::GameShaderCache;
 use crate::gauge::{GaugeArt, Gauges};
+use crate::graphics::Graphics;
 use crate::heat_haze::HeatHazePass;
 use crate::hud::HudPass;
 use crate::hud_edge::HudEdgePass;
@@ -108,7 +110,7 @@ use crate::scouter::{ScouterArt, ScouterHud};
 use crate::screen_effect::ScreenFillPass;
 use crate::screen_reflection::ScreenReflection;
 use crate::select::{SelectArt, SelectPass, SelectView};
-use crate::shadow::{ShadowFrame, ShadowMap};
+use crate::shadow::{ShadowFrame, ShadowMap, ShadowQuality};
 use crate::skill_palette::{SkillPalette, SkillPaletteArt};
 use crate::split::{SplitLineArt, SplitPass};
 use crate::sprite::SpritePass;
@@ -122,14 +124,6 @@ use crate::vfx::{VfxPackageAsset, VfxSystem};
 use crate::water_noise::WaterNoise;
 
 pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth24PlusStencil8;
-
-/// Whether water is drawn as with the game's "Enhanced Graphics" on: ripples
-/// from a moving height map ([`water_noise`]) and a longer search for what the
-/// ground mirrors. On by default, as in the game; `TOKI_ENHANCED_WATER=0`
-/// brings back the simpler version, until a graphics menu offers the choice.
-pub fn enhanced_water() -> bool {
-    std::env::var("TOKI_ENHANCED_WATER").map_or(true, |v| v != "0")
-}
 
 /// Main WebGPU renderer owning the swapchain surface, device, loading screen,
 /// stage geometry, and skinned character pipelines.
@@ -147,8 +141,9 @@ pub struct Renderer {
     scene_depth: SceneDepth,
     sspl: SsplPass,
     screen_reflection: ScreenReflection,
-    /// Only with the game's enhanced water.
+    /// Only with the enhanced graphics.
     water_noise: Option<WaterNoise>,
+    graphics: Graphics,
     camera_buffer: wgpu::Buffer,
     camera_bgl: wgpu::BindGroupLayout,
     camera_bind_group: wgpu::BindGroup,
@@ -238,6 +233,26 @@ fn projection_of(camera: &BattleCamera, aspect: f32) -> Mat4 {
         aspect.max(0.1),
         camera.near,
         camera.far,
+    )
+}
+
+/// What draws the things that the ground and the water mirror, and the ripples
+/// of the enhanced water.
+fn create_reflections(
+    device: &wgpu::Device,
+    camera_bgl: &wgpu::BindGroupLayout,
+    size: (u32, u32),
+    enhanced: bool,
+) -> (ReflectionMap, ScreenReflection, Option<WaterNoise>) {
+    let image = if enhanced {
+        MirrorImage::game(size)
+    } else {
+        MirrorImage::default()
+    };
+    (
+        ReflectionMap::new(device, camera_bgl, SCENE_FORMAT, DEPTH_FORMAT, image),
+        ScreenReflection::new(device, enhanced),
+        enhanced.then(|| WaterNoise::new(device)),
     )
 }
 
@@ -386,10 +401,14 @@ impl Renderer {
             ..self.config.clone()
         };
         let (device, queue) = (self.device.clone(), self.queue.clone());
-        Self {
+        let mut other = Self {
             is_bare: true,
             ..Self::with_device(None, device, queue, config, self.gamma_format)
-        }
+        };
+        // Its game shaders are borrowed from this one.
+        other.set_enhanced(self.water_noise.is_some());
+        other.set_graphics(self.graphics);
+        other
     }
 
     fn with_device(
@@ -442,21 +461,9 @@ impl Renderer {
         let menu_pass = MenuPass::new(&device, &queue, gamma_format, None);
         let white = SpritePass::new(&device, &queue, gamma_format, &[]);
         let hud_edge = HudEdgePass::new(&device, gamma_format);
-        let shadow = ShadowMap::new(&device);
-        let mirror_image = if enhanced_water() {
-            MirrorImage::game((width, height))
-        } else {
-            MirrorImage::default()
-        };
-        let reflection = ReflectionMap::new(
-            &device,
-            &camera_bgl,
-            SCENE_FORMAT,
-            DEPTH_FORMAT,
-            mirror_image,
-        );
-        let screen_reflection = ScreenReflection::new(&device, enhanced_water());
-        let water_noise = enhanced_water().then(|| WaterNoise::new(&device));
+        let shadow = ShadowMap::new(&device, ShadowQuality::default());
+        let (reflection, screen_reflection, water_noise) =
+            create_reflections(&device, &camera_bgl, (width, height), graphics::enhanced());
         let scene_depth = SceneDepth::new(&device);
         let sspl = SsplPass::new(&device, SCENE_FORMAT, DEPTH_FORMAT, &scene_depth);
         let scene_targets = SceneTargets {
@@ -491,6 +498,7 @@ impl Renderer {
             sspl,
             screen_reflection,
             water_noise,
+            graphics: Graphics::default(),
             camera_buffer,
             camera_bgl,
             camera_bind_group,
@@ -562,7 +570,7 @@ impl Renderer {
         self.environment_toon = stage.lighting.environment_toon.clone();
         (self.vfx).set_environment_toon(&self.device, &self.queue, self.environment_toon.as_ref());
         self.dyn_toon_light = stage.lighting.dyn_toon_light.clone();
-        self.rocks = rocks::Rocks::new(stage, rocks::Limits::chosen());
+        self.rocks = rocks::Rocks::new(stage, rocks::Limits::of(self.water_noise.is_some()));
         self.stage = Some(StageGpu::new(
             &self.device,
             &self.queue,
@@ -590,6 +598,7 @@ impl Renderer {
         archive: Arc<toki_formats::shader_archive::ShaderArchive>,
         saved: WgslCache,
     ) {
+        self.set_enhanced(archive.enhanced);
         if (self.game_shaders.as_ref()).is_some_and(|shaders| shaders.is_of(&archive)) {
             return;
         }
@@ -599,6 +608,46 @@ impl Renderer {
             SCENE_FORMAT,
             DEPTH_FORMAT,
         ));
+    }
+
+    /// Takes over what the player chose. All of it shows in the next picture.
+    pub fn set_graphics(&mut self, graphics: Graphics) {
+        let before = std::mem::replace(&mut self.graphics, graphics);
+        if graphics.vsync != before.vsync {
+            self.config.present_mode = if graphics.vsync {
+                wgpu::PresentMode::AutoVsync
+            } else {
+                wgpu::PresentMode::AutoNoVsync
+            };
+            if let Some(surface) = &self.surface {
+                surface.configure(&self.device, &self.config);
+            }
+        }
+        (self.post).set_quality(&self.device, graphics.fxaa, graphics.glare);
+        if graphics.shadows != before.shadows {
+            self.shadow.set_quality(&self.device, graphics.shadows);
+            let (device, map) = (&self.device, &self.shadow.view());
+            if let Some(stage) = &mut self.stage {
+                stage.bind_shadow(device, map);
+            }
+            for chara in self.characters.values_mut() {
+                chara.bind_shadow(device, map);
+            }
+            self.vfx.bind_shadow(device, map);
+            if let Some(preview) = &mut self.preview {
+                preview.bind_shadow(device, map);
+            }
+        }
+    }
+
+    /// Gets ready for a stage with or without what [`graphics::enhanced`] says.
+    fn set_enhanced(&mut self, enhanced: bool) {
+        if self.water_noise.is_some() == enhanced {
+            return;
+        }
+        let size = (self.config.width, self.config.height);
+        (self.reflection, self.screen_reflection, self.water_noise) =
+            create_reflections(&self.device, &self.camera_bgl, size, enhanced);
     }
 
     /// Translations to save for the next run, if there are new ones.
@@ -1448,6 +1497,7 @@ impl Renderer {
                 projection,
                 camera.eye,
                 camera.target,
+                &self.shadow,
             ),
             lighting: &lighting,
             time: world.elapsed_seconds(),
@@ -1465,7 +1515,7 @@ impl Renderer {
             stage.place_rocks(&self.device, &self.queue, &places);
         }
         stage.update_game_constants(&self.queue, &scene);
-        if shows_stage {
+        if shows_stage && self.graphics.particles {
             stage.update_particles(&self.queue, &mut encoder, &scene, world.tick);
         }
 
@@ -1626,17 +1676,21 @@ impl Renderer {
         let mut pass = self
             .shadow
             .begin(&self.queue, &mut encoder, &scene.shadow, scene.time);
-        if shows_stage {
+        let has_shadows = self.shadow.is_on();
+        if shows_stage && has_shadows {
             stage.draw_shadow(&mut pass);
         }
         for fighter in &world.fighters {
-            if let Some(chara) = self.characters.get(&fighter.id)
+            if has_shadows
+                && let Some(chara) = self.characters.get(&fighter.id)
                 && is_drawn(fighter)
             {
                 chara.draw_shadow(&mut pass, &self.chara_pipeline);
             }
         }
-        self.vfx.draw_shadow(&mut pass);
+        if has_shadows {
+            self.vfx.draw_shadow(&mut pass);
+        }
         drop(pass);
 
         if shows_stage {
@@ -1789,7 +1843,9 @@ impl Renderer {
         if shows_stage {
             stage.draw_water(&mut pass, &self.camera_bind_group, camera.eye);
             stage.draw_transparent(&mut pass, &self.camera_bind_group, camera.eye);
-            stage.draw_particles(&mut pass);
+            if self.graphics.particles {
+                stage.draw_particles(&mut pass);
+            }
         }
         if let Some(fill) = self.vfx_observer.screen.fill() {
             self.screen_fill.draw(&self.device, &mut pass, fill);

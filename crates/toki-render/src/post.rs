@@ -7,6 +7,9 @@
 //! behaviour below was read from `render_pass_x64.dll`, with the settings the
 //! game uses; addresses are given where a step comes from.
 //!
+//! The numbers are those of the glare level LOW, the default; [`GlareLevel`] has
+//! the others.
+//!
 //! 1. **Bright pass**, into a picture 480 pixels wide whatever the screen: the
 //!    tone curve of the scene is undone, light under the `.spm` threshold is
 //!    dropped (0x180100b60), and the rest is multiplied by the glow factors
@@ -32,8 +35,8 @@
 //! While a move blurs the picture ([`crate::radial_blur`]), that comes before all of this. The glow
 //! factors stay sharp, which is a guess.
 //!
-//! Before step 4 the scene goes through **FXAA**: the graphics option of that
-//! name, on by default, turns on YEBIS's own (`SetAntialiasEnable`, 0x1800aa530,
+//! Before step 4 the scene goes through **FXAA**, unless the player turned it
+//! off: the game's option of that name turns on YEBIS's own (`SetAntialiasEnable`, 0x1800aa530,
 //! shader `ps_Fxaa2`). That it runs before the bloom is added, and that the
 //! bright pass reads the scene from before it, are guesses.
 //!
@@ -66,19 +69,46 @@ const NORMAL_EXPOSURE: Exposure = Exposure {
     white: REINHARD_WHITE,
 };
 
-/// Width of the bloom's source: a quarter of YEBIS's 1920 reference pixels, for
-/// the glare quality the game asks for.
-const BLOOM_WIDTH: u32 = 480;
+/// The game's "Glare Level", which picks one of YEBIS's glare qualities (0, 3
+/// and 6, table at 0x1816649c0). Every blur level adds the same share of light
+/// (0x1801066f0), so more of them also glow brighter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GlareLevel {
+    /// What the game calls OFF. Its lowest quality still has a small glow.
+    Off,
+    /// The default of the game.
+    #[default]
+    Low,
+    High,
+}
 
-/// Blur levels at that quality.
-const BLOOM_LEVELS: usize = 5;
+impl GlareLevel {
+    pub const ALL: [Self; 3] = [Self::Off, Self::Low, Self::High];
+
+    /// Width of the bloom's source on any screen that is at least as wide, and
+    /// how many blur levels there are.
+    fn quality(self) -> (u32, usize) {
+        match self {
+            Self::Off => (240, 2),
+            Self::Low => (480, 5),
+            Self::High => (1440, 8),
+        }
+    }
+}
 
 /// What YEBIS multiplies the sum of the blur levels with, besides the intensity.
 const BLOOM_SCALE: f32 = 0.035;
 
-/// Standard deviation of each level's Gaussian for red, in that level's pixels.
-/// The halved levels are narrower by `sqrt(0.75)`, because halving blurs too.
-const BLOOM_SIGMAS: [f32; BLOOM_LEVELS] = [1.1, 2.2, 1.905_256, 1.905_256, 1.905_256];
+/// Standard deviation of a blur level's Gaussian for red, in that level's pixels.
+/// The halved levels are narrower by `sqrt(0.75)`, because halving blurs too
+/// (0x180101600).
+fn bloom_sigma(level: usize) -> f32 {
+    match level {
+        0 => 1.1,
+        1 => 2.2,
+        _ => 1.905_256,
+    }
+}
 
 /// How far red, green and blue spread: their wavelengths over red's.
 const SPREAD: [f32; 3] = [1.0, 540.0 / 615.0, 465.0 / 615.0];
@@ -188,15 +218,17 @@ fn inv_reinhard(y: f32, white: f32) -> f32 {
 }
 
 /// Sizes of the blur levels for a screen size.
-fn bloom_sizes(width: u32, height: u32) -> [(u32, u32); BLOOM_LEVELS] {
+fn bloom_sizes(glare: GlareLevel, width: u32, height: u32) -> Vec<(u32, u32)> {
+    let (most, levels) = glare.quality();
     let (width, height) = (width.max(1), height.max(1));
-    let w = width.min(BLOOM_WIDTH) as f32;
+    let w = width.min(most) as f32;
     let h = (w * height as f32 / width as f32).round().max(16.0);
-    std::array::from_fn(|level| {
+    let size = |level: usize| {
         let shrink = (1u32 << level.saturating_sub(1)) as f32;
         let part = |size: f32| (size / shrink).round().max(3.0) as u32;
         (part(w), part(h))
-    })
+    };
+    (0..levels).map(size).collect()
 }
 
 /// One direction of a blur, `step` texels at a time.
@@ -265,7 +297,11 @@ struct Targets {
     /// The same with the blurred scene.
     blurred_bg: wgpu::BindGroup,
     levels: Vec<BloomLevel>,
-    post_bg: wgpu::BindGroup,
+    /// The bloom with the scene after FXAA.
+    smooth_post_bg: wgpu::BindGroup,
+    /// The same with the scene, and with the blurred one.
+    scene_post_bg: wgpu::BindGroup,
+    blurred_post_bg: wgpu::BindGroup,
 }
 
 /// What the bind groups are made of; outlives a change of size.
@@ -294,6 +330,9 @@ pub struct PostPass {
     glare_threshold: f32,
     glare_enabled: bool,
     output_is_srgb: bool,
+    has_fxaa: bool,
+    glare_level: GlareLevel,
+    size: (u32, u32),
     targets: Targets,
 }
 
@@ -444,7 +483,8 @@ impl PostPass {
             sampler,
             uniform,
         };
-        let targets = build_targets(device, &layouts, width, height);
+        let glare_level = GlareLevel::default();
+        let targets = build_targets(device, &layouts, glare_level, width, height);
         let glare = SpmGlare::default();
         Self {
             post_pipeline,
@@ -462,12 +502,25 @@ impl PostPass {
             glare_threshold: glare.threshold,
             glare_enabled: true,
             output_is_srgb: output_format.has_srgb_suffix(),
+            has_fxaa: true,
+            glare_level,
+            size: (width, height),
             targets,
         }
     }
 
     pub fn resize(&mut self, device: &wgpu::Device, width: u32, height: u32) {
-        self.targets = build_targets(device, &self.layouts, width, height);
+        self.size = (width, height);
+        self.targets = build_targets(device, &self.layouts, self.glare_level, width, height);
+    }
+
+    /// Whether the edges are smoothed, and how good the bloom is.
+    pub fn set_quality(&mut self, device: &wgpu::Device, fxaa: bool, glare: GlareLevel) {
+        self.has_fxaa = fxaa;
+        if self.glare_level != glare {
+            self.glare_level = glare;
+            self.resize(device, self.size.0, self.size.1);
+        }
     }
 
     /// The image to draw the scene into, in [`SCENE_FORMAT`].
@@ -534,30 +587,35 @@ impl PostPass {
         queue.write_buffer(&self.layouts.uniform, 0, bytemuck::bytes_of(&data));
     }
 
-    /// Blurs the scene if a move does so, smooths the edges, makes the bloom, if there is any, and draws the finished frame over the
-    /// whole of `output`.
+    /// Blurs the scene if a move does so, makes the bloom, if there is any, smooths the edges
+    /// and draws the finished frame over the whole of `output`.
     pub fn draw(&self, encoder: &mut wgpu::CommandEncoder, output: &wgpu::TextureView) {
         let t = &self.targets;
-        let scene_bg = if self.blur.is_some() {
+        let (scene_bg, sharp_bg) = if self.blur.is_some() {
             draw_screen(
                 &mut begin_pass(encoder, "post-radial-blur", &t.blurred_view),
                 &self.radial_blur_pipeline,
                 &t.scene_bg,
             );
-            &t.blurred_bg
+            (&t.blurred_bg, &t.blurred_post_bg)
         } else {
-            &t.scene_bg
+            (&t.scene_bg, &t.scene_post_bg)
         };
         if self.glare_enabled {
             self.draw_bloom(encoder, scene_bg);
         }
-        draw_screen(
-            &mut begin_pass(encoder, "post-fxaa", &self.targets.smooth_view),
-            &self.fxaa_pipeline,
-            scene_bg,
-        );
+        let post_bg = if self.has_fxaa {
+            draw_screen(
+                &mut begin_pass(encoder, "post-fxaa", &t.smooth_view),
+                &self.fxaa_pipeline,
+                scene_bg,
+            );
+            &t.smooth_post_bg
+        } else {
+            sharp_bg
+        };
         let mut pass = begin_pass(encoder, "post-pass", output);
-        draw_screen(&mut pass, &self.post_pipeline, &self.targets.post_bg);
+        draw_screen(&mut pass, &self.post_pipeline, post_bg);
     }
 
     fn draw_bloom(&self, encoder: &mut wgpu::CommandEncoder, scene_bg: &wgpu::BindGroup) {
@@ -634,7 +692,13 @@ fn draw_screen(
     pass.draw(0..3, 0..1);
 }
 
-fn build_targets(device: &wgpu::Device, layouts: &Layouts, width: u32, height: u32) -> Targets {
+fn build_targets(
+    device: &wgpu::Device,
+    layouts: &Layouts,
+    glare: GlareLevel,
+    width: u32,
+    height: u32,
+) -> Targets {
     let picture = |label: &str, format, (width, height): (u32, u32)| {
         device
             .create_texture(&wgpu::TextureDescriptor {
@@ -709,16 +773,17 @@ fn build_targets(device: &wgpu::Device, layouts: &Layouts, width: u32, height: u
     let blurred_view = picture("scene-blurred-texture", SCENE_FORMAT, (width, height));
     let smooth_view = picture("scene-smooth-texture", SCENE_FORMAT, (width, height));
     let glare_view = picture("mrt-glare-texture", SCENE_FORMAT, (width, height));
-    let sizes = bloom_sizes(width, height);
+    let sizes = bloom_sizes(glare, width, height);
     let bright_view = picture("glare-bright-texture", BLOOM_FORMAT, sizes[0]);
     let sum_view = picture("glare-sum-texture", BLOOM_FORMAT, sizes[0]);
 
-    let mut levels: Vec<BloomLevel> = Vec::with_capacity(BLOOM_LEVELS);
-    for (i, sigma) in BLOOM_SIGMAS.into_iter().enumerate() {
+    let mut levels: Vec<BloomLevel> = Vec::with_capacity(sizes.len());
+    for (i, &size) in sizes.iter().enumerate() {
+        let sigma = bloom_sigma(i);
         let source = levels.last().map_or(&bright_view, |l| &l.blurred);
-        let blurred = picture("glare-level", BLOOM_FORMAT, sizes[i]);
-        let half_done = picture("glare-level-half-done", BLOOM_FORMAT, sizes[i]);
-        let shrink = (i > 0 && sizes[i] != sizes[i - 1])
+        let blurred = picture("glare-level", BLOOM_FORMAT, size);
+        let half_done = picture("glare-level-half-done", BLOOM_FORMAT, size);
+        let shrink = (i > 0 && size != sizes[i - 1])
             .then(|| glare_bg("glare-shrink", source, GlarePassUniform::zeroed()));
         // A halved level is blurred in place; the others read the one before.
         let sharp = if shrink.is_some() { &blurred } else { source };
@@ -738,7 +803,9 @@ fn build_targets(device: &wgpu::Device, layouts: &Layouts, width: u32, height: u
     Targets {
         scene_bg: post_bg("scene-bind-group", &glare_view, &scene_view),
         blurred_bg: post_bg("scene-blurred-bind-group", &glare_view, &blurred_view),
-        post_bg: post_bg("post-bind-group", &sum_view, &smooth_view),
+        smooth_post_bg: post_bg("post-bind-group", &sum_view, &smooth_view),
+        scene_post_bg: post_bg("post-sharp-bind-group", &sum_view, &scene_view),
+        blurred_post_bg: post_bg("post-blurred-bind-group", &sum_view, &blurred_view),
         scene_view,
         blurred_view,
         smooth_view,
@@ -854,15 +921,26 @@ mod tests {
     #[test]
     fn bloom_is_480_wide_on_any_larger_screen() {
         let sizes = [(480, 270), (480, 270), (240, 135), (120, 68), (60, 34)];
-        assert_eq!(bloom_sizes(1920, 1080), sizes);
-        assert_eq!(bloom_sizes(3840, 2160), sizes);
-        assert_eq!(bloom_sizes(320, 180)[0], (320, 180));
-        assert_eq!(bloom_sizes(0, 0)[4], (3, 3));
+        let low = |width, height| bloom_sizes(GlareLevel::Low, width, height);
+        assert_eq!(low(1920, 1080), sizes);
+        assert_eq!(low(3840, 2160), sizes);
+        assert_eq!(low(320, 180)[0], (320, 180));
+        assert_eq!(low(0, 0)[4], (3, 3));
+    }
+
+    #[test]
+    fn other_glare_levels_have_other_sizes() {
+        let off = bloom_sizes(GlareLevel::Off, 1920, 1080);
+        assert_eq!(off, [(240, 135), (240, 135)]);
+        let high = bloom_sizes(GlareLevel::High, 1920, 1080);
+        assert_eq!(high.len(), 8);
+        assert_eq!(high[..3], [(1440, 810), (1440, 810), (720, 405)]);
+        assert_eq!(high[7], (23, 13));
     }
 
     #[test]
     fn blur_keeps_brightness_and_spreads_red_furthest() {
-        for sigma in BLOOM_SIGMAS {
+        for sigma in (0..8).map(bloom_sigma) {
             let blur = gaussian(sigma, [1.0, 0.0]);
             for channel in 0..3 {
                 let side: f32 = blur.weights[1..].iter().map(|w| w[channel]).sum();

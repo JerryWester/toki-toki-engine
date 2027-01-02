@@ -144,7 +144,15 @@ impl Renderer {
             view,
             projection,
             eye,
-            shadow: ShadowFrame::new(&lighting.shadow, light, view, projection, eye, head),
+            shadow: ShadowFrame::new(
+                &lighting.shadow,
+                light,
+                view,
+                projection,
+                eye,
+                head,
+                &self.shadow,
+            ),
             lighting: &lighting,
             time: 0.0,
             screen: size,
@@ -158,7 +166,9 @@ impl Renderer {
             label: Some("portrait-encoder"),
         });
         let mut pass = (self.shadow).begin(queue, &mut encoder, &scene.shadow, scene.time);
-        chara.draw_shadow(&mut pass, &self.chara_pipeline);
+        if self.shadow.is_on() {
+            chara.draw_shadow(&mut pass, &self.chara_pipeline);
+        }
         drop(pass);
         let mut pass = crate::begin_main_pass(
             &mut encoder,

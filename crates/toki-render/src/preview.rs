@@ -200,6 +200,13 @@ impl Preview {
         });
     }
 
+    /// Reads this shadow map from now on.
+    pub fn bind_shadow(&mut self, device: &wgpu::Device, map: &wgpu::TextureView) {
+        if let Some(shown) = &mut self.shown {
+            shown.chara.bind_shadow(device, map);
+        }
+    }
+
     pub fn hide(&mut self) {
         self.shown = None;
     }
@@ -272,7 +279,15 @@ impl Preview {
             view,
             projection,
             eye,
-            shadow: ShadowFrame::new(&lighting.shadow, light, view, projection, eye, TARGET),
+            shadow: ShadowFrame::new(
+                &lighting.shadow,
+                light,
+                view,
+                projection,
+                eye,
+                TARGET,
+                tools.shadow,
+            ),
             lighting,
             time,
             screen: size,
@@ -283,7 +298,9 @@ impl Preview {
         chara.update_game_constants(queue, &scene);
 
         let mut pass = (tools.shadow).begin(queue, encoder, &scene.shadow, scene.time);
-        chara.draw_shadow(&mut pass, tools.charas);
+        if tools.shadow.is_on() {
+            chara.draw_shadow(&mut pass, tools.charas);
+        }
         drop(pass);
         let mut pass = crate::begin_main_pass(
             encoder,

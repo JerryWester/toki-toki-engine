@@ -6,6 +6,9 @@
 //! and the engine's own defaults. Every failure is logged and ignored.
 
 use toki_audio::mixer::Volumes;
+use toki_render::graphics::Graphics;
+use toki_render::post::GlareLevel;
+use toki_render::shadow::ShadowQuality;
 
 use crate::controls::ControlSettings;
 
@@ -23,6 +26,34 @@ pub const PHYSICS: &str = "physics_effects";
 pub const RECORD_REPLAYS: &str = "record_replays";
 /// Whether the gamepad shakes.
 pub const VIBRATION: &str = "vibration";
+/// `windowed` or `borderless`.
+pub const DISPLAY_MODE: &str = "display_mode";
+pub const VSYNC: &str = "vsync";
+pub const FXAA: &str = "fxaa";
+/// See [`shadow_name`].
+pub const SHADOW_QUALITY: &str = "shadow_quality";
+/// See [`glare_name`].
+pub const GLARE_LEVEL: &str = "glare_level";
+/// Whether stages have snow, embers and the like.
+pub const PARTICLES: &str = "massive_particles";
+pub const ENHANCED_GRAPHICS: &str = "enhanced_graphics";
+
+pub fn shadow_name(quality: ShadowQuality) -> &'static str {
+    match quality {
+        ShadowQuality::Off => "off",
+        ShadowQuality::Low => "low",
+        ShadowQuality::Medium => "medium",
+        ShadowQuality::High => "high",
+    }
+}
+
+pub fn glare_name(level: GlareLevel) -> &'static str {
+    match level {
+        GlareLevel::Off => "off",
+        GlareLevel::Low => "low",
+        GlareLevel::High => "high",
+    }
+}
 
 /// The lines `name = value`, in the order they were first saved. Names that
 /// this version does not know stay, for a newer one that does.
@@ -30,7 +61,7 @@ pub const VIBRATION: &str = "vibration";
 pub struct SavedSettings(Vec<(String, String)>);
 
 impl SavedSettings {
-    fn parse(text: &str) -> Self {
+    pub fn parse(text: &str) -> Self {
         let mut saved = Self::default();
         for line in text.lines() {
             let line = line.split('#').next().unwrap_or("");
@@ -92,6 +123,34 @@ impl SavedSettings {
         !self.has(VIBRATION, "no")
     }
 
+    /// Whether the window covers the screen.
+    pub fn fullscreen(&self) -> bool {
+        self.has(DISPLAY_MODE, "borderless")
+    }
+
+    /// The default stands for what is missing or wrong.
+    pub fn graphics(&self) -> Graphics {
+        let shadows = ShadowQuality::ALL.into_iter();
+        let glares = GlareLevel::ALL.into_iter();
+        Graphics {
+            vsync: !self.has(VSYNC, "no"),
+            fxaa: !self.has(FXAA, "no"),
+            shadows: (shadows.rev())
+                .find(|q| self.has(SHADOW_QUALITY, shadow_name(*q)))
+                .unwrap_or_default(),
+            glare: (glares.rev())
+                .find(|g| self.has(GLARE_LEVEL, glare_name(*g)))
+                .unwrap_or_default(),
+            particles: !self.has(PARTICLES, "no"),
+        }
+    }
+
+    /// Nothing if it was never chosen.
+    pub fn enhanced_graphics(&self) -> Option<bool> {
+        let is = |value| self.has(ENHANCED_GRAPHICS, value);
+        (is("yes") || is("no")).then(|| is("yes"))
+    }
+
     fn is_on(&self, name: &str) -> bool {
         self.has(name, "yes")
     }
@@ -99,6 +158,15 @@ impl SavedSettings {
     fn has(&self, name: &str, value: &str) -> bool {
         let mut lines = self.0.iter();
         lines.any(|(n, v)| n == name && v.eq_ignore_ascii_case(value))
+    }
+
+    /// What is wrong if the value is none of these.
+    fn check(&self, name: &str, value: &str, names: &[&str]) -> Option<String> {
+        if names.iter().any(|known| self.has(name, known)) {
+            return None;
+        }
+        let names: Vec<String> = names.iter().map(|known| format!("`{known}`")).collect();
+        Some(format!("{name} is {}, not `{value}`", names.join(" or ")))
     }
 
     /// Puts these settings over the given ones. Returns one message per
@@ -112,10 +180,23 @@ impl SavedSettings {
                 "voice_volume" => &mut volumes.voices,
                 // Neither a control nor a volume.
                 SERVER | PLAYER_NAME => continue,
-                EXACT_HUD | PHYSICS | RECORD_REPLAYS | VIBRATION => {
-                    if !self.has(name, "yes") && !self.has(name, "no") {
-                        errors.push(format!("{name} is `yes` or `no`, not `{value}`"));
-                    }
+                EXACT_HUD | PHYSICS | RECORD_REPLAYS | VIBRATION | VSYNC | FXAA | PARTICLES
+                | ENHANCED_GRAPHICS => {
+                    errors.extend(self.check(name, value, &["yes", "no"]));
+                    continue;
+                }
+                DISPLAY_MODE => {
+                    errors.extend(self.check(name, value, &["windowed", "borderless"]));
+                    continue;
+                }
+                SHADOW_QUALITY => {
+                    let names = ShadowQuality::ALL.map(shadow_name);
+                    errors.extend(self.check(name, value, &names));
+                    continue;
+                }
+                GLARE_LEVEL => {
+                    let names = GlareLevel::ALL.map(glare_name);
+                    errors.extend(self.check(name, value, &names));
                     continue;
                 }
                 _ => {
@@ -257,6 +338,9 @@ mod tests {
             physics: saved.physics(),
             record_replays: saved.record_replays(),
             vibration: saved.vibration(),
+            fullscreen: saved.fullscreen(),
+            graphics: saved.graphics(),
+            enhanced_graphics: saved.enhanced_graphics().unwrap_or(true),
             ..Settings::new(&controls, volumes)
         };
         (settings, errors)
@@ -283,6 +367,15 @@ mod tests {
             physics: false,
             record_replays: true,
             vibration: false,
+            fullscreen: true,
+            graphics: Graphics {
+                vsync: false,
+                fxaa: false,
+                shadows: ShadowQuality::High,
+                glare: GlareLevel::Off,
+                particles: false,
+            },
+            enhanced_graphics: false,
             bindings,
             ..Settings::default()
         };
@@ -348,6 +441,29 @@ mod tests {
         };
         assert_eq!(settings, expected);
         assert_eq!(read(""), (Settings::default(), vec![]));
+    }
+
+    #[test]
+    fn every_level_of_the_graphics_comes_back() {
+        for shadows in ShadowQuality::ALL {
+            for glare in GlareLevel::ALL {
+                let text = format!(
+                    "shadow_quality = {}\nglare_level = {}\n",
+                    shadow_name(shadows),
+                    glare_name(glare)
+                );
+                let (settings, errors) = read(&text);
+                let expected = Graphics {
+                    shadows,
+                    glare,
+                    ..Graphics::default()
+                };
+                assert_eq!((settings.graphics, errors), (expected, vec![]));
+            }
+        }
+        let text = "shadow_quality = ultra\nglare_level = 3\ndisplay_mode = full\nvsync = 1\n";
+        let (settings, errors) = read(text);
+        assert_eq!((settings, errors.len()), (Settings::default(), 4));
     }
 
     #[test]

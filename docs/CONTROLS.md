@@ -72,7 +72,7 @@ All hints at the bottom right can be clicked.
   it plays the character in the Festival of Universes. As in the game, all
   gauges start on Auto-Recovery. The settings count once the page closes and
   stay until the game is closed. Grey whenever Restart is.
-- **Options** has three of the game's pages. The camera's direction and speed,
+- **Options** has four of the game's pages. The camera's direction and speed,
   the volumes of music, effects and voices, [**Vibration**](#vibration) (on by
   default), the flick for a
   [stamina break](#stamina-break), **Exact HUD Values** (numbers on the
@@ -82,6 +82,10 @@ All hints at the bottom right can be clicked.
   in the browser) is saved too and counts from the next match on. It writes each
   match to [a file](REPLAYS.md). For the controls, see
   [Changing the controls](#changing-the-controls).
+  **Graphics Settings** has Display Mode (`F11` changes it too) and Vsync, both
+  not in the browser, FXAA, Shadow Quality, Glare Level, Massive Particles (snow,
+  embers, confetti) and Enhanced Graphics (better water and reflections, more
+  loose rocks; counts from the next battle on). They are saved as well.
 - **Close Game** is only in the desktop build.
 
 The hints at the bottom right show the Xbox pad's buttons, whichever device you
@@ -190,6 +194,13 @@ exact_hud_values = no  # yes | no
 physics_effects = yes  # yes | no
 record_replays = no    # yes | no
 vibration = yes        # yes | no
+display_mode = windowed # windowed | borderless
+vsync = yes            # yes | no
+fxaa = yes             # yes | no
+shadow_quality = low   # off | low | medium | high
+glare_level = low      # off | low | high
+massive_particles = yes # yes | no
+enhanced_graphics = yes # yes | no
 jump = a               # a pad button, or none
 jump_key = Space       # a key, several with commas, or none
 ```
