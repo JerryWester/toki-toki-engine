@@ -20,15 +20,19 @@
 //!    least (0x180089f60).
 //! 3. **Sum** of the five levels, all with the same weight, times
 //!    0.035 and the `.spm` intensity (0x180101cb0).
-//! 4. **Screen blend** over the scene, then the **colour matrix** built by
+//! 4. **Added** to the scene, uncapped, then the **colour matrix** built by
 //!    [`color_correction`] from the stage's `.spm`.
 //!
-//! - **Tone curve**: extended Reinhard, exposure 1, white point 32, in its
-//!   "premapped" form: undone and redone around the effects. Bloom is added
-//!   after it is redone, so the curve only shows in the bright pass and while a
-//!   move changes the exposure ([`PostPass::set_exposure`]). Then the light is
-//!   multiplied before the bright pass (0x180100cc1) and before the curve is
-//!   redone (0x1800d9900), and the white point changes for all steps.
+//! - **Tone curve**: the game asks for none (type -1), which for its start-up
+//!   flags means "a picture with a logarithmic curve, left as it is" (type
+//!   0x50008, 0x18009c170). So the bright pass undoes that curve, with white 32
+//!   ([`log_steepness`], 0x1800f9900), and the last pass only adds the bloom
+//!   (shader `ps_TonemapHDR_Exposure_Matrix_Gamma_LINEAR`).
+//! - **While a move changes the exposure** ([`PostPass::set_exposure`]) the
+//!   curve is extended Reinhard (type 0x30003), undone and redone around the
+//!   effects. The light is multiplied before the bright pass (0x180100cc1) and
+//!   before the curve is redone (0x1800d9900), the white point changes for all
+//!   steps, and the bloom is screened over the picture.
 //! - **Gamma**: 1.0, that is none. The scene image is gamma-space colour from
 //!   the shaders to the screen, and blending happens in gamma space too.
 //!
@@ -59,15 +63,16 @@ pub const SCENE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 /// Format of the bloom pictures, whose values go far above 1.
 const BLOOM_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
-/// Extended Reinhard white point (`PostFxInterface::applyYebisPfxState`).
-const REINHARD_WHITE: f32 = 32.0;
+/// How bright a white pixel is before the tone curve
+/// (`PostFxInterface::applyYebisPfxState`).
+const WHITE: f32 = 32.0;
 
 /// What YEBIS keeps the white point within.
 const WHITE_RANGE: [f32; 2] = [1.01, 4096.0];
 
 const NORMAL_EXPOSURE: Exposure = Exposure {
     scale: 1.0,
-    white: REINHARD_WHITE,
+    white: WHITE,
 };
 
 /// The game's "Glare Level", which picks one of YEBIS's glare qualities (0, 3
@@ -231,6 +236,19 @@ fn daylight_rgb(kelvin: f32) -> DVec3 {
 fn inv_reinhard(y: f32, white: f32) -> f32 {
     let rest = 1.0 - y;
     2.0 * y / (rest + (rest * rest + 4.0 * y / (white * white)).sqrt())
+}
+
+/// Steepness `k` of YEBIS's logarithmic tone curve
+/// `y = ln(1 + x * (e^k - 1) / white) / k`, which starts with a slope of 1
+/// (0x1800f9610).
+fn log_steepness(white: f32) -> f32 {
+    (0..20).fold(1.0, |k: f32, _| (k * white).ln_1p())
+}
+
+/// Undoes the logarithmic tone curve for one channel (0x1800f9900).
+fn inv_log(y: f32, white: f32) -> f32 {
+    let k = log_steepness(white);
+    white * (y * k).exp_m1() / k.exp_m1()
 }
 
 /// Sizes of the blur levels for a screen size.
@@ -600,20 +618,27 @@ impl PostPass {
     fn upload_uniform(&self, queue: &wgpu::Queue) {
         let [darkest, brightest] = WHITE_RANGE;
         let white = self.exposure.white.clamp(darkest, brightest);
+        let threshold = self.glare_threshold.clamp(0.0, 1.0);
+        // The game switches to the other curve together with a flash.
+        let (steepness, threshold) = if self.exposure == NORMAL_EXPOSURE {
+            (log_steepness(white), inv_log(threshold, white))
+        } else {
+            (0.0, inv_reinhard(threshold, white))
+        };
         let data = PostUniform {
             color_correction: self.color_correction.to_cols_array_2d(),
             glare: [
                 BLOOM_SCALE * self.glare_intensity,
                 // The game's threshold is a colour on the screen; the bright
                 // pass compares light from before the tone curve (0x1800c6550).
-                inv_reinhard(self.glare_threshold.clamp(0.0, 1.0), white),
+                threshold,
                 1.0 / (white * white),
                 f32::from(u8::from(self.glare_enabled)),
             ],
             output: [u32::from(self.output_is_srgb), 0, 0, 0],
             blur: (self.blur.unwrap_or_default().to_cols_array_2d())
                 .map(|[x, y, z]| [x, y, z, 0.0]),
-            exposure: [self.exposure.scale.max(0.0), 0.0, 0.0, 0.0],
+            exposure: [self.exposure.scale.max(0.0), steepness, 0.0, 0.0],
         };
         queue.write_buffer(&self.layouts.uniform, 0, bytemuck::bytes_of(&data));
     }
@@ -948,15 +973,25 @@ mod tests {
 
     #[test]
     fn undoing_the_tone_curve_makes_white_32() {
-        let curve = |x: f32| x * (1.0 + x / (REINHARD_WHITE * REINHARD_WHITE)) / (1.0 + x);
+        let curve = |x: f32| x * (1.0 + x / (WHITE * WHITE)) / (1.0 + x);
         for y in [0.0, 0.01, 0.25, 0.5, 0.75, 0.99, 1.0] {
-            assert!(
-                (curve(inv_reinhard(y, REINHARD_WHITE)) - y).abs() < 1e-5,
-                "{y}"
-            );
+            assert!((curve(inv_reinhard(y, WHITE)) - y).abs() < 1e-5, "{y}");
         }
-        assert!((inv_reinhard(1.0, REINHARD_WHITE) - REINHARD_WHITE).abs() < 1e-3);
-        assert!((inv_reinhard(0.3, REINHARD_WHITE) - 0.4284).abs() < 1e-3);
+        assert!((inv_reinhard(1.0, WHITE) - WHITE).abs() < 1e-3);
+        assert!((inv_reinhard(0.3, WHITE) - 0.4284).abs() < 1e-3);
+    }
+
+    #[test]
+    fn undoing_the_logarithmic_curve_keeps_dark_colours_and_makes_white_32() {
+        let k = log_steepness(WHITE);
+        let curve = |x: f32| (x * k.exp_m1() / WHITE).ln_1p() / k;
+        for y in [0.0, 0.01, 0.25, 0.5, 0.75, 0.99, 1.0] {
+            assert!((curve(inv_log(y, WHITE)) - y).abs() < 1e-5, "{y}");
+        }
+        assert!((inv_log(0.001, WHITE) / 0.001 - 1.0).abs() < 0.01);
+        assert!((inv_log(1.0, WHITE) - WHITE).abs() < 1e-3);
+        // Middle tones bloom about three times as much as with Reinhard.
+        assert!((inv_log(0.7, WHITE) - 6.77).abs() < 0.02);
     }
 
     #[test]
