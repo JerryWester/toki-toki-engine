@@ -208,13 +208,6 @@ const SHOT_NODES: [&str; 6] = ["ROOT", "TRS", "NULL_0", "NULL_1", "NULL_2", "NUL
 /// How far a rollback goes back at most, in ticks, with room to spare.
 const ROLLBACK_TICKS: u64 = 16;
 
-/// How much stronger than its file says the light of a Super Saiyan's aura falls on fighters.
-///
-/// Measured, not read: in five screenshots of the unmodified game, Goku's clothes get a light of
-/// the aura's colour, of a strength of 1.3, where the file of the light says 0.50 to 0.55. What
-/// makes it stronger in the game is not known, nor whether it holds for other forms.
-const SUPER_SAIYAN_LIGHT: f32 = 2.5;
-
 /// The aura of a boost or, without one, of a transformation.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct ShownAura {
@@ -250,12 +243,6 @@ fn aura_of(fighter: &Fighter, own: OwnAura) -> Option<ShownAura> {
 fn aura_preset(fighter: &Fighter, own: u32) -> u32 {
     let form = fighter.form().and_then(|f| form_aura(f.kind()));
     form.unwrap_or(own)
-}
-
-/// Whether it is the aura of Super Saiyan 1, 2 or 3 at rest.
-fn has_strong_light(aura: ShownAura) -> bool {
-    let of_form = |kind| form_aura(kind) == Some(aura.preset);
-    !aura.is_boost && (0..=2).any(of_form)
 }
 
 /// The effects to stop and those to start when one aura takes the place of
@@ -1229,12 +1216,6 @@ impl BattleVfxObserver {
                 camera,
             );
         }
-        // The lasting auras of costumes use the same effects, but not this strength.
-        if let Some(aura) = aura.filter(|&a| has_strong_light(a) && fighter.form().is_some()) {
-            for effect_id in aura_parts(aura).into_iter().filter_map(effect) {
-                vfx.set_chara_light_strength(fighter.id, (0, 1), effect_id, SUPER_SAIYAN_LIGHT);
-            }
-        }
         for effect_id in hiding.into_iter().filter_map(effect) {
             vfx.set_effect_unseen(fighter.id, (0, 1), effect_id, unseen);
         }
@@ -2118,14 +2099,6 @@ mod tests {
         let [_, starts] = aura_change(form, aura(false, 6));
         assert_eq!(starts, [(5, HENSHIN_END), (6, HENSHIN_START)]);
         assert_eq!(aura_change(form, None)[1], [(5, HENSHIN_END)]);
-    }
-
-    #[test]
-    fn only_super_saiyans_at_rest_have_a_strong_light() {
-        let is_strong = |is_boost, preset| has_strong_light(ShownAura { is_boost, preset });
-        assert!([5, 6, 7].into_iter().all(|preset| is_strong(false, preset)));
-        assert!(!is_strong(true, 5), "a boost");
-        assert!(!is_strong(false, 13), "Kaioken");
     }
 
     #[test]

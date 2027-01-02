@@ -58,18 +58,6 @@ pub struct ActiveVfxLight {
     /// Light group mask: bit 0 = Chara DynToon, bit 1 = Stage SSPL, bit 2 = misc.
     pub enable_mask: u32,
     pub owner_id: Option<u32>,
-    /// Multiplies the intensity for fighters, not for the stage.
-    pub chara_strength: f32,
-}
-
-impl ActiveVfxLight {
-    /// The light as fighters get it.
-    pub fn for_chara(self) -> DynamicPointLight {
-        let mut light = DynamicPointLight::from(self);
-        light.diffuse.w *= self.chara_strength;
-        light.specular.w *= self.chara_strength;
-        light
-    }
 }
 
 impl From<ActiveVfxLight> for DynamicPointLight {
@@ -102,8 +90,6 @@ pub struct LightInstance {
     /// Set once the light has been evaluated, that is once its delay is over.
     lit: bool,
     pub finished: bool,
-    /// See [`ActiveVfxLight::chara_strength`].
-    pub chara_strength: f32,
 }
 
 impl LightInstance {
@@ -138,7 +124,6 @@ impl LightInstance {
             attenuation_end: 0.0,
             lit: false,
             finished: false,
-            chara_strength: 1.0,
         };
         // While an entry is delayed the game's light exists, but holds the last value of
         // the motion object it shares with earlier plays (dark after a normal end, and
@@ -255,7 +240,6 @@ impl LightInstance {
             attenuation_end: self.attenuation_end,
             enable_mask: self.enable_mask,
             owner_id: self.transform.owner_id,
-            chara_strength: self.chara_strength,
         })
     }
 }
@@ -381,12 +365,6 @@ mod tests {
         assert!((active.attenuation_start - 0.5).abs() < 1e-5);
         assert!((active.attenuation_end - 8.0).abs() < 1e-5);
         assert_eq!(active.enable_mask, DEFAULT_VFX_LIGHT_MASK);
-
-        // A stronger light for fighters leaves the stage's alone.
-        inst.chara_strength = 2.5;
-        let active = inst.active_light().unwrap();
-        assert_eq!(active.for_chara().diffuse, Vec4::new(0.2, 0.5, 1.0, 5.0));
-        assert_eq!(DynamicPointLight::from(active).diffuse, active.diffuse);
 
         // Advance 6 more frames -> reaches frame 11 >= 10 + 1 -> finished.
         for _ in 0..6 {
