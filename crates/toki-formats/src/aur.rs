@@ -113,7 +113,9 @@ pub struct AurChara {
     pub chara_id: u32,
     pub costume: u32,
     pub aura_id: u32,
-    pub glare: u32,
+    /// The fighter has its aura from the start, as one that is transformed all the time
+    /// (0x140102720).
+    pub is_lasting: bool,
 }
 
 /// Parsed `#AUR` file (`data/system/aura_setting.aur`).
@@ -175,7 +177,7 @@ impl AurFile {
                 chara_id: u32_at(d, o)?,
                 costume: u32_at(d, o + 4)?,
                 aura_id: u32_at(d, o + 8)?,
-                glare: u32_at(d, o + 12)?,
+                is_lasting: u32_at(d, o + 12)? & 1 != 0,
             });
         }
 
@@ -197,6 +199,13 @@ impl AurFile {
                     .find(|c| c.chara_id == chara_id && c.costume == 0)
             })
             .map(|c| c.aura_id)
+    }
+
+    /// Whether this costume shows its aura all the time. Costume 0 does not stand in here.
+    pub fn has_lasting_aura(&self, chara_id: u32, costume: u32) -> bool {
+        self.charas
+            .iter()
+            .any(|c| c.chara_id == chara_id && c.costume == costume && c.is_lasting)
     }
 
     /// Finds an aura entry by its preset `id`.
@@ -231,7 +240,7 @@ mod tests {
                 chara_id: 0,
                 costume: 0,
                 aura_id: 3,
-                glare: 0,
+                is_lasting: true,
             }],
         };
         assert_eq!(aur.aura_id_for_chara(0, 5), Some(3));
@@ -240,5 +249,7 @@ mod tests {
             Some(31)
         );
         assert_eq!(aur.aura_id_for_chara(99, 0), None);
+        assert!(aur.has_lasting_aura(0, 0));
+        assert!(!aur.has_lasting_aura(0, 5), "only the preset falls back");
     }
 }

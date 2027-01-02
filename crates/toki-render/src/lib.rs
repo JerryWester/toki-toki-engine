@@ -1628,13 +1628,13 @@ impl Renderer {
         let exposure = self.vfx_observer.screen.exposure();
         self.post.set_exposure(&self.queue, exposure);
 
-        let dyn_lights: Vec<DynamicPointLight> = self
-            .vfx
-            .active_lights()
+        let lights = self.vfx.active_lights();
+        let dyn_lights: Vec<_> = lights
             .iter()
             .copied()
             .map(DynamicPointLight::from)
             .collect();
+        let chara_lights: Vec<_> = lights.iter().map(|l| l.for_chara()).collect();
         let base_chara_light = lighting.chara_light_world(view_matrix);
         for fighter in &world.fighters {
             if let Some(chara) = self.characters.get_mut(&fighter.id) {
@@ -1642,7 +1642,7 @@ impl Renderer {
                     base_chara_light,
                     lighting.rim_color,
                     chara.chest_position().unwrap_or(fighter.position),
-                    &dyn_lights,
+                    &chara_lights,
                 );
                 // Characters in menus stay clean, even in the battles of a demonstration.
                 let battle_damage = if self.is_bare {
