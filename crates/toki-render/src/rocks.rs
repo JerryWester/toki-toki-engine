@@ -102,7 +102,7 @@ struct Kind {
     bounds: Bounds,
 }
 
-/// The box around a rock, in its own space.
+/// The box around a rock with its margin, in its own space.
 #[derive(Debug, Clone, Copy)]
 struct Bounds {
     center: Vec3,
@@ -375,7 +375,7 @@ impl Kind {
     fn new(rock: &StageRock) -> Option<Self> {
         let body = &rock.body;
         let points: Vec<_> = body.points.iter().copied().map(to_rapier).collect();
-        let shape = rapier::SharedShape::convex_hull(&points)?;
+        let shape = rapier::SharedShape::round_convex_hull(&points, body.margin)?;
         let low = body.points.iter().copied().reduce(Vec3::min)?;
         let high = body.points.iter().copied().reduce(Vec3::max)?;
         let mass = rapier::MassProperties::with_principal_inertia_frame(
@@ -396,7 +396,7 @@ impl Kind {
             restitution: body.restitution,
             bounds: Bounds {
                 center: (low + high) * 0.5,
-                half: (high - low) * 0.5,
+                half: (high - low) * 0.5 + body.margin,
             },
         })
     }
@@ -502,6 +502,7 @@ mod tests {
             number: 0,
             body: LooseBody {
                 points: (0..8).map(corner).collect(),
+                margin: 0.01,
                 mass: 1.0,
                 center_of_mass: Vec3::ZERO,
                 unit_inertia: Vec3::splat(0.0024),
@@ -548,6 +549,20 @@ mod tests {
             rocks.step();
         }
         assert!(height(&rocks) > 0.5, "{}", height(&rocks));
+    }
+
+    /// The wind takes hold of the margin too, which is a good part of a small rock.
+    #[test]
+    fn the_margin_counts_for_the_wind() {
+        let mut rocks = rocks();
+        assert!((rocks.kinds[0].bounds.half - 0.07).abs().max_element() < 1e-6);
+        rocks.kinds[0].bounds.half = Vec3::new(0.030, 0.018, 0.028) + 0.01;
+        rocks.spawn(0, Vec3::Y * 0.3, Quat::IDENTITY, LooseRocks::default());
+        rocks.updrafts.insert(1, Vec3::Y);
+        for _ in 0..30 {
+            rocks.step();
+        }
+        assert!(height(&rocks) > 0.3, "{}", height(&rocks));
     }
 
     #[test]

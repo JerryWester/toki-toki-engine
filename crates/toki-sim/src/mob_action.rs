@@ -2207,9 +2207,18 @@ impl MobAction {
         })
     }
 
-    /// Whether the action is where it blows loose rocks away.
+    /// Whether the action is where it blows loose rocks away, which is mostly a single frame.
+    ///
+    /// The game does nothing if an update goes past all of it (0x1400fdde8). Here that happens to
+    /// some charges whose ends run faster, in part because the fractions of their frames differ
+    /// from the game's (see [`Self::time_scale`]), so it counts.
     pub fn blows_rocks(&self) -> bool {
-        self.runs_function(functions::BLOW_ROCKS)
+        self.entry().is_some_and(|e| {
+            e.functions().iter().any(|f| {
+                f.func_type == functions::BLOW_ROCKS
+                    && !matches!(self.trigger(&f.hdr), Trigger::Inactive | Trigger::Exit)
+            })
+        })
     }
 
     /// Whether the action is inside a type 0x0f item of this function.
@@ -3184,6 +3193,35 @@ mod tests {
         assert_eq!(after_release(functions::HOLD_LOOP), (7 * F, 8 * F));
         // What starts at the loop's last frame or its end is still run.
         assert_eq!(after_release(functions::HOLD_LOOP_SKIP), (12 * F, 15 * F));
+    }
+
+    #[test]
+    fn fast_actions_do_not_skip_the_blast_on_rocks() {
+        for speed in [1.0, 1.2, 1.5, 2.0] {
+            for start in 2..8 {
+                let mut bac = crate::scenario::demo_bac();
+                let types = &mut bac.entries[20].types;
+                types.push(BacTypeItems::Function(vec![BacFunction {
+                    hdr: hdr(start, 1),
+                    func_type: functions::BLOW_ROCKS,
+                    unk0a: 0,
+                    params: [0.0; 5],
+                }]));
+                types.push(BacTypeItems::TimeScale(vec![
+                    toki_formats::bac::BacTimeScale {
+                        hdr: hdr(0, 40),
+                        time_scale: speed,
+                    },
+                ]));
+                let mut a = MobAction::new(Arc::new(BacSet::with_chara(bac)));
+                a.start_action(20);
+                let blasts = (0..8).filter(|_| {
+                    a.advance();
+                    a.blows_rocks()
+                });
+                assert_eq!(blasts.count(), 1, "frame {start} at speed {speed}");
+            }
+        }
     }
 
     #[test]
