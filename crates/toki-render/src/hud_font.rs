@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use fontdue::{Font, FontSettings};
 
 /// The Latin letters of Zen Kaku Gothic New Bold.
-const FONT: &[u8] = include_bytes!("../assets/ZenKakuGothicNew-Bold-Latin.ttf");
+pub(crate) const FONT: &[u8] = include_bytes!("../assets/ZenKakuGothicNew-Bold-Latin.ttf");
 
 /// The game's letters are this much wider than those of the font.
 const STRETCH: f32 = 1.06;

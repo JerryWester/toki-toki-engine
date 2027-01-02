@@ -22,6 +22,7 @@ use crate::dialog;
 use crate::grip_pictures;
 use crate::hud::{Align, HudPlace, HudText, LAYOUT_WIDTH, Side, WHITE, layout_scale, to_screen};
 use crate::menu_motion::{FADE, MenuMotion, Moment, PAGE, Pose, WINDOW as WINDOW_MOTION};
+use crate::menu_placeholder;
 use crate::options::{self, Dialog, Emblem, Kind, Name, Options};
 use crate::select::{ShownButton, button_sprite};
 use crate::sprite::SpritePass;
@@ -230,7 +231,7 @@ pub fn hint_at(hints: &[PlacedHint], [x, y]: [f32; 2], size: (u32, u32)) -> Opti
 /// The game's pictures of its menus.
 #[derive(Debug, Clone)]
 pub struct MenuArt {
-    /// In the order of the constants from [`WINDOW`] to [`EMBLEM_DISC`], then the
+    /// In the order of the constants from [`WINDOW`] to [`OWN_EMBLEMS`], then the
     /// buttons.
     textures: Vec<RgbaImage>,
     /// The textures of the pictures of buttons and keys, by their number.
@@ -294,6 +295,9 @@ pub(crate) const EMBLEMS: usize = 25;
 pub(crate) const EMBLEM_DISC: usize = 27;
 /// The window in which the game's lists show what an item does.
 pub(crate) const DETAILS: usize = 28;
+/// The emblems that the game has no fitting picture for. They are drawn for the
+/// engine.
+pub(crate) const OWN_EMBLEMS: usize = 29;
 
 impl MenuArt {
     /// The files in `data1.cpk`.
@@ -332,6 +336,7 @@ impl MenuArt {
             let part = movie_textures(file, indices).map_err(|e| format!("{path}: {e}"))?;
             textures.extend(part);
         }
+        textures.push(menu_placeholder::own_emblems());
         let mut buttons = HashMap::new();
         let failed = |e: String| format!("{}: {e}", Self::PATHS[9]);
         let command = Emb::parse(command).map_err(|e| failed(e.to_string()))?;
@@ -362,6 +367,24 @@ impl MenuArt {
             }
         }
         Ok(Self { textures, buttons })
+    }
+
+    /// Simple pictures of the same sizes that are drawn for the engine, for a
+    /// menu without the game's files. Only the buttons of the hints have any.
+    pub fn placeholder() -> Self {
+        let mut textures = menu_placeholder::textures();
+        textures.push(menu_placeholder::own_emblems());
+        let mut buttons = HashMap::new();
+        for (number, image) in menu_placeholder::buttons() {
+            buttons.insert(number, textures.len());
+            textures.push(image);
+        }
+        Self { textures, buttons }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn textures(&self) -> &[RgbaImage] {
+        &self.textures
     }
 }
 

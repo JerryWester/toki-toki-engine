@@ -140,6 +140,12 @@ const MODES: [Line; 6] = [
     line("Close Game", "Return to the desktop.", Action::CloseGame),
 ];
 
+/// What the modes are called, with those of a battle and of one offline.
+#[cfg(test)]
+pub fn names() -> [Vec<&'static str>; 3] {
+    [&MODES[..], &BATTLE, &OFFLINE].map(|lines| lines.iter().map(|line| line.label).collect())
+}
+
 const BATTLE: [Line; 2] = [
     line(
         "Offline",

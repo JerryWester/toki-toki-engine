@@ -1,129 +1,60 @@
 import "./style.css";
-import init, { default_stage, list_stages, load_stage_from_cpk, start } from "./pkg/toki_app";
+import { open, restore } from "./dataFiles";
+import init, { start } from "./pkg/toki_app";
 
 const CANVAS_ID = "toki-canvas";
 
-async function boot(): Promise<void> {
-  const gpuStatus = document.getElementById("gpu-status");
-  const errorBanner = document.getElementById("error-banner");
-  const loadingOverlay = document.getElementById("loading-overlay");
-  const loadingTitle = document.getElementById("loading-title");
-  const loadingSubtitle = document.getElementById("loading-subtitle");
-  const hud = document.getElementById("hud");
-  const cpkInput = document.getElementById("cpk-input") as HTMLInputElement | null;
-  const cpkStatus = document.getElementById("cpk-status");
-  const stageSelect = document.getElementById("stage-select") as HTMLSelectElement | null;
+/** The page has nothing but the canvas, so a failure is written on it. */
+function fail(message: string): void {
+  const old = document.getElementById(CANVAS_ID);
+  // A canvas that WebGPU has used can't take text any more.
+  const canvas = document.createElement("canvas");
+  canvas.id = CANVAS_ID;
+  canvas.setAttribute("role", "img");
+  canvas.setAttribute("aria-label", message);
+  old?.replaceWith(canvas);
+  document.title = "Toki-Toki Engine — Error";
 
-  const showError = (msg: string) => {
-    if (gpuStatus) {
-      gpuStatus.textContent = "WebGPU Error";
-      gpuStatus.classList.add("badge-error");
+  const draw = (): void => {
+    const context = canvas.getContext("2d");
+    if (!context) return;
+    const scale = window.devicePixelRatio;
+    const [width, height] = [canvas.clientWidth, canvas.clientHeight];
+    [canvas.width, canvas.height] = [width * scale, height * scale];
+    context.scale(scale, scale);
+    context.fillStyle = "#f2f4f8";
+    context.font = "18px system-ui, sans-serif";
+    context.textAlign = "center";
+    const lines = [""];
+    for (const word of message.split(" ")) {
+      const line = `${lines[lines.length - 1]} ${word}`.trim();
+      if (context.measureText(line).width > Math.min(width - 48, 640)) lines.push(word);
+      else lines[lines.length - 1] = line;
     }
-    if (loadingTitle) {
-      loadingTitle.textContent = "WEBGPU UNAVAILABLE";
-    }
-    if (loadingSubtitle) {
-      loadingSubtitle.textContent = msg;
-    }
-    if (errorBanner) {
-      errorBanner.textContent = msg;
-      errorBanner.hidden = false;
-    }
+    lines.forEach((line, i) => {
+      context.fillText(line, width / 2, height / 2 + (i - (lines.length - 1) / 2) * 28);
+    });
   };
+  draw();
+  window.addEventListener("resize", draw);
+}
 
+async function boot(): Promise<void> {
   if (!("gpu" in navigator)) {
-    showError(
-      "WebGPU is not available in this browser. Try a recent Chromium, Edge, Firefox, or Safari release with WebGPU enabled.",
-    );
+    fail("This browser has no WebGPU. Try a recent Chrome, Edge, Firefox or Safari.");
     return;
   }
-
   try {
     await init();
-    start(CANVAS_ID);
-    if (gpuStatus) {
-      gpuStatus.textContent = "WebGPU Active • 60Hz";
-      gpuStatus.classList.add("badge-ok");
-    }
-  } catch (err) {
-    console.error("Failed to boot toki-toki-engine:", err);
-    showError(`Engine startup failed: ${String(err)}`);
-    return;
+    start(CANVAS_ID, {
+      restore,
+      open,
+      fail: (message: string) => fail(`The engine can't draw in this browser: ${message}`),
+    });
+  } catch (error) {
+    console.error("Failed to start the engine:", error);
+    fail(`The engine did not start: ${String(error)}`);
   }
-
-  let cpkFile: File | null = null;
-  let loadedStage = "";
-
-  /** Loads a stage and both fighters; false if it failed (the old stage stays). */
-  const loadStage = async (file: File, code: string, label: string): Promise<boolean> => {
-    if (cpkInput) cpkInput.disabled = true;
-    if (stageSelect) stageSelect.disabled = true;
-    if (loadingTitle) loadingTitle.textContent = "LOADING BATTLE…";
-    if (loadingSubtitle) {
-      loadingSubtitle.textContent = `Reading ${label}, Goku & Vegeta slices from ${file.name}…`;
-    }
-    if (cpkStatus) cpkStatus.textContent = `Loading ${label}…`;
-
-    try {
-      const summary = await load_stage_from_cpk(file, code);
-      loadedStage = code;
-      document.title = `Toki-Toki Engine — ${label}`;
-      if (loadingOverlay) loadingOverlay.hidden = true;
-      if (hud) hud.hidden = false;
-      if (cpkStatus) cpkStatus.textContent = `Loaded ${summary}`;
-      return true;
-    } catch (err) {
-      console.error("Battle asset load failed:", err);
-      if (loadingTitle) loadingTitle.textContent = "LOAD FAILED";
-      if (loadingSubtitle) loadingSubtitle.textContent = String(err);
-      if (cpkStatus) cpkStatus.textContent = `Could not load ${label}: ${String(err)}`;
-      return false;
-    } finally {
-      if (cpkInput) cpkInput.disabled = false;
-      if (stageSelect) {
-        stageSelect.disabled = stageSelect.options.length === 0;
-        if (loadedStage) stageSelect.value = loadedStage;
-      }
-    }
-  };
-
-  cpkInput?.addEventListener("change", async () => {
-    const file = cpkInput.files?.[0];
-    // Let the same file be picked again after a failed load.
-    cpkInput.value = "";
-    if (!file) return;
-
-    let stages: [string, string][];
-    try {
-      stages = await list_stages(file);
-    } catch (err) {
-      console.error("Reading the stage list failed:", err);
-      if (loadingTitle) loadingTitle.textContent = "LOAD FAILED";
-      if (loadingSubtitle) loadingSubtitle.textContent = String(err);
-      if (cpkStatus) cpkStatus.textContent = `Could not read ${file.name}: ${String(err)}`;
-      return;
-    }
-    // Keep the current stage when switching to an archive that has it.
-    const wanted = loadedStage || default_stage();
-    const [code, label] = stages.find(([c]) => c === wanted) ?? stages[0] ?? [wanted, wanted];
-    const previous = stageSelect ? [...stageSelect.options] : [];
-    stageSelect?.replaceChildren(...stages.map(([c, name]) => new Option(name, c)));
-    if (stageSelect) stageSelect.value = code;
-    if (await loadStage(file, code, label)) {
-      cpkFile = file;
-    } else if (cpkFile && stageSelect) {
-      stageSelect.replaceChildren(...previous);
-      stageSelect.value = loadedStage;
-    }
-  });
-
-  stageSelect?.addEventListener("change", async () => {
-    const option = stageSelect.selectedOptions[0];
-    if (!cpkFile || !option) return;
-    await loadStage(cpkFile, option.value, option.text);
-    // Give the keyboard back to the game.
-    document.getElementById(CANVAS_ID)?.focus();
-  });
 }
 
 void boot();

@@ -6,7 +6,6 @@ use std::sync::Arc;
 
 use toki_audio::bank::{AWB_HEADER, Bank};
 use toki_audio::battle::VOICE_SAMPLE;
-#[cfg(not(target_arch = "wasm32"))]
 use toki_audio::plan::SYSTEM;
 use toki_audio::plan::{BattleBanks, Contestant, SoundPlan};
 use toki_audio::talk::{QuestVoices, Talks};
@@ -150,7 +149,6 @@ pub async fn load(
 
 /// The sounds and the music of the character and stage select, and the music
 /// of the online menus.
-#[cfg(not(target_arch = "wasm32"))]
 pub async fn load_menu(source: &mut impl Source, language: VoiceLanguage) -> BattleBanks {
     let plan = SoundPlan::new("", &[], None, language);
     let mut banks = HashMap::new();

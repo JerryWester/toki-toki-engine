@@ -8,61 +8,6 @@
   </head>
   <body>
     <canvas id="toki-canvas"></canvas>
-
-    <!-- File card below the clock of the loading screen (hidden once CPK assets finish loading) -->
-    <div id="loading-overlay" role="status" aria-live="polite">
-      <div class="loading-card">
-        <p class="loading-eyebrow">TOKI-TOKI ENGINE</p>
-        <h2 id="loading-title">LOADING…</h2>
-        <p id="loading-subtitle" class="muted">
-          Select <code>orig/data.cpk</code> to stream stage &amp; fighter data in place.
-        </p>
-        <label class="file-btn loading-btn" for="cpk-input">Select orig/data.cpk</label>
-      </div>
-    </div>
-
-    <aside id="hud" aria-label="Engine HUD" hidden>
-      <header class="hud-header">
-        <h1>TOKI-TOKI ENGINE</h1>
-        <span id="gpu-status" class="badge">Initializing WebGPU…</span>
-      </header>
-
-      <div class="hud-section">
-        <div class="controls-grid">
-          <span>Free camera: <kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> Fly</span>
-          <span><kbd>Space</kbd>/<kbd>E</kbd> &amp; <kbd>C</kbd>/<kbd>Q</kbd> Up / Down</span>
-          <span><kbd>Mouse Drag</kbd> / <kbd>Arrows</kbd> Look</span>
-          <span><kbd>Shift</kbd> Fast &middot; <kbd>Alt</kbd> Slow</span>
-          <span><kbd>Scroll</kbd> Dolly &middot; <kbd>Home</kbd> Reset</span>
-          <span><kbd>Tab</kbd> Battle camera / free camera</span>
-        </div>
-      </div>
-
-      <div class="hud-section">
-        <div class="controls-grid">
-          <span>Fighter: <kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> Move</span>
-          <span>Mouse: <kbd>Left</kbd> Light &middot; <kbd>Right</kbd> Heavy &middot; <kbd>Middle</kbd> Lock on</span>
-          <span><kbd>Q</kbd> Ki blast &middot; <kbd>E</kbd> Guard &middot; <kbd>1</kbd> Scouter</span>
-          <span><kbd>Space</kbd> Jump/ascend &middot; <kbd>Alt</kbd> Descend</span>
-          <span><kbd>Shift</kbd> tap: step, hold: boost</span>
-          <span><kbd>F</kbd> Super menu &middot; <kbd>R</kbd> Ultimate menu</span>
-          <span><kbd>Y</kbd>/<kbd>H</kbd> Stamina break (light/heavy)</span>
-          <span>Click the picture to turn the camera with the mouse, <kbd>Esc</kbd> for the pause menu</span>
-        </div>
-        <pre id="command-debug" class="command-debug" aria-label="Command debug"></pre>
-      </div>
-
-      <div class="hud-section cpk-section">
-        <label class="stage-label" for="stage-select">Stage</label>
-        <select id="stage-select" class="stage-select" disabled></select>
-        <label class="file-btn" for="cpk-input">Switch data.cpk</label>
-        <p id="cpk-status" class="muted"></p>
-      </div>
-    </aside>
-
-    <input id="cpk-input" type="file" accept=".cpk" hidden />
-    <div id="error-banner" hidden></div>
-
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>
