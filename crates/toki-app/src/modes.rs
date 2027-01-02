@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use toki_audio::battle::MenuSound;
-use toki_net::{Leavers, RoomSettings, Rules, Sought, StageSelection};
+use toki_net::{Leavers, RoomSettings, Sought, StageSelection};
 use toki_render::menu::{Hint, Page as MenuPage};
 use toki_render::options::{Emblem, Kind, Options, Pushed, Row, Target, Value};
 use toki_render::quest_menu::{PAGES, QuestCard, QuestPage};
@@ -33,7 +33,7 @@ enum Page {
     Online,
     Direct,
     CreateRoom,
-    /// The teams of a room, if they are not of the usual sizes.
+    /// The teams of a room.
     RoomTeams,
     SearchRooms,
     Quests,
@@ -71,8 +71,8 @@ enum Action {
     Address,
     Connect,
     QuickMatch,
-    /// What a room of the player's own is like.
-    Rules,
+    /// Sets all teams to those of [`PRESETS`] that it shows.
+    Preset,
     /// Back from [`Page::RoomTeams`].
     TeamsDone,
     Stage,
@@ -230,9 +230,9 @@ const ONLINE: [Line; 4] = [
 
 const CREATE_ROOM: [Line; 8] = [
     line(
-        "Match Rules",
-        "You set the teams, and players choose theirs. Confirm Custom Teams to change their sizes.",
-        Action::Rules,
+        "Team Setup",
+        "Set how many teams there are and how large they are. Players choose their own in the room.",
+        Action::Open(Page::RoomTeams),
     ),
     line(
         "Stage Selection",
@@ -272,7 +272,12 @@ const CREATE_ROOM: [Line; 8] = [
 ];
 
 /// Those of teams that are not there are left out.
-const ROOM_TEAMS: [Line; 8] = [
+const ROOM_TEAMS: [Line; 9] = [
+    line(
+        "Preset",
+        "These are your teams now. Others can be chosen with left and right.",
+        Action::Preset,
+    ),
     line(
         "Number of Teams",
         "Every team fights all others. A room has places for up to six players.",
@@ -290,6 +295,8 @@ const ROOM_TEAMS: [Line; 8] = [
         Action::TeamsDone,
     ),
 ];
+/// How many each of the two teams of a preset has.
+const PRESETS: [usize; 3] = [1, 2, 3];
 const ROOM_TEAM_SIZE: &str =
     "Places in this team. Players choose their team in the room. All teams have six together.";
 
@@ -561,7 +568,7 @@ impl Page {
             Self::Online => "Online",
             Self::Direct => "Direct Connection",
             Self::CreateRoom => "Create Room",
-            Self::RoomTeams => "Teams of the Room",
+            Self::RoomTeams => "Team Setup",
             Self::SearchRooms => "Search Conditions",
             Self::Quests => "Quests",
             Self::QuestsOffline => "Offline",
@@ -658,9 +665,10 @@ pub struct ModeMenu {
     /// The player's own room for battles and for quests. The third one is no
     /// room, but holds the settings of a quest offline.
     plans: [Plan; 3],
-    /// The place of its rules in [`RULES`], and the teams for the last of them.
-    rules: usize,
+    /// The teams of the room for battles.
     room_teams: Vec<usize>,
+    /// The place in [`PRESETS`] of the one on show, which is not always in use.
+    preset: usize,
     /// What other rooms are searched for, for battles and for quests.
     conditions: [Conditions; 2],
     /// The arrow beside a value that was pushed last.
@@ -685,8 +693,8 @@ impl ModeMenu {
             address: String::new(),
             is_typing: false,
             plans: [Plan::default(), quest_plan(), quest_plan()],
-            rules: 0,
-            room_teams: vec![2, 1],
+            room_teams: vec![PRESETS[0]; 2],
+            preset: 0,
             conditions: [Sought::Battles, Sought::AnyQuest].map(|sought| Conditions {
                 sought,
                 ..Conditions::default()
@@ -780,24 +788,23 @@ impl ModeMenu {
         }
     }
 
-    /// Gives the room the teams of its rules, and no more places for invited
+    /// Gives the room the teams that were set for it, and no more places for invited
     /// players than there are for guests.
     fn note_room_teams(&mut self) {
-        let sizes = match RULES[self.rules].0 {
-            Rules::Single => &[1, 1][..],
-            Rules::Double => &[2, 2],
-            Rules::Triple => &[3, 3],
-            Rules::Custom => &self.room_teams,
-        };
         let settings = &mut self.plans[0].settings;
         settings.teams = Default::default();
-        for (team, &size) in settings.teams.iter_mut().zip(sizes) {
+        for (team, &size) in settings.teams.iter_mut().zip(&self.room_teams) {
             *team = size as u8;
         }
         for plan in &mut self.plans {
             let settings = &mut plan.settings;
             settings.reserved = settings.reserved.min(guests(settings));
         }
+    }
+
+    /// Whether the selected row shows a preset that the teams don't follow.
+    fn has_new_preset(&self) -> bool {
+        self.line().action == Action::Preset && self.room_teams != [PRESETS[self.preset]; 2]
     }
 
     fn line(&self) -> &'static Line {
@@ -828,10 +835,10 @@ impl ModeMenu {
             text => text.to_owned(),
         };
         match action {
-            Action::Rules => Value::Choice(match RULES[self.rules].0 {
-                Rules::Custom => teams_text(self.room_teams.iter().copied()).into(),
-                _ => RULES[self.rules].1.into(),
-            }),
+            Action::Open(Page::RoomTeams) => {
+                Value::Text(teams_text(self.room_teams.iter().copied()))
+            }
+            Action::Preset => Value::Choice(teams_text([PRESETS[self.preset]; 2]).into()),
             Action::Stage => Value::Choice(match settings.stage {
                 StageSelection::HostPick => "Host Pick".into(),
                 StageSelection::Random => "Random".into(),
@@ -932,6 +939,10 @@ impl ModeMenu {
             .into(),
             false => match (self.problem, quest) {
                 (None, Some(number)) => format!("{}.", quest_list::full_title(number)).into(),
+                (None, None) if self.has_new_preset() => {
+                    let preset = teams_text([PRESETS[self.preset]; 2]);
+                    format!("Confirm to set the teams to {preset}.").into()
+                }
                 (problem, _) => problem.unwrap_or(self.line().description).into(),
             },
         };
@@ -1128,9 +1139,10 @@ impl ModeMenu {
                 settings.policy = policy.rem_euclid(POLICIES.len() as i32) as u8;
                 true
             }
-            Action::Rules => {
-                let next = self.rules as i32 + by;
-                self.rules = next.rem_euclid(RULES.len() as i32) as usize;
+            // Only confirming it changes the teams.
+            Action::Preset => {
+                let next = self.preset as i32 + by;
+                self.preset = next.rem_euclid(PRESETS.len() as i32) as usize;
                 true
             }
             Action::Stage => {
@@ -1256,9 +1268,9 @@ impl ModeMenu {
 
     fn confirm(&mut self) -> Option<Choice> {
         let choice = match self.line().action {
-            Action::Rules if RULES[self.rules].0 == Rules::Custom => {
-                self.before.push((self.page, self.selected));
-                (self.page, self.selected) = (Page::RoomTeams, 0);
+            Action::Preset => {
+                self.room_teams = vec![PRESETS[self.preset]; 2];
+                self.note_room_teams();
                 None
             }
             Action::TeamsDone => {
@@ -1269,12 +1281,16 @@ impl ModeMenu {
             Action::Open(page) => {
                 self.before.push((self.page, self.selected));
                 (self.page, self.selected) = (page, 0);
+                // It begins with the one in use, if there is one.
+                let now = PRESETS
+                    .iter()
+                    .position(|&size| self.room_teams == [size; 2]);
+                self.preset = now.unwrap_or(self.preset);
                 None
             }
             Action::Player
             | Action::TeamCount
             | Action::TeamSize(_)
-            | Action::Rules
             | Action::Stage
             | Action::Policy
             | Action::Unrestricted
@@ -1355,6 +1371,7 @@ impl ModeMenu {
 
 #[cfg(test)]
 mod tests {
+    use toki_net::Rules;
     use toki_sim::input::pad;
 
     use super::*;
@@ -1695,21 +1712,31 @@ mod tests {
         }
         assert_eq!(menu.page, Page::CreateRoom);
         let value = |menu: &ModeMenu, row: usize| menu.options().rows[row].value.clone();
-        assert_eq!(value(&menu, 0), Value::Choice("1 vs 1".into()));
-        // The last of the rules has teams of its own, on their own page.
-        tap(&mut menu, KeyCode::KeyA);
-        assert_eq!(value(&menu, 0), Value::Choice("2 vs 1".into()));
-        for key in [KeyCode::Enter, KeyCode::KeyD, KeyCode::KeyS, KeyCode::KeyD] {
+        assert_eq!(value(&menu, 0), Value::Text("1 vs 1".into()));
+        // The teams have their own page.
+        for key in [KeyCode::KeyD, KeyCode::Enter] {
             assert_eq!(tap(&mut menu, key), None);
         }
         assert_eq!(menu.page, Page::RoomTeams);
+        assert_eq!(menu.room_teams, [1, 1]);
+        // Three fighters in the first one, then a third team.
+        for key in [
+            KeyCode::KeyS,
+            KeyCode::KeyS,
+            KeyCode::KeyD,
+            KeyCode::KeyD,
+            KeyCode::KeyW,
+            KeyCode::KeyD,
+        ] {
+            assert_eq!(tap(&mut menu, key), None);
+        }
         assert_eq!(menu.room_teams, [3, 1, 1]);
         assert_eq!(menu.teams, [2, 2], "those of offline battles are others");
         tap(&mut menu, KeyCode::KeyW);
         tap(&mut menu, KeyCode::KeyW);
         assert_eq!(tap(&mut menu, KeyCode::Enter), None);
         assert_eq!((menu.page, menu.selected), (Page::CreateRoom, 0));
-        assert_eq!(value(&menu, 0), Value::Choice("3 vs 1 vs 1".into()));
+        assert_eq!(value(&menu, 0), Value::Text("3 vs 1 vs 1".into()));
         for key in [
             // A random stage.
             KeyCode::KeyS,
@@ -1754,9 +1781,12 @@ mod tests {
         assert_eq!((plan.settings, &*plan.password), (wanted, "Capsule 1"));
         // A smaller room has fewer places to keep.
         menu.selected = 0;
-        tap(&mut menu, KeyCode::KeyD);
+        tap(&mut menu, KeyCode::Enter);
+        assert_eq!(value(&menu, 0), Value::Choice("1 vs 1".into()));
+        tap(&mut menu, KeyCode::Enter);
         assert_eq!(menu.plans[0].settings.sizes().collect::<Vec<_>>(), [1, 1]);
         assert_eq!(menu.plans[0].settings.reserved, 1);
+        tap(&mut menu, KeyCode::Escape);
 
         // The search has its own choices.
         tap(&mut menu, KeyCode::Escape);
@@ -1889,6 +1919,40 @@ mod tests {
         // What was typed for a battle is not for a quest.
         menu.conditions[0].code = "K7M2QX".to_owned();
         assert_eq!(menu.conditions().code, "");
+    }
+
+    #[test]
+    fn a_preset_sets_the_teams_once_it_is_confirmed() {
+        let mut menu = ModeMenu::new(Vec::new());
+        menu.page = Page::CreateRoom;
+        tap(&mut menu, KeyCode::Enter);
+        let description = |menu: &ModeMenu| menu.options().description.to_string();
+        assert_eq!(description(&menu), ROOM_TEAMS[0].description);
+        let sizes = |menu: &ModeMenu| menu.plans[0].settings.sizes().collect::<Vec<_>>();
+        for (preset, before) in [([2, 2], [1, 1]), ([3, 3], [2, 2]), ([1, 1], [3, 3])] {
+            tap(&mut menu, KeyCode::KeyD);
+            let text = teams_text(preset);
+            assert_eq!(
+                menu.value(Action::Preset),
+                Value::Choice(text.clone().into())
+            );
+            assert_eq!(sizes(&menu), before);
+            assert!(description(&menu).contains(&text));
+            tap(&mut menu, KeyCode::Enter);
+            assert_eq!((menu.page, menu.selected), (Page::RoomTeams, 0));
+            assert_eq!(sizes(&menu), preset);
+            assert_eq!(description(&menu), ROOM_TEAMS[0].description);
+        }
+        // One that was set by hand is on show when the page opens.
+        menu.room_teams = vec![2, 2];
+        tap(&mut menu, KeyCode::Escape);
+        tap(&mut menu, KeyCode::Enter);
+        assert_eq!(description(&menu), ROOM_TEAMS[0].description);
+        // The same one again, after a change by hand.
+        menu.room_teams = vec![1, 4, 1];
+        assert!(description(&menu).contains("2 vs 2"));
+        tap(&mut menu, KeyCode::Enter);
+        assert_eq!(sizes(&menu), [2, 2]);
     }
 
     #[test]
