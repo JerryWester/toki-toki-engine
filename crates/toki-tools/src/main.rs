@@ -854,7 +854,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             for c in aur.charas.iter().take(20) {
                 println!(
                     "  chara id={:<3} costume={:<2} aura={:<2} glare={}",
-                    c.chara_id, c.costume, c.aura_id, c.glare
+                    c.chara_id, c.costume, c.aura_id, c.is_lasting
                 );
             }
         }
@@ -1320,6 +1320,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         }
                                     }
                                     _ => {}
+                                }
+                            }
+                        }
+                    }
+                    PoolKind::Light => {
+                        for f in pool.elements.get(res).iter().flat_map(|e| &e.files) {
+                            let Ok(data) = cpk.read(&format!("{dir}{}", f.name)) else {
+                                continue;
+                            };
+                            let ema = EmaFile::parse(&data)?;
+                            for mot in ema.motions.iter().flatten() {
+                                println!("    {} {}: {} frames", f.name, mot.name, mot.frame_count);
+                                for t in &mot.tracks {
+                                    let keys = t.keys.iter().map(|k| (k.frame, k.value));
+                                    println!(
+                                        "      comp={} axis={} interp={} {:?}",
+                                        t.component,
+                                        t.axis,
+                                        t.interp,
+                                        keys.collect::<Vec<_>>()
+                                    );
                                 }
                             }
                         }

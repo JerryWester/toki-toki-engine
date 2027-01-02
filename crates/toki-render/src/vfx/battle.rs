@@ -208,6 +208,13 @@ const SHOT_NODES: [&str; 6] = ["ROOT", "TRS", "NULL_0", "NULL_1", "NULL_2", "NUL
 /// How far a rollback goes back at most, in ticks, with room to spare.
 const ROLLBACK_TICKS: u64 = 16;
 
+/// How much stronger than its file says the light of a Super Saiyan's aura falls on fighters.
+///
+/// Measured, not read: in five screenshots of the unmodified game, Goku's clothes get a light of
+/// the aura's colour, of a strength of 1.3, where the file of the light says 0.50 to 0.55. What
+/// makes it stronger in the game is not known, nor whether it holds for other forms.
+const SUPER_SAIYAN_LIGHT: f32 = 2.5;
+
 /// The aura of a boost or, without one, of a transformation.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct ShownAura {
@@ -216,23 +223,39 @@ struct ShownAura {
     preset: u32,
 }
 
-/// The aura of a fighter that has `own` as its preset.
+/// The aura that belongs to a character in its costume.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+struct OwnAura {
+    /// The preset of `aura_setting.aur`.
+    preset: u32,
+    /// It shows all the time and not only with a boost or transformation (`+0xc` in the class
+    /// at `Mob +0xa00`).
+    is_lasting: bool,
+}
+
+/// The aura of a fighter that has `own` as its own one.
 ///
 /// The states that a status holds it in have none (0x140102810).
-fn aura_of(fighter: &Fighter, own: u32) -> Option<ShownAura> {
+fn aura_of(fighter: &Fighter, own: OwnAura) -> Option<ShownAura> {
     if fighter.state.id.holds() {
         return None;
     }
     let is_boost = fighter.has_boost_aura();
-    (is_boost || fighter.form().is_some()).then(|| ShownAura {
+    (is_boost || own.is_lasting || fighter.form().is_some()).then(|| ShownAura {
         is_boost,
-        preset: aura_preset(fighter, own),
+        preset: aura_preset(fighter, own.preset),
     })
 }
 
 fn aura_preset(fighter: &Fighter, own: u32) -> u32 {
     let form = fighter.form().and_then(|f| form_aura(f.kind()));
     form.unwrap_or(own)
+}
+
+/// Whether it is the aura of Super Saiyan 1, 2 or 3 at rest.
+fn has_strong_light(aura: ShownAura) -> bool {
+    let of_form = |kind| form_aura(kind) == Some(aura.preset);
+    !aura.is_boost && (0..=2).any(of_form)
 }
 
 /// The effects to stop and those to start when one aura takes the place of
@@ -324,11 +347,11 @@ struct WatchedFighter {
     clash_due: Option<Vec3>,
     /// The effects end with the next frame that is drawn.
     effects_end: bool,
-    aura_id: u32,
+    own_aura: OwnAura,
     chara_vfx_id: i32,
     /// Both for each character that the fighter can be, by the stage of its
     /// awoken skill or `None` for itself.
-    charas: Vec<(Option<i16>, u32, i32)>,
+    charas: Vec<(Option<i16>, OwnAura, i32)>,
 }
 
 /// An assist whose effects show.
@@ -350,8 +373,8 @@ impl WatchedFighter {
     /// Takes the effects of the character that the fighter is now.
     fn become_chara(&mut self, stage: Option<i16>) {
         let found = self.charas.iter().find(|(s, ..)| *s == stage);
-        if let Some(&(_, aura_id, chara_vfx_id)) = found {
-            (self.aura_id, self.chara_vfx_id) = (aura_id, chara_vfx_id);
+        if let Some(&(_, own_aura, chara_vfx_id)) = found {
+            (self.own_aura, self.chara_vfx_id) = (own_aura, chara_vfx_id);
         }
     }
 }
@@ -385,7 +408,7 @@ impl Default for WatchedFighter {
             clash_spark: None,
             clash_due: None,
             effects_end: false,
-            aura_id: 0,
+            own_aura: OwnAura::default(),
             is_away: false,
             chara_vfx_id: -1,
             charas: Vec::new(),
@@ -655,14 +678,13 @@ impl BattleVfxObserver {
         costume: u32,
         chara_vfx_id: i32,
     ) {
-        let aura_id = self
-            .aur
-            .as_ref()
-            .and_then(|a| a.aura_id_for_chara(chara_cms_id, costume))
-            .unwrap_or(0);
+        let own_aura = self.aur.as_ref().map_or(OwnAura::default(), |a| OwnAura {
+            preset: a.aura_id_for_chara(chara_cms_id, costume).unwrap_or(0),
+            is_lasting: a.has_lasting_aura(chara_cms_id, costume),
+        });
         let entry = self.watched.entry(fighter_id).or_default();
         entry.charas.retain(|(s, ..)| *s != stage);
-        entry.charas.push((stage, aura_id, chara_vfx_id));
+        entry.charas.push((stage, own_aura, chara_vfx_id));
         entry.become_chara(None);
     }
 
@@ -976,7 +998,7 @@ impl BattleVfxObserver {
         let cur_action = fighter.mob_action.action_id();
         let cur_frame = fighter.mob_action.raw_frame();
 
-        let (prev_frame, aura_id) = {
+        let (prev_frame, own_aura) = {
             let w = self.watched.entry(fighter.id).or_default();
             let prev = if w.action_id != cur_action {
                 w.action_id = cur_action;
@@ -987,7 +1009,7 @@ impl BattleVfxObserver {
                 w.last_frame
             };
             w.last_frame = cur_frame;
-            (prev, w.aura_id)
+            (prev, w.own_aura)
         };
 
         if let Some(w) = self.watched.get_mut(&fighter.id)
@@ -1006,7 +1028,7 @@ impl BattleVfxObserver {
             vfx.stop_effect(fighter.id, None, None, -1);
         }
 
-        let preset = aura_preset(fighter, aura_id);
+        let preset = aura_preset(fighter, own_aura.preset);
         self.observe_action(
             world,
             fighter_idx,
@@ -1019,7 +1041,7 @@ impl BattleVfxObserver {
         );
         // A form's aura comes after the effects of the action that begins it. Its color fade
         // would end with theirs otherwise (`OwnerColorFades::push`).
-        self.observe_aura(fighter, aura_id, owners, camera, vfx);
+        self.observe_aura(fighter, own_aura, owners, camera, vfx);
         self.observe_ki_blast_hold(fighter, owners, camera, vfx);
         self.observe_buff(fighter, owners, camera, vfx);
         self.observe_super_soul(fighter, owners, camera, vfx);
@@ -1155,7 +1177,7 @@ impl BattleVfxObserver {
     fn observe_aura(
         &mut self,
         fighter: &Fighter,
-        own: u32,
+        own: OwnAura,
         owners: &HashMap<u32, VfxOwnerState>,
         camera: &VfxCamera,
         vfx: &mut VfxSystem,
@@ -1169,7 +1191,8 @@ impl BattleVfxObserver {
             return;
         }
         if old != aura {
-            let glow = aura.filter(|a| !a.is_boost);
+            // The lasting aura of a costume begins none.
+            let glow = aura.filter(|a| !a.is_boost && fighter.form().is_some());
             match glow.and_then(|a| aura_screen_effect(a.preset)) {
                 Some(id) => self.screen.play_aura(id, fighter.id),
                 None => self.screen.stop_aura(fighter.id),
@@ -1205,6 +1228,12 @@ impl BattleVfxObserver {
                 owners,
                 camera,
             );
+        }
+        // The lasting auras of costumes use the same effects, but not this strength.
+        if let Some(aura) = aura.filter(|&a| has_strong_light(a) && fighter.form().is_some()) {
+            for effect_id in aura_parts(aura).into_iter().filter_map(effect) {
+                vfx.set_chara_light_strength(fighter.id, (0, 1), effect_id, SUPER_SAIYAN_LIGHT);
+            }
         }
         for effect_id in hiding.into_iter().filter_map(effect) {
             vfx.set_effect_unseen(fighter.id, (0, 1), effect_id, unseen);
@@ -2089,6 +2118,14 @@ mod tests {
         let [_, starts] = aura_change(form, aura(false, 6));
         assert_eq!(starts, [(5, HENSHIN_END), (6, HENSHIN_START)]);
         assert_eq!(aura_change(form, None)[1], [(5, HENSHIN_END)]);
+    }
+
+    #[test]
+    fn only_super_saiyans_at_rest_have_a_strong_light() {
+        let is_strong = |is_boost, preset| has_strong_light(ShownAura { is_boost, preset });
+        assert!([5, 6, 7].into_iter().all(|preset| is_strong(false, preset)));
+        assert!(!is_strong(true, 5), "a boost");
+        assert!(!is_strong(false, 13), "Kaioken");
     }
 
     #[test]

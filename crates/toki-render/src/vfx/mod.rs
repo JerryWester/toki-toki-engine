@@ -907,6 +907,22 @@ impl VfxSystem {
         }
     }
 
+    /// Makes the lights of an effect of a fighter stronger or weaker for fighters.
+    pub fn set_chara_light_strength(
+        &mut self,
+        owner_id: u32,
+        package_key: (i16, i32),
+        effect_id: u32,
+        strength: f32,
+    ) {
+        let wanted = (Some(owner_id), package_key, effect_id);
+        for l in &mut self.lights {
+            if (l.transform.owner_id, l.package_key, l.effect_id) == wanted {
+                l.chara_strength = strength;
+            }
+        }
+    }
+
     /// `Effect::vf09`: keeps effects from following their owner for some frames.
     pub fn hold_effect(
         &mut self,
