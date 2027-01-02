@@ -28,9 +28,9 @@ which is **Player Name** in the options, under Online Settings.
 
 The host decides about the room:
 
-- **Match Rules**: 1 vs 1, 2 vs 2, 3 vs 3, or Custom Teams with two to six teams of
-  any size. The host only sets the sizes. Players choose their own team in the
-  room.
+- **Team Setup** opens a page for two to six teams of any size. **Preset** at its
+  top goes through 1 vs 1, 2 vs 2 and 3 vs 3, and confirming one sets the teams to
+  it. The host only sets the sizes. Players choose their own team in the room.
 - **Stage Selection**: with Host Pick, only the host chooses a stage. With Random,
   everybody does, and a lot decides whose it is, as in a quick match.
 - **Gameplay Policy** is one of the game's seven, such as "Beginners Only". It

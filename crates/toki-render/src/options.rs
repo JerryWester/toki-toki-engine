@@ -363,13 +363,13 @@ const CREATOR_ARROWS: [f32; 2] = [463.0, 703.0];
 const TEAMS: Form = Form {
     window: [64.0, 96.0, 530.0],
     height: 152.0,
-    shown: 8,
+    shown: 9,
     plate: [121.0, 404.0],
     light: 220.0,
     text: 141.3,
     first: 190.0,
     value: 425.0,
-    scroll: [530.0, 171.0, 449.0],
+    scroll: [530.0, 171.0, 483.0],
 };
 const TEAMS_VALUE_WIDTH: f32 = 130.0;
 const TEAMS_ARROWS: [f32; 2] = [353.0, 497.0];
@@ -2420,7 +2420,7 @@ mod tests {
                 (Kind::Training, 5),
                 (Kind::Creator, 16),
                 (Kind::List, 300),
-                (Kind::Teams, 8),
+                (Kind::Teams, 9),
                 (Kind::Rooms, 6),
             ] {
                 let mut page = page(kind, count, Value::None);
