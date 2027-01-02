@@ -6,12 +6,13 @@
 //! button looks is up to a [`ButtonSet`]: another control scheme needs a set of
 //! its own here and nothing else.
 
+use toki_formats::dds::RgbaImage;
 use toki_formats::skill::SkillType;
 use toki_sim::input::pad;
 use toki_sim::pad::ButtonMap;
 
 use crate::grip_pictures;
-use crate::menu::Buttons;
+use crate::menu::{Buttons, movie_textures};
 
 /// A direction of a stick or the D-pad.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -223,6 +224,15 @@ pub(crate) fn font_pictures() -> impl Iterator<Item = (u16, usize)> {
     let numbers = numbers.chain((1..=5).filter_map(star_picture));
     let numbers = numbers.chain([SOUL_PICTURE]);
     numbers.map(|number| (number, usize::from(number - FONT)))
+}
+
+/// Every picture that a text can hold, and the plus sign, by their numbers, from
+/// `sysfont01_ab.iggytex`.
+pub(crate) fn button_pictures(font: &[u8]) -> Result<Vec<(u16, RgbaImage)>, String> {
+    let (numbers, indices): (Vec<_>, Vec<_>) = font_pictures().chain([PLUS]).unzip();
+    let pictures = movie_textures(font, &indices)?;
+    let grips = grip_pictures::all().map(|(_, number, image)| (number, image));
+    Ok(numbers.into_iter().zip(pictures).chain(grips).collect())
 }
 
 /// Every button of an Xbox pad with the number of its picture in the menus, of

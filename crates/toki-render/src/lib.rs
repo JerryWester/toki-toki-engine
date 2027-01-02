@@ -14,6 +14,7 @@ mod dialog;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod display;
 pub mod distortion;
+pub mod dual_hud;
 pub mod frame_data;
 pub mod game_shader;
 pub mod gauge;
@@ -49,6 +50,7 @@ mod secondary;
 pub mod select;
 pub mod shadow;
 pub mod skill_palette;
+pub mod split;
 pub mod sprite;
 pub mod sspl;
 pub mod stage;
@@ -76,7 +78,7 @@ use toki_formats::menu_camera::MenuCamera;
 use toki_formats::spm::{Spm, SpmColorCorrection};
 use toki_formats::stage::{StageAsset, StageLighting};
 use toki_formats::wgsl_cache::WgslCache;
-use toki_sim::{BattleCamera, BattleWorld, ButtonMap, FIGHTER_HALF_HEIGHT, Fighter};
+use toki_sim::{BattleCamera, BattleWorld, ButtonMap, FIGHTER_HALF_HEIGHT, Fighter, SplitView};
 
 use crate::camera::{CameraUniform, SceneTargets, SceneView};
 use crate::chara::{ActionBlend, CharaGpu, CharaPipeline};
@@ -85,6 +87,7 @@ use crate::combo_counter::{ComboCounter, ComboCounterArt};
 use crate::cut_in::{CutInArt, CutIns};
 use crate::demo_text::DemoTextArt;
 use crate::distortion::DistortionPass;
+use crate::dual_hud::{DualHud, DualHudArt};
 use crate::game_shader::GameShaderCache;
 use crate::gauge::{GaugeArt, Gauges};
 use crate::heat_haze::HeatHazePass;
@@ -107,6 +110,7 @@ use crate::screen_reflection::ScreenReflection;
 use crate::select::{SelectArt, SelectPass, SelectView};
 use crate::shadow::{ShadowFrame, ShadowMap};
 use crate::skill_palette::{SkillPalette, SkillPaletteArt};
+use crate::split::{SplitLineArt, SplitPass};
 use crate::sprite::SpritePass;
 use crate::sspl::{SsplPass, has_stage_lights};
 use crate::stage::StageGpu;
@@ -192,6 +196,8 @@ pub struct Renderer {
     shows_frame_data: bool,
     cut_ins: Option<(CutIns, SpritePass)>,
     demo_text: Option<(DemoTextArt, SpritePass)>,
+    /// The pass is there once the art is.
+    dual_hud: (DualHud, Option<SpritePass>),
     /// What casts say in a quest, with the sizes of the textures.
     talk: Option<(TalkArt, Vec<[u32; 2]>, SpritePass)>,
     quest_result: Option<QuestResultLayer>,
@@ -210,6 +216,8 @@ pub struct Renderer {
     /// For a battle inside of a menu: leaves out everything that lies over it,
     /// and the marks of a beating on the fighters.
     is_bare: bool,
+    split: SplitPass,
+    split_line: Option<(SplitLineArt, SpritePass)>,
 }
 
 /// The formats besides `format` that the views of a target have.
@@ -222,6 +230,15 @@ fn gamma_view_formats(
     } else {
         vec![gamma_format]
     }
+}
+
+fn projection_of(camera: &BattleCamera, aspect: f32) -> Mat4 {
+    glam::camera::lh::proj::directx::perspective(
+        camera.fov_y_radians,
+        aspect.max(0.1),
+        camera.near,
+        camera.far,
+    )
 }
 
 /// What one part of the HUD draws.
@@ -385,6 +402,7 @@ impl Renderer {
         let (width, height) = (config.width, config.height);
         let (depth_view, depth_only_view) = create_depth_views(&device, width, height);
 
+        let split = SplitPass::new(&device, config.format, gamma_format);
         let lighting = SceneLighting::default();
         let mut post = PostPass::new(&device, config.format, width, height);
         post.set_color_correction(&queue, post::color_correction(&lighting.color_correction));
@@ -510,6 +528,7 @@ impl Renderer {
             shows_frame_data: false,
             cut_ins: None,
             demo_text: None,
+            dual_hud: Default::default(),
             talk: None,
             quest_result: None,
             white,
@@ -521,6 +540,8 @@ impl Renderer {
             hud_edge,
             gamma_format,
             is_bare: false,
+            split,
+            split_line: None,
         }
     }
 
@@ -722,6 +743,19 @@ impl Renderer {
         self.demo_text = Some((art, pass));
     }
 
+    /// Draws the banner of DUAL ultimates with the game's art from now on.
+    pub fn set_dual_hud_art(&mut self, art: DualHudArt) {
+        let pass = SpritePass::new(&self.device, &self.queue, self.gamma_format, &art.textures);
+        self.dual_hud.0.set_art(art);
+        self.dual_hud.1 = Some(pass);
+    }
+
+    /// Draws the line of split pictures with the game's art from now on.
+    pub fn set_split_line_art(&mut self, art: SplitLineArt) {
+        let pass = SpritePass::new(&self.device, &self.queue, self.gamma_format, &art.textures);
+        self.split_line = Some((art, pass));
+    }
+
     /// Shows what is said in a quest, until the next battle.
     pub fn set_talk_art(&mut self, art: Option<TalkArt>) {
         self.talk = art.map(|art| {
@@ -867,6 +901,7 @@ impl Renderer {
         if let Some((displays, _)) = &mut self.training_hud {
             displays.restart();
         }
+        self.dual_hud.0.restart();
         if let Some((cut_ins, _)) = &mut self.cut_ins {
             cut_ins.restart();
         }
@@ -1176,6 +1211,19 @@ impl Renderer {
             self.draw_select(target);
             return;
         }
+        self.scouter.update(world, player);
+        if self.stage.is_some() {
+            match camera.split.as_deref() {
+                None => {
+                    self.split.clear();
+                    self.draw_scene(target, world, camera, player, true);
+                }
+                Some(split) => self.draw_sides(target, world, split, player),
+            }
+            if self.is_bare {
+                return;
+            }
+        }
         let view = &target.create_view(&wgpu::TextureViewDescriptor::default());
         let aspect = self.config.width as f32 / self.config.height.max(1) as f32;
 
@@ -1185,420 +1233,10 @@ impl Renderer {
                 label: Some("toki-render-encoder"),
             });
 
-        self.scouter.update(world, player);
-        let through_scouter = self.scouter.is_on();
-        let mut lighting = self.lighting;
-        if let Some((fog, colors)) = self.scouter_filter.filter(|_| through_scouter) {
-            (lighting.fog, lighting.color_correction) = (fog, colors);
-        }
-
-        if let Some(stage) = &mut self.stage {
+        if self.stage.is_some() {
+            let through_scouter = self.scouter.is_on();
             let view_matrix = camera.view();
-            let projection = glam::camera::lh::proj::directx::perspective(
-                camera.fov_y_radians,
-                aspect.max(0.1),
-                camera.near,
-                camera.far,
-            );
-            let scene = SceneView {
-                view: view_matrix,
-                projection,
-                eye: camera.eye,
-                shadow: ShadowFrame::new(
-                    &lighting.shadow,
-                    lighting.stage_light.direction,
-                    view_matrix,
-                    projection,
-                    camera.eye,
-                    camera.target,
-                ),
-                lighting: &lighting,
-                time: world.elapsed_seconds(),
-                screen: (self.config.width, self.config.height),
-                overrides: &[],
-            };
-            let cam_uniform = CameraUniform::new(&scene);
-            self.queue
-                .write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&cam_uniform));
-            if let Some(rocks) = &mut self.rocks {
-                rocks.retire(projection * view_matrix);
-                let places: Vec<_> = rocks.places().collect();
-                stage.place_rocks(&self.device, &self.queue, &places);
-            }
-            stage.update_game_constants(&self.queue, &scene);
-            stage.update_particles(&self.queue, &mut encoder, &scene, world.tick);
-
-            // Update skinned character pose buffers (XV2 #EAN animations run at 60 fps).
-            let anim_frame = world.elapsed_seconds() * 60.0;
-            let mut vfx_owners: HashMap<u32, VfxOwnerState> = HashMap::new();
-            for fighter in &world.fighters {
-                let clip = fighter.mob_action.current_clip();
-                let borrowed = fighter.grab_anim_owner().and_then(|owner_id| {
-                    let ean = self.characters.get(&owner_id)?.ean(clip?.0)?;
-                    Some((owner_id, ean))
-                });
-                if let Some(chara) = self.characters.get_mut(&fighter.id) {
-                    chara.become_chara(fighter.form().and_then(|f| f.chara()));
-                    chara.wear(fighter.form().and_then(|f| f.part_set()));
-                    chara.use_form_skills(fighter.mob_action.has_form_skills());
-                    let toon_table = fighter.mob_action.toon_table();
-                    chara.set_toon_table(&self.device, &self.queue, toon_table);
-                    let yaw = (-fighter.facing.x).atan2(-fighter.facing.z);
-                    let feet = fighter.feet() + Vec3::Y * fighter.raise();
-                    let stand = Quat::from_rotation_y(yaw) * Quat::from_rotation_z(fighter.lean);
-                    let turn = stand * Quat::from_rotation_x(fighter.body_pitch());
-                    let stand = Mat4::from_rotation_translation(stand, feet);
-                    let blend = ActionBlend {
-                        weight: fighter.mob_action.blend_weight(),
-                        root_shift: fighter.mob_action.root_shift(),
-                        tail: fighter.mob_action.tail_pose(),
-                        faces: fighter.mob_action.face_poses(),
-                        gaze: fighter.mob_action.gaze(),
-                    };
-                    let frame = match clip {
-                        Some((ean_type, index, frame, flags))
-                            if index >= 0
-                                && chara.play_action_clip_with_owner(
-                                    ean_type,
-                                    index as usize,
-                                    flags,
-                                    blend,
-                                    borrowed,
-                                ) =>
-                        {
-                            frame
-                        }
-                        _ => anim_frame,
-                    };
-                    chara.set_tick(self.has_physics.then_some(world.tick));
-                    let model = chara.update_pose(
-                        &self.queue,
-                        stand,
-                        fighter.body_pitch(),
-                        fighter.mob_action.chest_bend(),
-                        frame,
-                    );
-                    let bones = chara.bone_world_matrices();
-                    vfx_owners.insert(
-                        fighter.id,
-                        VfxOwnerState {
-                            world_matrix: model,
-                            rotation: quat_from_basis(model),
-                            position: fighter.position,
-                            forward: fighter.facing.normalize_or(Vec3::NEG_Z),
-                            up: (turn * Vec3::Y).normalize_or(Vec3::Y),
-                            ground_height: fighter.position.y
-                                - FIGHTER_HALF_HEIGHT
-                                - fighter.altitude(),
-                            scale: Vec3::ONE,
-                            time_scale: fighter.mob_action.anim_speed().max(0.0),
-                            bone_offsets: chara.bone_offsets(&bones),
-                            bones,
-                        },
-                    );
-                }
-            }
-
-            vfx_owners.extend(shot_owners(world));
-            vfx_owners.extend(self.vfx_observer.stage_owners());
-            let assists = self.vfx_observer.assist_owners(world, &vfx_owners);
-            vfx_owners.extend(assists);
-
-            // Observe battle triggers & advance VFX before updating character shader constants
-            // so `#ECF` ColorFade and BAC Type `0x17` scanline slicing apply on the same frame.
-            let vfx_camera = VfxCamera::from_view_proj(view_matrix, projection, camera.eye);
-            self.vfx_observer.viewer = world.fighters.get(player).map(|f| f.id);
-            self.vfx_observer
-                .observe_and_update(world, &vfx_owners, &vfx_camera, &mut self.vfx);
-            self.post.set_color_correction(
-                &self.queue,
-                post::color_correction_with(
-                    &lighting.color_correction,
-                    self.vfx_observer.screen.filter(),
-                ),
-            );
-            let blur = (self.vfx_observer.screen.blur())
-                .and_then(|blur| radial_blur::blur_matrix(blur, view_matrix, projection));
-            self.post.set_blur(&self.queue, blur);
-            let exposure = self.vfx_observer.screen.exposure();
-            self.post.set_exposure(&self.queue, exposure);
-
-            let dyn_lights: Vec<DynamicPointLight> = self
-                .vfx
-                .active_lights()
-                .iter()
-                .copied()
-                .map(DynamicPointLight::from)
-                .collect();
-            let base_chara_light = lighting.chara_light_world(view_matrix);
-            for fighter in &world.fighters {
-                if let Some(chara) = self.characters.get_mut(&fighter.id) {
-                    let (light, dyn_toon) = assign_light_chara(
-                        base_chara_light,
-                        lighting.rim_color,
-                        chara.chest_position().unwrap_or(fighter.position),
-                        &dyn_lights,
-                    );
-                    // Characters in menus stay clean, even in the battles of a demonstration.
-                    let battle_damage = if self.is_bare {
-                        [false; 2]
-                    } else {
-                        fighter.battle_damage()
-                    };
-                    chara.update_game_constants_with_effects(
-                        &self.queue,
-                        &scene,
-                        |material| self.vfx.fighter_fade(fighter.id, material),
-                        light,
-                        dyn_toon,
-                        CharaSubBufferParams::from(&fighter.sub_buffer),
-                        battle_damage,
-                    );
-                }
-            }
-            // `Mob +0x74 & 0x10`: a move's recorded camera can leave out the others, with their
-            // effects. The scouter's view is from inside the player's head.
-            let hidden: Vec<u32> = (world.fighters.iter().enumerate())
-                .filter(|&(i, _)| {
-                    camera.alone.is_some_and(|alone| alone != i)
-                        || camera.inside == Some(i)
-                        || world.fighters[i].is_away()
-                })
-                .map(|(_, f)| f.id)
-                .collect();
-            let is_drawn = |f: &Fighter| {
-                !f.mob_action.is_hidden() && !f.statuses.is_candy() && !hidden.contains(&f.id)
-            };
-            self.vfx.prepare(
-                &self.device,
-                &self.queue,
-                &scene,
-                &vfx_camera,
-                &hidden,
-                self.game_shaders.as_mut(),
-            );
-
-            let mut pass = self
-                .shadow
-                .begin(&self.queue, &mut encoder, &scene.shadow, scene.time);
-            stage.draw_shadow(&mut pass);
-            for fighter in &world.fighters {
-                if let Some(chara) = self.characters.get(&fighter.id)
-                    && is_drawn(fighter)
-                {
-                    chara.draw_shadow(&mut pass, &self.chara_pipeline);
-                }
-            }
-            self.vfx.draw_shadow(&mut pass);
-            drop(pass);
-
-            stage.draw_reflection(&self.queue, &mut encoder, &self.reflection, &scene);
-            if let Some(noise) = &self.water_noise
-                && stage.needs_scene_depth()
-            {
-                noise.draw(&self.queue, &mut encoder, scene.time);
-            }
-
-            let sky = wgpu::Color {
-                r: 0.964,
-                g: 0.973,
-                b: 0.982,
-                a: 1.0,
-            };
-            let color = self.post.scene_view();
-            let glare = self.post.glare_view();
-            let mut pass = begin_main_pass(&mut encoder, color, glare, &self.depth_view, Some(sky));
-
-            stage.draw_opaque(&mut pass, &self.camera_bind_group);
-            if stage.needs_reflection() {
-                drop(pass);
-                self.screen_reflection.draw(
-                    &self.device,
-                    &self.queue,
-                    &mut encoder,
-                    &self.reflection,
-                    &scene,
-                    color,
-                    &self.depth_only_view,
-                );
-                pass = begin_main_pass(&mut encoder, color, glare, &self.depth_view, None);
-            }
-
-            // Of the fighters with an outline, by their number in the stencil buffer less one.
-            let mut edge_colors = Vec::new();
-            let visible: Vec<_> = world
-                .fighters
-                .iter()
-                .filter(|f| is_drawn(f))
-                .filter_map(|f| {
-                    let chara = self.characters.get(&f.id)?;
-                    let params = CharaSubBufferParams::from(&f.sub_buffer);
-                    let edge = self.vfx_observer.screen.edge(f.id);
-                    let number = edge.filter(|_| !params.is_translucent()).map_or(0, |edge| {
-                        let place = chara.chest_position().unwrap_or(f.position);
-                        let strength = edge.strength(place.distance(camera.eye));
-                        edge_colors.push(edge.color.map(|c| c * strength));
-                        edge_colors.len() as u32
-                    });
-                    Some((chara, params, stencil_reference(number)))
-                })
-                .collect();
-            if through_scouter {
-                drop(pass);
-                self.hud_edge.before_fighters(
-                    &self.device,
-                    &mut encoder,
-                    &self.depth_only_view,
-                    (self.config.width, self.config.height),
-                );
-                pass = begin_main_pass(&mut encoder, color, glare, &self.depth_view, None);
-            }
-            for (chara, _, stencil) in visible.iter().filter(|(_, p, _)| !p.is_translucent()) {
-                chara.draw(
-                    &mut pass,
-                    &self.chara_pipeline,
-                    &self.camera_bind_group,
-                    *stencil,
-                );
-            }
-            // The see-through ones fill the depth buffer here too, so that
-            // water and effects know they are there.
-            let see_through = |last: bool| {
-                let wanted =
-                    move |p: &CharaSubBufferParams| p.is_translucent() && p.merges_last == last;
-                visible.iter().filter(move |(_, p, _)| wanted(p))
-            };
-            let merges_at_the_end = see_through(true).next().is_some();
-            for last in [false, true] {
-                if see_through(last).next().is_none() {
-                    continue;
-                }
-                drop(pass);
-                let mut sub_pass =
-                    self.sub_buffer
-                        .begin_capture(&mut encoder, &self.depth_view, last);
-                for (chara, _, stencil) in see_through(last) {
-                    chara.draw(
-                        &mut sub_pass,
-                        &self.chara_pipeline,
-                        &self.camera_bind_group,
-                        *stencil,
-                    );
-                }
-                drop(sub_pass);
-                if !last {
-                    self.sub_buffer.merge(&mut encoder, color, glare, last);
-                }
-                pass = begin_main_pass(&mut encoder, color, glare, &self.depth_view, None);
-            }
-
-            if through_scouter {
-                drop(pass);
-                self.hud_edge.after_fighters(
-                    &self.device,
-                    &mut encoder,
-                    &self.depth_only_view,
-                    (camera.near, camera.far),
-                );
-                pass = begin_main_pass(&mut encoder, color, glare, &self.depth_view, None);
-            }
-
-            if !edge_colors.is_empty() {
-                drop(pass);
-                self.chara_edge.find_fighters(
-                    &self.device,
-                    &mut encoder,
-                    &self.depth_view,
-                    (self.config.width, self.config.height),
-                    &edge_colors,
-                );
-                pass = begin_main_pass(&mut encoder, color, glare, &self.depth_view, None);
-            }
-
-            self.vfx.draw_craters(&mut pass);
-
-            let sspl_active = has_stage_lights(&dyn_lights);
-            if stage.needs_scene_depth() || self.vfx.has_draws() || sspl_active {
-                drop(pass);
-                self.scene_depth
-                    .capture(&self.device, &mut encoder, &self.depth_only_view);
-                if self.vfx.has_draws() {
-                    self.vfx
-                        .capture_scene_color(&self.device, &mut encoder, color);
-                }
-                pass = begin_main_pass(&mut encoder, color, glare, &self.depth_view, None);
-            }
-            stage.draw_water(&mut pass, &self.camera_bind_group, camera.eye);
-            stage.draw_transparent(&mut pass, &self.camera_bind_group, camera.eye);
-            stage.draw_particles(&mut pass);
-            if let Some(fill) = self.vfx_observer.screen.fill() {
-                self.screen_fill.draw(&self.device, &mut pass, fill);
-            }
-            self.vfx.draw(&mut pass, SubScene::Main);
-            drop(pass);
-            if sspl_active {
-                self.sspl.draw(
-                    &self.queue,
-                    &mut encoder,
-                    color,
-                    &self.depth_view,
-                    &scene,
-                    &dyn_lights,
-                );
-            }
-            if self.vfx.has_low_rez_draws() || !edge_colors.is_empty() {
-                self.low_rez
-                    .draw(&mut encoder, color, glare, |pass, sub_scene| {
-                        self.vfx.draw(pass, sub_scene);
-                        if sub_scene == SubScene::LowRezSmoke && !edge_colors.is_empty() {
-                            self.chara_edge.draw(&self.device, pass);
-                        }
-                    });
-            }
-            // After the effects and their lights (`MergeCharaSubBuffer Final`).
-            if merges_at_the_end {
-                self.sub_buffer.merge(&mut encoder, color, glare, true);
-            }
-
-            let haze: Vec<_> = self.vfx_observer.screen.haze().collect();
-            if !haze.is_empty() {
-                let size = (self.config.width, self.config.height);
-                self.heat_haze.draw(
-                    &self.device,
-                    &mut encoder,
-                    heat_haze::Target {
-                        scene: color,
-                        depth: &self.depth_only_view,
-                        size,
-                    },
-                    &vfx_camera,
-                    &haze,
-                );
-            }
-
-            let shapes: Vec<_> = self.vfx_observer.screen.shapes().collect();
-            if shapes.is_empty() {
-                self.post.draw(&mut encoder, view);
-            } else {
-                let size = (self.config.width, self.config.height);
-                let picture = self.distortion.picture(&self.device, size);
-                self.post.draw(&mut encoder, picture);
-                let gamma_view = target.create_view(&wgpu::TextureViewDescriptor {
-                    format: Some(self.gamma_format),
-                    ..Default::default()
-                });
-                self.distortion.draw(
-                    &self.device,
-                    &mut encoder,
-                    &gamma_view,
-                    &vfx_camera,
-                    &shapes,
-                );
-            }
-            if self.is_bare {
-                self.queue.submit([encoder.finish()]);
-                return;
-            }
+            let projection = projection_of(camera, aspect);
             let size = (self.config.width, self.config.height);
             let gamma_view = target.create_view(&wgpu::TextureViewDescriptor {
                 format: Some(self.gamma_format),
@@ -1617,6 +1255,11 @@ impl Renderer {
             let has_clock = self.combo_counter.is_some();
             // The sprites from the back to the front.
             let mut layers: Vec<(&mut SpritePass, Layer)> = Vec::new();
+            if let Some(split) = &camera.split
+                && let Some((line, pass)) = &mut self.split_line
+            {
+                layers.push((pass, line.sprites(&split.split, size).into()));
+            }
             // The first layer of the game's HUD, below the bars.
             if let Some((cursor, pass)) = &mut self.lock_cursor {
                 cursor.update(world, player, &chests, view_proj, size);
@@ -1663,6 +1306,14 @@ impl Renderer {
                 let own = self.pad_buttons.as_ref();
                 text.extend(fighter.and_then(|f| hud::skill_menu(f, own)));
             }
+            let (dual_hud, pass) = &mut self.dual_hud;
+            dual_hud.update(world, player);
+            let width = |line: &str, letters: f32| self.hud.text_width(line, letters, size);
+            let banner = dual_hud.draw(self.pad_buttons.as_ref(), size, width);
+            if let Some(pass) = pass {
+                layers.push((pass, banner.sprites.into()));
+            }
+            text.extend(banner.text);
             if let Some(quest) = &world.quest
                 && !has_clock
             {
@@ -1731,6 +1382,480 @@ impl Renderer {
         self.queue.submit(std::iter::once(encoder.finish()));
         self.draw_quest_result(target);
         self.draw_menu(target);
+    }
+
+    /// Draws the two sides of a split picture, and puts them together.
+    fn draw_sides(
+        &mut self,
+        target: &wgpu::Texture,
+        world: &BattleWorld,
+        split: &SplitView,
+        player: usize,
+    ) {
+        let pictures = self.split.pictures(&self.device, self.size());
+        for (picture, camera) in pictures.iter().zip(&split.cameras) {
+            self.draw_scene(picture, world, camera, player, false);
+        }
+        let mut encoder = (self.device).create_command_encoder(&Default::default());
+        let gamma_view = target.create_view(&wgpu::TextureViewDescriptor {
+            format: Some(self.gamma_format),
+            ..Default::default()
+        });
+        self.split
+            .draw(&self.device, &mut encoder, &gamma_view, split.split.angle);
+        self.queue.submit([encoder.finish()]);
+    }
+
+    /// Draws the battle as a camera sees it, without the HUD. The effects move
+    /// on for the HUD of the fighter `player`. Without the stage
+    /// (`MainSystem::SetDivided`), all is black behind the fighters.
+    fn draw_scene(
+        &mut self,
+        target: &wgpu::Texture,
+        world: &BattleWorld,
+        camera: &BattleCamera,
+        player: usize,
+        shows_stage: bool,
+    ) {
+        let Some(stage) = &mut self.stage else {
+            return;
+        };
+        let view = &target.create_view(&wgpu::TextureViewDescriptor::default());
+        let aspect = self.config.width as f32 / self.config.height.max(1) as f32;
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("toki-render-encoder"),
+            });
+
+        let through_scouter = self.scouter.is_on();
+        let mut lighting = self.lighting;
+        if let Some((fog, colors)) = self.scouter_filter.filter(|_| through_scouter) {
+            (lighting.fog, lighting.color_correction) = (fog, colors);
+        }
+
+        let view_matrix = camera.view();
+        let projection = projection_of(camera, aspect);
+        let scene = SceneView {
+            view: view_matrix,
+            projection,
+            eye: camera.eye,
+            shadow: ShadowFrame::new(
+                &lighting.shadow,
+                lighting.stage_light.direction,
+                view_matrix,
+                projection,
+                camera.eye,
+                camera.target,
+            ),
+            lighting: &lighting,
+            time: world.elapsed_seconds(),
+            screen: (self.config.width, self.config.height),
+            overrides: &[],
+        };
+        let cam_uniform = CameraUniform::new(&scene);
+        self.queue
+            .write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&cam_uniform));
+        if let Some(rocks) = &mut self.rocks
+            && shows_stage
+        {
+            rocks.retire(projection * view_matrix);
+            let places: Vec<_> = rocks.places().collect();
+            stage.place_rocks(&self.device, &self.queue, &places);
+        }
+        stage.update_game_constants(&self.queue, &scene);
+        if shows_stage {
+            stage.update_particles(&self.queue, &mut encoder, &scene, world.tick);
+        }
+
+        // Update skinned character pose buffers (XV2 #EAN animations run at 60 fps).
+        let anim_frame = world.elapsed_seconds() * 60.0;
+        let mut vfx_owners: HashMap<u32, VfxOwnerState> = HashMap::new();
+        for fighter in &world.fighters {
+            let clip = fighter.mob_action.current_clip();
+            let borrowed = clip.and_then(|clip| {
+                let owner_id = fighter.anim_owner(clip.0)?;
+                let ean = self.characters.get(&owner_id)?.ean(clip.0)?;
+                Some((owner_id, ean))
+            });
+            if let Some(chara) = self.characters.get_mut(&fighter.id) {
+                chara.become_chara(fighter.form().and_then(|f| f.chara()));
+                chara.wear(fighter.form().and_then(|f| f.part_set()));
+                chara.use_form_skills(fighter.mob_action.has_form_skills());
+                let toon_table = fighter.mob_action.toon_table();
+                chara.set_toon_table(&self.device, &self.queue, toon_table);
+                let yaw = (-fighter.facing.x).atan2(-fighter.facing.z);
+                let feet = fighter.feet() + Vec3::Y * fighter.raise();
+                let stand = Quat::from_rotation_y(yaw) * Quat::from_rotation_z(fighter.lean);
+                let turn = stand * Quat::from_rotation_x(fighter.body_pitch());
+                let stand = Mat4::from_rotation_translation(stand, feet);
+                let blend = ActionBlend {
+                    weight: fighter.mob_action.blend_weight(),
+                    root_shift: fighter.mob_action.root_shift(),
+                    tail: fighter.mob_action.tail_pose(),
+                    faces: fighter.mob_action.face_poses(),
+                    gaze: fighter.mob_action.gaze(),
+                };
+                let frame = match clip {
+                    Some((ean_type, index, frame, flags))
+                        if index >= 0
+                            && chara.play_action_clip_with_owner(
+                                ean_type,
+                                index as usize,
+                                flags,
+                                blend,
+                                borrowed,
+                            ) =>
+                    {
+                        frame
+                    }
+                    _ => anim_frame,
+                };
+                chara.set_tick(self.has_physics.then_some(world.tick));
+                let model = chara.update_pose(
+                    &self.queue,
+                    stand,
+                    fighter.body_pitch(),
+                    fighter.mob_action.chest_bend(),
+                    frame,
+                );
+                let bones = chara.bone_world_matrices();
+                vfx_owners.insert(
+                    fighter.id,
+                    VfxOwnerState {
+                        world_matrix: model,
+                        rotation: quat_from_basis(model),
+                        position: fighter.position,
+                        forward: fighter.facing.normalize_or(Vec3::NEG_Z),
+                        up: (turn * Vec3::Y).normalize_or(Vec3::Y),
+                        ground_height: fighter.position.y
+                            - FIGHTER_HALF_HEIGHT
+                            - fighter.altitude(),
+                        scale: Vec3::ONE,
+                        time_scale: fighter.mob_action.anim_speed().max(0.0),
+                        bone_offsets: chara.bone_offsets(&bones),
+                        bones,
+                    },
+                );
+            }
+        }
+
+        vfx_owners.extend(shot_owners(world));
+        vfx_owners.extend(self.vfx_observer.stage_owners());
+        let assists = self.vfx_observer.assist_owners(world, &vfx_owners);
+        vfx_owners.extend(assists);
+
+        // Observe battle triggers & advance VFX before updating character shader constants
+        // so `#ECF` ColorFade and BAC Type `0x17` scanline slicing apply on the same frame.
+        let vfx_camera = VfxCamera::from_view_proj(view_matrix, projection, camera.eye);
+        self.vfx_observer.viewer = world.fighters.get(player).map(|f| f.id);
+        self.vfx_observer
+            .observe_and_update(world, &vfx_owners, &vfx_camera, &mut self.vfx);
+        self.post.set_color_correction(
+            &self.queue,
+            post::color_correction_with(
+                &lighting.color_correction,
+                self.vfx_observer.screen.filter(),
+            ),
+        );
+        let blur = (self.vfx_observer.screen.blur())
+            .and_then(|blur| radial_blur::blur_matrix(blur, view_matrix, projection));
+        self.post.set_blur(&self.queue, blur);
+        let exposure = self.vfx_observer.screen.exposure();
+        self.post.set_exposure(&self.queue, exposure);
+
+        let dyn_lights: Vec<DynamicPointLight> = self
+            .vfx
+            .active_lights()
+            .iter()
+            .copied()
+            .map(DynamicPointLight::from)
+            .collect();
+        let base_chara_light = lighting.chara_light_world(view_matrix);
+        for fighter in &world.fighters {
+            if let Some(chara) = self.characters.get_mut(&fighter.id) {
+                let (light, dyn_toon) = assign_light_chara(
+                    base_chara_light,
+                    lighting.rim_color,
+                    chara.chest_position().unwrap_or(fighter.position),
+                    &dyn_lights,
+                );
+                // Characters in menus stay clean, even in the battles of a demonstration.
+                let battle_damage = if self.is_bare {
+                    [false; 2]
+                } else {
+                    fighter.battle_damage()
+                };
+                chara.update_game_constants_with_effects(
+                    &self.queue,
+                    &scene,
+                    |material| self.vfx.fighter_fade(fighter.id, material),
+                    light,
+                    dyn_toon,
+                    CharaSubBufferParams::from(&fighter.sub_buffer),
+                    battle_damage,
+                );
+            }
+        }
+        // `Mob +0x74 & 0x10`: a move's recorded camera can leave out the others, with their
+        // effects. The scouter's view is from inside the player's head.
+        let mut hidden: Vec<u32> = (world.fighters.iter().enumerate())
+            .filter(|&(i, _)| {
+                camera.alone.is_some_and(|alone| alone != i)
+                    || camera.inside == Some(i)
+                    || world.fighters[i].is_away()
+            })
+            .map(|(_, f)| f.id)
+            .collect();
+        if !shows_stage {
+            hidden.extend(self.vfx_observer.stage_owners().map(|(id, _)| id));
+        }
+        let is_drawn = |f: &Fighter| {
+            !f.mob_action.is_hidden() && !f.statuses.is_candy() && !hidden.contains(&f.id)
+        };
+        self.vfx.prepare(
+            &self.device,
+            &self.queue,
+            &scene,
+            &vfx_camera,
+            &hidden,
+            self.game_shaders.as_mut(),
+        );
+
+        let mut pass = self
+            .shadow
+            .begin(&self.queue, &mut encoder, &scene.shadow, scene.time);
+        if shows_stage {
+            stage.draw_shadow(&mut pass);
+        }
+        for fighter in &world.fighters {
+            if let Some(chara) = self.characters.get(&fighter.id)
+                && is_drawn(fighter)
+            {
+                chara.draw_shadow(&mut pass, &self.chara_pipeline);
+            }
+        }
+        self.vfx.draw_shadow(&mut pass);
+        drop(pass);
+
+        if shows_stage {
+            stage.draw_reflection(&self.queue, &mut encoder, &self.reflection, &scene);
+        }
+        if let Some(noise) = &self.water_noise
+            && shows_stage
+            && stage.needs_scene_depth()
+        {
+            noise.draw(&self.queue, &mut encoder, scene.time);
+        }
+
+        let sky = if shows_stage {
+            wgpu::Color {
+                r: 0.964,
+                g: 0.973,
+                b: 0.982,
+                a: 1.0,
+            }
+        } else {
+            wgpu::Color::BLACK
+        };
+        let color = self.post.scene_view();
+        let glare = self.post.glare_view();
+        let mut pass = begin_main_pass(&mut encoder, color, glare, &self.depth_view, Some(sky));
+
+        if shows_stage {
+            stage.draw_opaque(&mut pass, &self.camera_bind_group);
+        }
+        if shows_stage && stage.needs_reflection() {
+            drop(pass);
+            self.screen_reflection.draw(
+                &self.device,
+                &self.queue,
+                &mut encoder,
+                &self.reflection,
+                &scene,
+                color,
+                &self.depth_only_view,
+            );
+            pass = begin_main_pass(&mut encoder, color, glare, &self.depth_view, None);
+        }
+
+        // Of the fighters with an outline, by their number in the stencil buffer less one.
+        let mut edge_colors = Vec::new();
+        let visible: Vec<_> = world
+            .fighters
+            .iter()
+            .filter(|f| is_drawn(f))
+            .filter_map(|f| {
+                let chara = self.characters.get(&f.id)?;
+                let params = CharaSubBufferParams::from(&f.sub_buffer);
+                let edge = self.vfx_observer.screen.edge(f.id);
+                let number = edge.filter(|_| !params.is_translucent()).map_or(0, |edge| {
+                    let place = chara.chest_position().unwrap_or(f.position);
+                    let strength = edge.strength(place.distance(camera.eye));
+                    edge_colors.push(edge.color.map(|c| c * strength));
+                    edge_colors.len() as u32
+                });
+                Some((chara, params, stencil_reference(number)))
+            })
+            .collect();
+        if through_scouter {
+            drop(pass);
+            self.hud_edge.before_fighters(
+                &self.device,
+                &mut encoder,
+                &self.depth_only_view,
+                (self.config.width, self.config.height),
+            );
+            pass = begin_main_pass(&mut encoder, color, glare, &self.depth_view, None);
+        }
+        for (chara, _, stencil) in visible.iter().filter(|(_, p, _)| !p.is_translucent()) {
+            chara.draw(
+                &mut pass,
+                &self.chara_pipeline,
+                &self.camera_bind_group,
+                *stencil,
+            );
+        }
+        // The see-through ones fill the depth buffer here too, so that
+        // water and effects know they are there.
+        let see_through = |last: bool| {
+            let wanted =
+                move |p: &CharaSubBufferParams| p.is_translucent() && p.merges_last == last;
+            visible.iter().filter(move |(_, p, _)| wanted(p))
+        };
+        let merges_at_the_end = see_through(true).next().is_some();
+        for last in [false, true] {
+            if see_through(last).next().is_none() {
+                continue;
+            }
+            drop(pass);
+            let mut sub_pass = self
+                .sub_buffer
+                .begin_capture(&mut encoder, &self.depth_view, last);
+            for (chara, _, stencil) in see_through(last) {
+                chara.draw(
+                    &mut sub_pass,
+                    &self.chara_pipeline,
+                    &self.camera_bind_group,
+                    *stencil,
+                );
+            }
+            drop(sub_pass);
+            if !last {
+                self.sub_buffer.merge(&mut encoder, color, glare, last);
+            }
+            pass = begin_main_pass(&mut encoder, color, glare, &self.depth_view, None);
+        }
+
+        if through_scouter {
+            drop(pass);
+            self.hud_edge.after_fighters(
+                &self.device,
+                &mut encoder,
+                &self.depth_only_view,
+                (camera.near, camera.far),
+            );
+            pass = begin_main_pass(&mut encoder, color, glare, &self.depth_view, None);
+        }
+
+        if !edge_colors.is_empty() {
+            drop(pass);
+            self.chara_edge.find_fighters(
+                &self.device,
+                &mut encoder,
+                &self.depth_view,
+                (self.config.width, self.config.height),
+                &edge_colors,
+            );
+            pass = begin_main_pass(&mut encoder, color, glare, &self.depth_view, None);
+        }
+
+        if shows_stage {
+            self.vfx.draw_craters(&mut pass);
+        }
+
+        let sspl_active = has_stage_lights(&dyn_lights);
+        if stage.needs_scene_depth() || self.vfx.has_draws() || sspl_active {
+            drop(pass);
+            self.scene_depth
+                .capture(&self.device, &mut encoder, &self.depth_only_view);
+            if self.vfx.has_draws() {
+                self.vfx
+                    .capture_scene_color(&self.device, &mut encoder, color);
+            }
+            pass = begin_main_pass(&mut encoder, color, glare, &self.depth_view, None);
+        }
+        if shows_stage {
+            stage.draw_water(&mut pass, &self.camera_bind_group, camera.eye);
+            stage.draw_transparent(&mut pass, &self.camera_bind_group, camera.eye);
+            stage.draw_particles(&mut pass);
+        }
+        if let Some(fill) = self.vfx_observer.screen.fill() {
+            self.screen_fill.draw(&self.device, &mut pass, fill);
+        }
+        self.vfx.draw(&mut pass, SubScene::Main);
+        drop(pass);
+        if sspl_active {
+            self.sspl.draw(
+                &self.queue,
+                &mut encoder,
+                color,
+                &self.depth_view,
+                &scene,
+                &dyn_lights,
+            );
+        }
+        if self.vfx.has_low_rez_draws() || !edge_colors.is_empty() {
+            self.low_rez
+                .draw(&mut encoder, color, glare, |pass, sub_scene| {
+                    self.vfx.draw(pass, sub_scene);
+                    if sub_scene == SubScene::LowRezSmoke && !edge_colors.is_empty() {
+                        self.chara_edge.draw(&self.device, pass);
+                    }
+                });
+        }
+        // After the effects and their lights (`MergeCharaSubBuffer Final`).
+        if merges_at_the_end {
+            self.sub_buffer.merge(&mut encoder, color, glare, true);
+        }
+
+        let haze: Vec<_> = self.vfx_observer.screen.haze().collect();
+        if !haze.is_empty() {
+            let size = (self.config.width, self.config.height);
+            self.heat_haze.draw(
+                &self.device,
+                &mut encoder,
+                heat_haze::Target {
+                    scene: color,
+                    depth: &self.depth_only_view,
+                    size,
+                },
+                &vfx_camera,
+                &haze,
+            );
+        }
+
+        let shapes: Vec<_> = self.vfx_observer.screen.shapes().collect();
+        if shapes.is_empty() {
+            self.post.draw(&mut encoder, view);
+        } else {
+            let size = (self.config.width, self.config.height);
+            let picture = self.distortion.picture(&self.device, size);
+            self.post.draw(&mut encoder, picture);
+            let gamma_view = target.create_view(&wgpu::TextureViewDescriptor {
+                format: Some(self.gamma_format),
+                ..Default::default()
+            });
+            self.distortion.draw(
+                &self.device,
+                &mut encoder,
+                &gamma_view,
+                &vfx_camera,
+                &shapes,
+            );
+        }
+        self.queue.submit([encoder.finish()]);
     }
 
     /// Draws the result of a quest over what was drawn so far.

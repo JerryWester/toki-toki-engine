@@ -741,7 +741,9 @@ impl BattleWorld {
         inputs.resize(self.fighters.len(), PlayerInput::default());
         for (index, input) in inputs.iter_mut().enumerate() {
             if self.fighters[index].ai.is_some() {
-                *input = if has_controls {
+                *input = if has_controls && self.answers_dual(index) {
+                    PlayerInput::default()
+                } else if has_controls {
                     self.update_ai_of(index)
                 } else {
                     PlayerInput::default()

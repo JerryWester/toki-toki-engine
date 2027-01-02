@@ -34,6 +34,7 @@ use toki_formats::chara_stats::{SUPER_SOUL_PATH, super_soul};
 #[cfg(not(target_arch = "wasm32"))]
 use toki_formats::chara_stats::{stat_chart, super_soul_text};
 use toki_formats::collision::layer;
+use toki_formats::combination::{self, Combinations};
 #[cfg(not(target_arch = "wasm32"))]
 use toki_formats::costume_item::Wardrobe;
 use toki_formats::cpk::CpkToc;
@@ -77,6 +78,7 @@ use toki_formats::wgsl_cache::WgslCache;
 use toki_render::combo_counter::ComboCounterArt;
 use toki_render::cut_in::CutInArt;
 use toki_render::demo_text::DemoTextArt;
+use toki_render::dual_hud::DualHudArt;
 use toki_render::gauge::GaugeArt;
 use toki_render::hud_font::HudFont;
 use toki_render::lock_cursor::LockCursorArt;
@@ -90,6 +92,7 @@ use toki_render::quest_result::QuestResultArt;
 use toki_render::scouter::{self, ScouterArt};
 use toki_render::select::SelectArt;
 use toki_render::skill_palette::SkillPaletteArt;
+use toki_render::split::SplitLineArt;
 use toki_render::training_hud::TrainingHudArt;
 use toki_render::vfx::VfxPackageAsset;
 use toki_render::vfx::battle::STAGE_OBJECT_BANK;
@@ -141,6 +144,8 @@ pub struct BattleBundle {
     pub ai: Option<AiFiles>,
     /// What skills do to their user's stats; `None` leaves that out.
     pub power_ups: Option<Arc<PowerUps>>,
+    /// The DUAL ultimates; without them nobody can join in one.
+    pub duals: Option<Arc<Combinations>>,
     /// The Super Soul and the trait of each fighter that has either.
     pub super_souls: Vec<(u32, Souls)>,
     /// What is known of the created characters.
@@ -178,6 +183,8 @@ pub struct BattleBundle {
     pub combo_counter_art: Option<ComboCounterArt>,
     pub training_hud_art: Option<TrainingHudArt>,
     pub demo_text_art: Option<DemoTextArt>,
+    pub dual_hud_art: Option<DualHudArt>,
+    pub split_line_art: Option<SplitLineArt>,
     /// What is said in the quest.
     pub talk_art: Option<TalkArt>,
     pub quest_result_art: Option<QuestResultArt>,
@@ -493,6 +500,18 @@ pub fn power_ups([list, items]: [Result<Vec<u8>, String>; 2]) -> Option<Arc<Powe
         .map(Arc::new)
 }
 
+/// In the order of [`combination::PATHS`].
+pub fn duals([skills, sets]: [Result<Vec<u8>, String>; 2]) -> Option<Arc<Combinations>> {
+    let load = || {
+        Combinations::parse(&skills?, &sets?)
+            .map_err(|e| format!("{}: {e}", combination::SKILLS_PATH))
+    };
+    load()
+        .inspect_err(|e| log::warn!("no DUAL ultimates: {e}"))
+        .ok()
+        .map(Arc::new)
+}
+
 /// The Super Souls of the fighters. `items` is the file at [`SUPER_SOUL_PATH`],
 /// and `name` finds the text for a number.
 pub fn super_souls(
@@ -797,6 +816,24 @@ fn demo_text_art(cpk: &Archive) -> Option<DemoTextArt> {
     }
     DemoTextArt::parse(std::array::from_fn(|i| &files[i][..]))
         .inspect_err(|e| log::warn!("\"READY?\" is drawn without the game's art: {e}"))
+        .ok()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn dual_hud_art(cpk: &Archive) -> Option<DualHudArt> {
+    let [ems, emb, font, texts] =
+        DualHudArt::PATHS.map(|p| cpk.read(p).inspect_err(|e| log::warn!("{p}: {e}")).ok());
+    DualHudArt::parse([&ems?, &emb?, &font?, &texts?])
+        .inspect_err(|e| log::warn!("DUAL ultimates have no banner: {e}"))
+        .ok()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn split_line_art(cpk: &Archive) -> Option<SplitLineArt> {
+    let [ems, emb] =
+        SplitLineArt::PATHS.map(|p| cpk.read(p).inspect_err(|e| log::warn!("{p}: {e}")).ok());
+    SplitLineArt::parse([&ems?, &emb?])
+        .inspect_err(|e| log::warn!("split pictures have no line: {e}"))
         .ok()
 }
 
@@ -1275,6 +1312,8 @@ pub fn load_battle_from_cpk(
         let combo_counter_art = scope.spawn(|| ui_cpk.and_then(combo_counter_art));
         let training_hud_art = scope.spawn(|| ui_cpk.and_then(training_hud_art));
         let demo_text_art = scope.spawn(|| ui_cpk.and_then(demo_text_art));
+        let dual_hud_art = scope.spawn(|| ui_cpk.and_then(dual_hud_art));
+        let split_line_art = scope.spawn(|| ui_cpk.and_then(split_line_art));
         let cut_in_art = scope.spawn(|| ui_cpk.and_then(cut_in_art));
         let menu_art = scope.spawn(|| ui_cpk.and_then(menu_art));
         let skill_palette_art = scope.spawn(|| ui_cpk.and_then(skill_palette_art));
@@ -1318,6 +1357,7 @@ pub fn load_battle_from_cpk(
         );
         let ai = AiFiles::new(AiFiles::PATHS.map(read));
         let power_ups = power_ups(power_up::PATHS.map(read));
+        let duals = duals(combination::PATHS.map(read));
         let (names, texts) = joined(names).unzip();
         let soul_name = |number| {
             texts
@@ -1390,6 +1430,7 @@ pub fn load_battle_from_cpk(
             camera,
             ai,
             power_ups,
+            duals,
             super_souls,
             created: self::created(fighters, &wardrobe),
             nav_mesh,
@@ -1408,6 +1449,8 @@ pub fn load_battle_from_cpk(
             combo_counter_art: joined(combo_counter_art),
             training_hud_art: joined(training_hud_art),
             demo_text_art: joined(demo_text_art),
+            dual_hud_art: joined(dual_hud_art),
+            split_line_art: joined(split_line_art),
             talk_art,
             quest_result_art,
             menu_art: joined(menu_art),
@@ -1454,7 +1497,9 @@ fn joined<T>(thread: std::thread::ScopedJoinHandle<'_, T>) -> T {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn load_stage(cpk: &Archive, code: &str) -> Result<StageAsset, String> {
     use toki_formats::fmp::Fmp;
-    use toki_formats::stage::{StageDef, build_stage, eve_map_path, map_path, quest_map_path};
+    use toki_formats::stage::{
+        StageDef, build_stage, combination_map_path, eve_map_path, map_path, quest_map_path,
+    };
 
     let mp = map_path(code);
     let mut def = if cpk.has(&mp) {
@@ -1464,13 +1509,14 @@ pub fn load_stage(cpk: &Archive, code: &str) -> Result<StageAsset, String> {
     } else {
         StageDef::resolve(&cpk.toc, code).ok_or_else(|| format!("stage {code} not found"))?
     };
+    let read = |path: String| Fmp::parse(&cpk.read(&path).ok()?).ok();
     for path in [eve_map_path(code), quest_map_path(code)] {
-        if cpk.has(&path)
-            && let Ok(bytes) = cpk.read(&path)
-            && let Ok(fmp) = Fmp::parse(&bytes)
-        {
+        if let Some(fmp) = read(path) {
             def.add_markers_from_fmp(&fmp);
         }
+    }
+    if let Some(fmp) = read(combination_map_path(code)) {
+        def.add_dual_places(&fmp);
     }
 
     let mut files = required_files(cpk, def.required_paths())?;
@@ -1824,7 +1870,9 @@ pub async fn load_battle_from_web_file(
     use std::collections::HashMap;
     use toki_formats::chara::build_character_sharing;
     use toki_formats::fmp::Fmp;
-    use toki_formats::stage::{StageDef, build_stage, eve_map_path, map_path};
+    use toki_formats::stage::{
+        StageDef, build_stage, combination_map_path, eve_map_path, map_path,
+    };
 
     let toc = read_web_toc(file).await?;
 
@@ -1839,15 +1887,15 @@ pub async fn load_battle_from_web_file(
             .ok_or_else(|| format!("stage {code} not found in {}", file.name()))?
     };
 
-    let ep = eve_map_path(code);
-    if let Some(eve_entry) = toc.find(&ep) {
-        if let Ok(raw) = read_blob_range(file, eve_entry.offset, eve_entry.stored_size).await {
-            if let Ok(eve_bytes) = eve_entry.decode(raw) {
-                if let Ok(eve_fmp) = Fmp::parse(&eve_bytes) {
-                    def.add_markers_from_fmp(&eve_fmp);
-                }
-            }
-        }
+    let read = async |path: String| {
+        let bytes = read_web_entry(file, &toc, &path).await.ok()?;
+        Fmp::parse(&bytes).ok()
+    };
+    if let Some(fmp) = read(eve_map_path(code)).await {
+        def.add_markers_from_fmp(&fmp);
+    }
+    if let Some(fmp) = read(combination_map_path(code)).await {
+        def.add_dual_places(&fmp);
     }
 
     let mut stage_files = HashMap::new();
@@ -1956,6 +2004,11 @@ pub async fn load_battle_from_web_file(
         read_web_entry(file, &toc, list).await,
         read_web_entry(file, &toc, items).await,
     ]);
+    let [skills, sets] = combination::PATHS;
+    let duals = duals([
+        read_web_entry(file, &toc, skills).await,
+        read_web_entry(file, &toc, sets).await,
+    ]);
     // The names are in `data1.cpk`, which the page does not have.
     let items = read_web_entry(file, &toc, SUPER_SOUL_PATH).await;
     let super_souls = super_souls(items, &default_fighters(), camera.as_ref(), |_| None);
@@ -2039,6 +2092,7 @@ pub async fn load_battle_from_web_file(
         camera,
         ai,
         power_ups,
+        duals,
         super_souls,
         created: Vec::new(),
         nav_mesh,
@@ -2057,6 +2111,8 @@ pub async fn load_battle_from_web_file(
         combo_counter_art: None,
         training_hud_art: None,
         demo_text_art: None,
+        dual_hud_art: None,
+        split_line_art: None,
         talk_art: None,
         quest_result_art: None,
         menu_art: None,

@@ -110,6 +110,7 @@ use toki_formats::body_shape::BodyShape;
 use toki_formats::chara::CharaAsset;
 #[cfg(not(target_arch = "wasm32"))]
 use toki_formats::character_rules::CharacterRules;
+use toki_formats::combination::Combinations;
 #[cfg(not(target_arch = "wasm32"))]
 use toki_formats::game_files;
 #[cfg(not(target_arch = "wasm32"))]
@@ -2137,8 +2138,8 @@ impl App {
         if self.control_mode != ControlMode::FreeCamera {
             let subject = self.watching.subject(self.local_player);
             self.camera.show(&self.battle_cameras.pose());
-            self.camera.alone = self.battle_cameras.alone(&self.world, subject);
-            self.camera.inside = self.battle_cameras.inside(subject);
+            self.camera
+                .follow(&self.battle_cameras, &self.world, subject);
         }
     }
 
@@ -2146,6 +2147,7 @@ impl App {
         self.control_mode = self.control_mode.toggled();
         self.camera.alone = None;
         self.camera.inside = None;
+        self.camera.split = None;
         self.use_mode_camera(BLEND_FRAMES);
         self.update_cursor_capture();
         log::info!("control mode: {}", self.control_mode.label());
@@ -2691,6 +2693,7 @@ fn bac_set(chara: &CharaAsset, files: FighterFiles) -> BacSet {
         camera,
         created,
         power_ups,
+        duals,
     } = files;
     let mut bac = BacSet {
         created: created.map(|c| c.chara),
@@ -2720,6 +2723,10 @@ fn bac_set(chara: &CharaAsset, files: FighterFiles) -> BacSet {
         bac.set_common_shots(bsa.clone(), chara.cmn_shot_bdm.clone());
     }
     bac.power_ups = power_ups.cloned();
+    if let (Some(duals), Some(id)) = (duals, bac.chara_id) {
+        bac.known_duals = duals.known_by(id, chara.costume, chara.preset.max(0) as u32);
+    }
+    bac.duals = duals.cloned();
     bac.rig = Some(rig);
     let cameras = |ean: &Option<Arc<toki_formats::ean::Ean>>| {
         ean.as_deref().map(toki_sim::CameraBank::from_ean)
@@ -2772,6 +2779,7 @@ struct FighterFiles<'a> {
     camera: Option<&'a stage_loader::CameraFiles>,
     created: Option<&'a stage_loader::Created>,
     power_ups: Option<&'a Arc<PowerUps>>,
+    duals: Option<&'a Arc<Combinations>>,
 }
 
 impl FighterFiles<'_> {
@@ -2879,6 +2887,7 @@ fn set_up_battle(
             camera: bundle.camera.as_ref(),
             created: created.map(|(_, created)| created),
             power_ups: bundle.power_ups.as_ref(),
+            duals: bundle.duals.as_ref(),
         };
         let params = set_up_fighter(fighter, chara, files);
         if let (Some(quest), Some(camera)) = (&bundle.quest, &bundle.camera)
@@ -2976,6 +2985,12 @@ fn upload_bundle(renderer: &mut Renderer, bundle: &BattleBundle, clock: LoadingC
     }
     if let Some(art) = &bundle.demo_text_art {
         renderer.set_demo_text_art(art.clone());
+    }
+    if let Some(art) = &bundle.split_line_art {
+        renderer.set_split_line_art(art.clone());
+    }
+    if let Some(art) = &bundle.dual_hud_art {
+        renderer.set_dual_hud_art(art.clone());
     }
     renderer.set_talk_art(bundle.talk_art.clone());
     renderer.set_quest_result_art(bundle.quest_result_art.clone());
@@ -3788,10 +3803,10 @@ pub fn run_native() {
     }
     // The other player and a replay don't know of them.
     if replay.is_none() {
-        let [supers, awoken] =
-            ["TOKI_SUPERS", "TOKI_AWOKEN"].map(|name| std::env::var(name).unwrap_or_default());
-        stages.others = OtherSkills::parse(&supers, &awoken).unwrap_or_else(|e| {
-            log::error!("TOKI_SUPERS or TOKI_AWOKEN: {e}");
+        let [supers, ultimates, awoken] = ["TOKI_SUPERS", "TOKI_ULTIMATES", "TOKI_AWOKEN"]
+            .map(|name| std::env::var(name).unwrap_or_default());
+        stages.others = OtherSkills::parse(&supers, &ultimates, &awoken).unwrap_or_else(|e| {
+            log::error!("TOKI_SUPERS, TOKI_ULTIMATES or TOKI_AWOKEN: {e}");
             OtherSkills::NONE
         });
         if let Ok(number) = std::env::var("TOKI_SUPER_SOUL") {

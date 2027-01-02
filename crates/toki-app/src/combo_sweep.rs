@@ -25,6 +25,7 @@ use toki_formats::bcm::BcmHoldType;
 use toki_formats::camera::{CHARA_MODEL_PATH, CharaFiles};
 use toki_formats::chara_select::SelectTable;
 use toki_formats::chara_stats::SUPER_SOUL_PATH;
+use toki_formats::combination;
 use toki_formats::costume_item::Wardrobe;
 use toki_formats::power_up;
 use toki_sim::hit::item_flags;
@@ -749,6 +750,7 @@ struct Loader {
     wardrobe: Wardrobe,
     camera: Option<CameraFiles>,
     power_ups: Option<Arc<power_up::PowerUps>>,
+    duals: Option<Arc<combination::Combinations>>,
     super_souls: Vec<u8>,
 }
 
@@ -761,6 +763,7 @@ impl Loader {
             wardrobe,
             camera: CameraFiles::new(CameraFiles::PATHS.map(read)),
             power_ups: stage_loader::power_ups(power_up::PATHS.map(read)),
+            duals: stage_loader::duals(combination::PATHS.map(read)),
             super_souls: read(SUPER_SOUL_PATH)?,
             cpk,
         })
@@ -785,6 +788,7 @@ impl Loader {
             camera: self.camera.as_ref(),
             created,
             power_ups: self.power_ups.as_ref(),
+            duals: self.duals.as_ref(),
         };
         let items = Ok(self.super_souls.clone());
         let souls = stage_loader::super_souls(items, list, self.camera.as_ref(), |_| None);

@@ -130,10 +130,10 @@ impl CutInArt {
 /// Whether what the fighter does now calls for a cut-in: an ultimate attack,
 /// and not every action of some.
 fn wants_cut_in(fighter: &Fighter) -> bool {
-    use MobStateId::{LockSkillDamage, StopDamage, TimeStopDamage};
+    use MobStateId::{DualTarget, DualTargetFlight, LockSkillDamage, StopDamage, TimeStopDamage};
     if matches!(
         fighter.state.id,
-        LockSkillDamage | StopDamage | TimeStopDamage
+        LockSkillDamage | StopDamage | TimeStopDamage | DualTarget | DualTargetFlight
     ) {
         return false;
     }

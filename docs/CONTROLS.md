@@ -154,6 +154,10 @@ Fighters start without ki, which most supers need: hold RT and A (`F` and
 `Space`) for Goku's and Vegeta's Energy Charge. Evasives cost stamina and also work while
 being hit.
 
+"DUAL" ultimates need an ally. Their first blow costs 300 ki. If it hits, every
+ally who can help sees a banner and can join with guard and a heavy attack
+(LB and Y) while its gauge fills, for 100 stamina.
+
 ## Vibration
 
 The gamepad shakes as in the game: with the camera in hits and moves, where a

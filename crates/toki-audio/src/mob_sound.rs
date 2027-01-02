@@ -107,6 +107,7 @@ type List = [Slot; SLOTS];
 #[derive(Debug)]
 pub struct MobSound {
     pub banks: FighterBanks,
+    lent: Option<(usize, [Option<Arc<Bank>>; 2])>,
     /// Who makes the sounds, for [`Player::play`].
     source: u32,
     following: List,
@@ -157,6 +158,7 @@ impl MobSound {
         Self {
             lips: Lips::new(banks.lips.clone()),
             banks,
+            lent: None,
             source,
             following: List::default(),
             once_08: List::default(),
@@ -174,6 +176,11 @@ impl MobSound {
         self.banks = banks;
     }
 
+    /// In a DUAL ultimate the skill is that of the one who began it.
+    pub fn lend_skill(&mut self, lent: Option<(usize, [Option<Arc<Bank>>; 2])>) {
+        self.lent = lent;
+    }
+
     /// Who makes the sounds.
     pub fn source(&self) -> u32 {
         self.source
@@ -184,7 +191,10 @@ impl MobSound {
     fn bank<'a>(&'a self, kind: i32, scene: &Scene<'a>) -> Option<&'a Arc<Bank>> {
         let skill = || {
             let slot = usize::try_from(scene.skill_slot).ok()?;
-            self.banks.skills.get(slot)
+            match &self.lent {
+                Some((lent, banks)) if *lent == slot => Some(banks),
+                _ => self.banks.skills.get(slot),
+            }
         };
         match kind {
             kind::BATTLE => scene.common.battle.as_ref(),

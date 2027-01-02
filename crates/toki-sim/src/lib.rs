@@ -30,6 +30,7 @@ pub mod default_camera;
 pub mod demo;
 pub mod departure;
 pub mod dokabaki;
+pub mod dual;
 pub mod fighter;
 pub mod forms;
 pub mod grab;
@@ -70,7 +71,7 @@ use glam::{Quat, Vec3};
 use toki_formats::nav::NavMesh;
 
 pub use ai::{AiChoice, AiData, BattleAi};
-pub use camera::{BattleCamera, FreeCamInput};
+pub use camera::{BattleCamera, FreeCamInput, SplitView};
 pub use camera_motion::{CameraBank, CameraClip};
 pub use camera_system::{BLEND_FRAMES, CameraIndex, CameraOptions, CameraSystem, interpolate};
 pub use chara_collision::{DEFAULT_PHYS_MASS, HEAVY_PHYS_MASS};
@@ -83,12 +84,13 @@ pub use default_camera::{
 pub use demo::{Demo, Ending, Verdict};
 pub use departure::Departure;
 pub use dokabaki::Clash;
+pub use dual::{Banner, BannerKind, Dual, DualPart};
 pub use fighter::{Fighter, Team, battle_damage};
 pub use forms::FormChara;
 pub use grab::{GrabHold, GrabState};
 pub use hit::{BdmBank, HitResult, HitShape};
 pub use input::{PlayerInput, buttons, pad as pad_buttons};
-pub use mob_action::{BacSet, MobAction};
+pub use mob_action::{BacSet, MobAction, PictureSplit};
 pub use mob_move::LockTarget;
 pub use mob_state::{Homebrew, MobShareState, MobStateId};
 pub use mob_stats::{HEALTH_SHOWN, MobStats, calc_damage};
@@ -146,6 +148,8 @@ pub struct BattleWorld {
     pub terrain: Arc<Terrain>,
     /// Where the AI goes when it is stuck. Static stage data as well.
     pub ai_markers: Arc<[Vec3]>,
+    /// Where DUAL ultimates can take place. Static stage data as well.
+    pub dual_places: Arc<[SpawnTransform]>,
     /// How the AI gets around scenery; only some stages have it. Static stage
     /// data as well.
     pub nav_mesh: Option<Arc<NavMesh>>,
@@ -175,6 +179,8 @@ pub struct BattleWorld {
     pub demo: Option<Demo>,
     /// The quest that this battle is.
     pub quest: Option<Box<Quest>>,
+    /// The DUAL ultimates that have begun.
+    pub duals: Vec<Dual>,
 }
 
 /// Puts a fighter on the ground at a place of the stage.
@@ -229,6 +235,7 @@ impl BattleWorld {
             rng: EmRandom::new(DEFAULT_SEED),
             terrain: Arc::new(Terrain::flat(0.0)),
             ai_markers: Arc::default(),
+            dual_places: Arc::default(),
             nav_mesh: None,
             arena_radius: ARENA_RADIUS,
             ceiling: 30.0,
@@ -243,6 +250,7 @@ impl BattleWorld {
             training: None,
             demo: None,
             quest: None,
+            duals: Vec::new(),
         }
     }
 
@@ -409,6 +417,9 @@ impl BattleWorld {
             .filter_map(|i| find_marker(&format!("AI_MOVE_{i:02}")))
             .map(|marker| marker.position)
             .collect();
+        self.dual_places = (0..100)
+            .filter_map(|i| find_marker(&format!("CMB_PNT_{i:02}")))
+            .collect();
         self.nav_mesh = None;
         self.init_positions(false, find_marker);
     }
@@ -529,6 +540,7 @@ impl BattleWorld {
         self.lift_seals();
         self.place_clashes(&stances, &from_positions, &ground_terrain);
         self.update_grabs(&ground_terrain);
+        self.update_duals(&ground_terrain);
         self.resolve_chara_collisions(&from_positions, &ground_terrain);
         self.update_aims();
         let (shot_volumes, lost_shots) = self.update_shots();
@@ -601,6 +613,7 @@ impl Checksum for BattleWorld {
             // Static stage data that both peers load from the same files.
             terrain: _,
             ai_markers: _,
+            dual_places: _,
             nav_mesh: _,
             arena_radius,
             ceiling,
@@ -617,6 +630,7 @@ impl Checksum for BattleWorld {
             training,
             demo,
             quest,
+            duals,
         } = self;
         tick.checksum(h);
         fighters.checksum(h);
@@ -640,6 +654,9 @@ impl Checksum for BattleWorld {
         }
         if let Some(quest) = quest {
             quest.checksum(h);
+        }
+        if !duals.is_empty() {
+            duals.checksum(h);
         }
     }
 }

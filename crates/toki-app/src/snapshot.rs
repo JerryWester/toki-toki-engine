@@ -25,8 +25,8 @@ use toki_render::training_hud::TrainingDisplay;
 use toki_sim::quest::Presence;
 use toki_sim::{
     BattleCamera, BattleWorld, CameraOptions, CameraStick, CameraSystem, Ending,
-    FIGHTER_HALF_HEIGHT, FlickAssist, HEALTH_SHOWN, PadLayout, TrainingSettings, interpolate,
-    script,
+    FIGHTER_HALF_HEIGHT, FlickAssist, HEALTH_SHOWN, MobStateId, PadLayout, TrainingSettings,
+    interpolate, script,
 };
 use winit::keyboard::KeyCode;
 
@@ -79,12 +79,13 @@ after a skill was selected, out_N_TICK.png.
 tries how each skill of a race (HUM, HUF, SYM, ...) is demonstrated in that menu, without pictures.
 --fighters CODE:COSTUME,CODE:COSTUME picks who fights, CODE:COSTUME:PRESET another of its skill sets, and
 FILE.excac:PRESET a created character. Without --teams, the first half fights the second. --supers N,N gives the first one these
-supers, by the numbers in their file names, and --awoken N this awoken skill.
+supers, by the numbers in their file names, --ultimates N,N these ultimates and --awoken N this awoken skill.
 --super-soul N gives it this Super Soul instead of its own. --match HEALTH gives the battle its beginning and end,
 and the opponents that share of their health (in a quest: all enemies). The ticks then also count while time stands still after a KO.
 --health SHARE has all fighters start with that share of their health.
 --cpu N does so too, and has the computer play the last N fighters as in an offline battle. --ko N begins with the
 fighter of that number knocked out, counted from 1.
+--viewer N shows the screen of the fighter of that number, counted from 1.
 --from N draws nothing before that tick, so that late pictures come soon, without the effects of before.
 --quest TMQ_0101 plays this quest with the fighters as its players, of which --cpu N are the computer's. TMQ_0101+sync+on raises the enemies to the players' level, and leaves out all that interrupts.";
 
@@ -99,6 +100,7 @@ struct Options {
     /// The fighters are the players of this quest.
     quest: Option<ChosenQuest>,
     supers: String,
+    ultimates: String,
     awoken: String,
     super_soul: Option<u16>,
     size: (u32, u32),
@@ -113,6 +115,8 @@ struct Options {
     start_health: Option<f32>,
     /// A match with so many computer players.
     cpus: usize,
+    /// Whose screen it is.
+    viewer: usize,
     /// Who is knocked out from the start.
     out_first: Option<usize>,
     /// How many fighters are in each team, in battles and select screens.
@@ -685,6 +689,7 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Error> {
         fighters: stage_loader::default_fighters(),
         quest: None,
         supers: String::new(),
+        ultimates: String::new(),
         awoken: String::new(),
         super_soul: None,
         size: (1280, 720),
@@ -695,6 +700,7 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Error> {
         health: None,
         start_health: None,
         cpus: 0,
+        viewer: 0,
         out_first: None,
         teams: Vec::new(),
         view: None,
@@ -738,6 +744,7 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Error> {
             "--distance" => o.distance = Some(value.parse()?),
             "--height" => o.height = Some(value.parse()?),
             "--cpu" => o.cpus = value.parse()?,
+            "--viewer" => o.viewer = value.parse::<usize>()?.saturating_sub(1),
             "--ko" => o.out_first = value.parse::<usize>()?.checked_sub(1),
             "--teams" => {
                 o.teams = value.split(',').map(str::parse).collect::<Result<_, _>>()?;
@@ -758,6 +765,7 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Error> {
             "--health" => o.start_health = Some(value.parse()?),
             "--match" => o.health = Some(value.parse()?),
             "--supers" => o.supers = value,
+            "--ultimates" => o.ultimates = value,
             "--awoken" => o.awoken = value,
             "--super-soul" => o.super_soul = Some(value.parse()?),
             "--fighters" => {
@@ -849,6 +857,30 @@ fn log_forms(world: &BattleWorld, forms: &mut Vec<Option<(i16, Option<u32>)>>) {
     }
 }
 
+/// Says what the fighters do during a DUAL ultimate, if that has changed since
+/// `states`.
+fn log_duals(world: &BattleWorld, states: &mut Vec<(MobStateId, i32)>) {
+    if world.duals.is_empty() && states.is_empty() {
+        return;
+    }
+    let now = world.fighters.iter();
+    let now: Vec<_> = now
+        .map(|f| (f.state.id, f.mob_action.action_id()))
+        .collect();
+    if now != *states {
+        log::info!("tick {}: DUAL (state, action) {now:?}", world.tick);
+        *states = now;
+    }
+    if world.duals.is_empty() {
+        let health = world.fighters.iter().map(|f| f.health);
+        log::info!(
+            "the DUAL ultimate is over: {:?}",
+            health.collect::<Vec<_>>()
+        );
+        states.clear();
+    }
+}
+
 /// Once a second, what the fighters do that a computer plays.
 fn log_cpus(world: &BattleWorld) {
     if !world.tick.is_multiple_of(60) {
@@ -920,7 +952,7 @@ fn record(
     sound.begin(bundle.sounds.clone());
     let last = o.ticks.iter().copied().max().unwrap_or(0);
     let mut samples = Vec::new();
-    let (mut forms, mut quest) = (Vec::new(), String::new());
+    let (mut forms, mut duals, mut quest) = (Vec::new(), Vec::new(), String::new());
     let mut ticks = 0;
     let mut tick_samples = vec![0.0; SOUND_RATE as usize / 60 * 2];
     let steps = o
@@ -941,6 +973,7 @@ fn record(
         if world.tick != before {
             log_cpus(&world);
             log_forms(&world, &mut forms);
+            log_duals(&world, &mut duals);
             log_quest(&world, bundle.quest.as_ref(), &mut quest);
             cameras.update(&world, &CameraStick::default());
         }
@@ -999,7 +1032,7 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), Error> {
     }
     let mut o = o;
     if let Some(player) = o.fighters.first_mut() {
-        player.others = OtherSkills::parse(&o.supers, &o.awoken)?;
+        player.others = OtherSkills::parse(&o.supers, &o.ultimates, &o.awoken)?;
         player.super_soul = o.super_soul;
     }
     let bundle = stage_loader::load_battle_from_cpk(
@@ -1088,11 +1121,12 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), Error> {
     let ahead = world.fighters[0].facing.with_y(0.0).normalize_or(Vec3::Z);
     let right = Vec3::Y.cross(ahead);
     let mut camera = BattleCamera::default();
+    let viewer = o.viewer.min(world.fighters.len() - 1);
     let last = o.ticks.iter().copied().max().unwrap_or(0);
     let mut ticks = 0;
     let mut slow_from = None;
     let mut watching = Watching::default();
-    let (mut forms, mut quest) = (Vec::new(), String::new());
+    let (mut forms, mut duals, mut quest) = (Vec::new(), Vec::new(), String::new());
     for step in &o.script {
         step.begin(&mut world);
         for _ in 0..step.frames {
@@ -1111,9 +1145,10 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), Error> {
             if world.tick != before {
                 log_cpus(&world);
                 log_forms(&world, &mut forms);
+                log_duals(&world, &mut duals);
                 log_quest(&world, bundle.quest.as_ref(), &mut quest);
-                watching.update(&world, world.player_index);
-                let subject = watching.subject(world.player_index);
+                watching.update(&world, viewer);
+                let subject = watching.subject(viewer);
                 cameras.update(&world.seen_by(subject), &CameraStick::default());
                 slow_from = from;
             }
@@ -1137,9 +1172,8 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), Error> {
                 Some(shown)
             });
             let shown = slowed.as_ref().unwrap_or(&world);
-            let subject = watching.subject(world.player_index);
-            camera.alone = cameras.alone(&world, subject);
-            camera.inside = cameras.inside(subject);
+            let subject = watching.subject(viewer);
+            camera.follow(&cameras, &world, subject);
             if o.follow {
                 feet = world.fighters[0].feet();
             }
@@ -1149,6 +1183,7 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), Error> {
                 camera.target = place(look);
                 camera.up = Vec3::Y;
                 camera.roll = 0.0;
+                camera.split = None;
             }
             // The frames in between only move the effects on. Those can catch up
             // on four ticks at once.
@@ -1160,7 +1195,7 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), Error> {
             let shrink = if wanted { 1 } else { 16 };
             renderer.resize(width.div_ceil(shrink), height.div_ceil(shrink));
             if !wanted {
-                renderer.render_picture(shown, &camera, 0)?;
+                renderer.render_picture(shown, &camera, viewer)?;
                 continue;
             }
             let stem = o.out.strip_suffix(".png").unwrap_or(&o.out);
@@ -1172,7 +1207,7 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), Error> {
                 if let Some((presses, frames)) = menu {
                     show_menu(&mut renderer, presses, *frames, &mut menu_seconds);
                 }
-                let picture = renderer.render_picture(shown, &camera, 0)?;
+                let picture = renderer.render_picture(shown, &camera, viewer)?;
                 let menu = match menus[..] {
                     [_] => String::new(),
                     _ => format!("_menu_{i}"),

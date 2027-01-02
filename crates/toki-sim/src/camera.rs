@@ -1,7 +1,7 @@
 use glam::{Mat4, Vec3};
 
 use crate::math;
-use crate::{CameraPose, Fighter};
+use crate::{BattleWorld, CameraPose, CameraSystem, Fighter, PictureSplit};
 
 /// Local free-camera controls for one rendered frame. Never sent over the
 /// network and never fed to [`crate::BattleWorld`].
@@ -31,6 +31,14 @@ const BASE_MOVE_SPEED: f32 = 18.0;
 const FAST_MOVE_SPEED: f32 = 55.0;
 const SLOW_MOVE_SPEED: f32 = 4.0;
 
+/// The split picture of a DUAL ultimate.
+#[derive(Debug, Clone)]
+pub struct SplitView {
+    pub split: PictureSplit,
+    /// Of whoever began it, on the left, and of the ally.
+    pub cameras: [BattleCamera; 2],
+}
+
 /// The camera the renderer draws with. It shows either the battle camera
 /// ([`crate::DefaultCamera`]) or a free-moving debug view for inspecting
 /// stages and characters.
@@ -58,6 +66,8 @@ pub struct BattleCamera {
     /// Hides this fighter, whose head the view is in
     /// ([`crate::camera_system::CameraSystem::inside`]).
     pub inside: Option<usize>,
+    /// Shows two views side by side instead.
+    pub split: Option<Box<SplitView>>,
     /// Horizontal yaw in radians (`0` = `+Z`, `+π/2` = `+X` right).
     pub yaw: f32,
     /// Vertical pitch in radians (`0` = level, positive = looking up).
@@ -80,6 +90,7 @@ impl Default for BattleCamera {
             far: 6000.0,
             alone: None,
             inside: None,
+            split: None,
             yaw: 0.0,
             pitch: 0.0,
             home_eye: Vec3::new(0.0, 4.5, 13.5),
@@ -129,6 +140,24 @@ impl BattleCamera {
         self.target = pose.interest;
         self.fov_y_radians = pose.fov_y;
         self.roll = pose.roll;
+    }
+
+    /// Shows what the battle cameras do besides their view: whom they hide, and
+    /// the split picture. `subject` is the one they follow.
+    pub fn follow(&mut self, cameras: &CameraSystem, world: &BattleWorld, subject: usize) {
+        self.alone = cameras.alone(world, subject);
+        self.inside = cameras.inside(subject);
+        self.split = None;
+        self.split = cameras.split(world, subject).map(|(split, screens)| {
+            let cameras = screens.map(|(fighter, pose, alone)| {
+                let mut camera = self.clone();
+                camera.show(&pose);
+                camera.alone = alone.then_some(fighter);
+                camera.inside = None;
+                camera
+            });
+            Box::new(SplitView { split, cameras })
+        });
     }
 
     fn sync_target(&mut self) {

@@ -16,6 +16,7 @@ use toki_formats::bcm::{BcmEntry, BcmFile};
 use toki_formats::bpe::BpeFile;
 use toki_formats::camera::CHARA_MODEL_PATH;
 use toki_formats::chara::CharaAsset;
+use toki_formats::combination::{self, Combinations};
 use toki_formats::costume_item::Wardrobe;
 use toki_formats::ers::ErsFile;
 use toki_formats::power_up::{self, PowerUps};
@@ -98,6 +99,7 @@ pub struct DemonstrationLoader {
     ers: Option<ErsFile>,
     camera: Option<CameraFiles>,
     power_ups: Option<Arc<PowerUps>>,
+    duals: Option<Arc<Combinations>>,
     /// The stage and Goku until they are handed over.
     scene: Option<Box<BattleBundle>>,
     /// The battle with Goku and nobody else.
@@ -124,6 +126,7 @@ impl DemonstrationLoader {
         let ers = ErsFile::parse(&ers).ok();
         let camera = CameraFiles::new(CameraFiles::PATHS.map(read));
         let power_ups = stage_loader::power_ups(power_up::PATHS.map(read));
+        let duals = stage_loader::duals(combination::PATHS.map(read));
 
         let mut stage = stage_loader::load_stage(&cpk, STAGE)?;
         // Without the confetti.
@@ -151,6 +154,7 @@ impl DemonstrationLoader {
             camera,
             ai: None,
             power_ups: power_ups.clone(),
+            duals: duals.clone(),
             super_souls: Vec::new(),
             created: Vec::new(),
             nav_mesh: None,
@@ -169,6 +173,8 @@ impl DemonstrationLoader {
             combo_counter_art: None,
             training_hud_art: None,
             demo_text_art: None,
+            dual_hud_art: None,
+            split_line_art: None,
             talk_art: None,
             quest_result_art: None,
             cut_in_art: None,
@@ -188,6 +194,7 @@ impl DemonstrationLoader {
             ers: ers.cloned(),
             camera: scene.camera.take(),
             power_ups,
+            duals,
             scene: Some(Box::new(scene)),
             world,
             uploaded: scene_packages.clone(),
@@ -239,6 +246,7 @@ impl DemonstrationLoader {
             camera,
             created: user.created.as_ref(),
             power_ups: self.power_ups.as_ref(),
+            duals: self.duals.as_ref(),
         };
         let battle = |skilled: &CharaAsset| {
             let mut world = user.world.clone();
@@ -314,6 +322,7 @@ impl DemonstrationLoader {
             camera: self.camera.as_ref(),
             created: created.as_ref(),
             power_ups: self.power_ups.as_ref(),
+            duals: self.duals.as_ref(),
         };
         let mut world = self.world.clone();
         crate::set_up_fighter(&mut world.fighters[USER_ID as usize], &asset, files);

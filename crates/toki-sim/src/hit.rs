@@ -610,7 +610,8 @@ fn pose_state(victim: &Fighter, direction: Vec3, ignore_guard_status: bool) -> u
         MobStateId::DamageAir
         | MobStateId::BlowDown
         | MobStateId::SpinDown
-        | MobStateId::FloatDown => {
+        | MobStateId::FloatDown
+        | MobStateId::DualStarterDamage => {
             if matches!(victim.damage.last_bdm_type, 6 | 0x15) {
                 state_index::KNOCKED_AWAY_TYPE_6
             } else {

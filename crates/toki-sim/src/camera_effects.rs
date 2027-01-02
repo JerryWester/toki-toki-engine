@@ -49,9 +49,13 @@ pub mod kind {
     pub const BEHIND: u16 = 18;
     /// From behind towards the middle between the fighters.
     pub const BEHIND_TARGET: u16 = 19;
+    /// From beside the two who attack in a DUAL ultimate, to their target.
+    pub const SIDE: u16 = 20;
     pub const SWAY_WEAK: u16 = 21;
     pub const SWAY_MIDDLE: u16 = 22;
     pub const SWAY_STRONG: u16 = 23;
+    /// The two who attack in a DUAL ultimate, from the side.
+    pub const SIDE_PAIR: u16 = 24;
 }
 
 /// Body slots (see [`crate::pose`]).
@@ -91,7 +95,9 @@ const PORTED: u32 = SHAKES
     | bit(kind::THROW_BEHIND)
     | bit(kind::FRONT)
     | bit(kind::BEHIND)
-    | bit(kind::BEHIND_TARGET);
+    | bit(kind::BEHIND_TARGET)
+    | bit(kind::SIDE)
+    | bit(kind::SIDE_PAIR);
 
 /// Views the usual camera does not zoom for (part of 0xf0000540).
 const NO_ZOOM: u32 = bit(kind::HIT) | bit(kind::THROW) | bit(kind::BACK);
@@ -189,6 +195,35 @@ impl Spring {
     }
 }
 
+/// Where the three of a DUAL ultimate were as [`kind::SIDE`] or
+/// [`kind::SIDE_PAIR`] began.
+#[derive(Debug, Clone, Copy, Default)]
+struct Side {
+    owner: Vec3,
+    partner: Vec3,
+    /// Not for the pair.
+    target: Option<Vec3>,
+}
+
+impl Side {
+    /// Position and interest (`vf57`, `vf58`): as far from the middle between
+    /// the two as they are from each other.
+    fn view(&self) -> (Vec3, Vec3) {
+        let between = self.owner - self.partner;
+        let length = between.length();
+        let dir = between.normalize_or_zero();
+        let middle = self.partner + between * 0.5;
+        let (side, interest) = match self.target {
+            Some(target) if target.distance(middle) >= 0.85 => {
+                ((middle - target).normalize(), target)
+            }
+            Some(target) => (dir.cross(Vec3::Y).normalize_or_zero(), target),
+            None => ((-dir).cross(Vec3::Y).normalize_or_zero(), middle),
+        };
+        (middle + side * length, interest)
+    }
+}
+
 /// The running effects of one camera. Times are in seconds.
 #[derive(Debug, Clone)]
 pub(crate) struct CameraEffects {
@@ -221,6 +256,8 @@ pub(crate) struct CameraEffects {
     /// The slow follower of [`kind::BEHIND`]: position and interest.
     follower: Option<(Vec3, Vec3)>,
     behind_target_time: f32,
+    side_time: f32,
+    side: Side,
     /// Added to the camera's follow rates, fading out within a second.
     position_boost: f32,
     position_boost_time: f32,
@@ -254,6 +291,8 @@ impl Default for CameraEffects {
             behind_time: 0.0,
             follower: None,
             behind_target_time: 0.0,
+            side_time: 0.0,
+            side: Side::default(),
             position_boost: 0.0,
             position_boost_time: 0.0,
             interest_boost: 0.0,
@@ -359,6 +398,19 @@ impl CameraEffects {
                 self.follower = None;
             }
             kind::BEHIND_TARGET => self.behind_target_time = time,
+            kind::SIDE | kind::SIDE_PAIR => {
+                let dual = world.dual_attack_of(world.player_index);
+                let Some((dual, partner)) = dual.and_then(|d| Some((d, d.partner?))) else {
+                    return;
+                };
+                let at = |i: usize| world.fighters[i].middle();
+                self.side = Side {
+                    owner: at(dual.owner),
+                    partner: at(partner),
+                    target: (kind == kind::SIDE).then(|| at(dual.target)),
+                };
+                self.side_time = time;
+            }
             _ => self.shake_time = time,
         }
         if SHAKES & bit(kind) != 0 {
@@ -467,6 +519,17 @@ impl CameraEffects {
             }
             self.behind_target_time -= FIXED_DT;
             self.stop_after(kind::BEHIND_TARGET, self.behind_target_time);
+        }
+        for side in [kind::SIDE, kind::SIDE_PAIR] {
+            if self.is_running(side) {
+                let (position, interest) = self.side.view();
+                let is_over = world.dual_attack_of(world.player_index).is_none();
+                if is_over || !v.show(position, interest) {
+                    self.side_time = 0.0;
+                }
+                self.side_time -= FIXED_DT;
+                self.stop_after(side, self.side_time);
+            }
         }
         if self.is_running(kind::FIXED) {
             v.camera.position = self.fixed.position;
@@ -843,6 +906,33 @@ pub(crate) mod tests {
         roll: 0.0,
     };
 
+    #[test]
+    fn side_views_look_past_the_two_at_their_target() {
+        let mut side = Side {
+            owner: Vec3::new(2.0, 5.0, 0.0),
+            partner: Vec3::new(-2.0, 5.0, 0.0),
+            target: Some(Vec3::new(0.0, 5.0, 10.0)),
+        };
+        let close = |a: (Vec3, Vec3), b: (Vec3, Vec3)| {
+            assert!(a.0.distance(b.0) < 1e-5 && a.1 == b.1, "{a:?} {b:?}");
+        };
+        close(
+            side.view(),
+            (Vec3::new(0.0, 5.0, -4.0), Vec3::new(0.0, 5.0, 10.0)),
+        );
+        // Too close to tell where it is.
+        side.target = Some(Vec3::new(0.0, 5.0, 0.5));
+        close(
+            side.view(),
+            (Vec3::new(0.0, 5.0, 4.0), Vec3::new(0.0, 5.0, 0.5)),
+        );
+        side.target = None;
+        close(
+            side.view(),
+            (Vec3::new(0.0, 5.0, -4.0), Vec3::new(0.0, 5.0, 0.0)),
+        );
+    }
+
     fn tracked(edit: impl FnOnce(&mut BacCamera), frames: usize) -> CameraPose {
         let mut i = item(kind::ABOVE);
         i.flags = camera_flags::TRACKS;
@@ -903,6 +993,11 @@ pub(crate) mod tests {
         let (w, stage) = (world(), CameraStage::default());
         for kind in (0..32).filter(|k| PORTED & bit(*k) != 0) {
             let mut e = CameraEffects::default();
+            if [kind::SIDE, kind::SIDE_PAIR].contains(&kind) {
+                e.start(kind, 1.0, 0, &w, &POSE, None);
+                assert_eq!(e.running, 0, "only in a DUAL ultimate");
+                continue;
+            }
             let (mut camera, mut previous) = (POSE, POSE);
             e.start(kind::SHAKE_WEAK, 1.0, 0, &w, &camera, None);
             e.start(kind, 10.5 * FIXED_DT, 0, &w, &camera, None);

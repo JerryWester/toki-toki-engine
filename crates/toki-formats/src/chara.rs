@@ -176,6 +176,8 @@ pub struct CharaDef {
     /// The skills that it has instead of its own while its awoken skill has it
     /// transformed.
     pub form_skills: SkillChanges<SkillDef>,
+    /// Which of its skill sets the skills are from.
+    pub preset: i16,
 }
 
 impl CharaDef {
@@ -281,6 +283,7 @@ impl CharaDef {
             quest_forms: Vec::new(),
             form_charas: Vec::new(),
             form_skills: Vec::new(),
+            preset: 0,
         })
     }
 
@@ -342,6 +345,7 @@ impl CharaDef {
             quest_forms: Vec::new(),
             form_charas: Vec::new(),
             form_skills: Vec::new(),
+            preset: 0,
         })
     }
 
@@ -358,6 +362,7 @@ impl CharaDef {
         preset: i16,
         others: &OtherSkills,
     ) -> Result<()> {
+        self.preset = preset;
         if let Some(model) = chara_model_spec(cms, &self.code)? {
             let owner = SkillOwner {
                 preset,
@@ -924,6 +929,8 @@ pub struct CharaAsset {
     pub form_charas: Vec<(i16, CharaAsset)>,
     /// [`CharaDef::form_skills`].
     pub form_skills: SkillChanges<SkillAsset>,
+    /// [`CharaDef::preset`].
+    pub preset: i16,
     pub draws: Vec<CharaDraw>,
     pub textures: Vec<CharaTexture>,
     pub warnings: Vec<String>,
@@ -1467,6 +1474,7 @@ pub fn build_character_sharing<'a>(
         quest_forms: def.quest_forms.clone(),
         form_charas: Vec::new(),
         form_skills: Vec::new(),
+        preset: def.preset,
         code: def.code.clone(),
         costume: def.costume,
         view_height: def.view_height,

@@ -590,6 +590,13 @@ impl Fighter {
                         }
                     }
                 }
+                BacTypeItems::DualSkill(v) => {
+                    for item in v {
+                        if let Some(t) = active(self, &item.hdr) {
+                            self.run_dual_item(item, t);
+                        }
+                    }
+                }
                 BacTypeItems::Transparency2(v) => {
                     let frame = self.mob_action.frame() as f32 / 65536.0;
                     for item in v {
@@ -684,6 +691,11 @@ impl Fighter {
         /// Gives a percentage of full health back, spread over the item's
         /// frames (Quick Sleep).
         const HEAL: u16 = 0x31;
+        /// In a DUAL ultimate, the target's action starts those of the two
+        /// who attack, and says how long the target cannot recover.
+        const CALL_OWNER: u16 = 0x3a;
+        const CALL_PARTNER: u16 = 0x3b;
+        const DUAL_STUN: u16 = 0x3e;
         const ENABLE_CHARA_COLLISION: u16 = 0x48;
         const DISABLE_CHARA_COLLISION: u16 = 0x49;
         /// The skill that plays waits for this many seconds.
@@ -697,12 +709,20 @@ impl Fighter {
         let starting = matches!(trigger, Trigger::Enter | Trigger::EnterAndExit);
         match item.func_type {
             GRAB_DAMAGE if starting => {
-                self.grab.pending_damage = Some(PendingGrabDamage {
+                let damage = Some(PendingGrabDamage {
                     amount: item.params[0],
                     no_combo: item.params[1] as i32 != 0,
                     kind: item.params[2] as i32,
                 });
+                if self.state.id.is_dual() {
+                    self.dual.pending_damage = damage;
+                } else {
+                    self.grab.pending_damage = damage;
+                }
             }
+            CALL_OWNER if starting => self.dual.calls[0] = true,
+            CALL_PARTNER if starting => self.dual.calls[1] = true,
+            DUAL_STUN if starting => self.dual.wait = Some(item.params[0]),
             KI => {
                 let ki = self.mob_action.passed_frames(&item.hdr, trigger) * item.params[0];
                 if ki > 0.0 && !self.keeps_ki() {

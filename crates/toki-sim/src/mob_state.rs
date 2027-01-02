@@ -35,6 +35,7 @@ use crate::command::{CommandResult, dir};
 use crate::damage::{
     JUST_GUARD_INVINCIBLE_FRAMES, JUST_GUARD_KI_BONUS, adjust_damage_reaction_flags,
 };
+use crate::dual;
 use crate::fighter::{Fighter, stamina_cost};
 use crate::forms::FormContext;
 use crate::grab::{end_state as grab_end, step_flags as grab_step};
@@ -100,6 +101,17 @@ pub enum MobStateId {
     JustGuardDamage = 0x40,
     /// Two blows that hit at once: the clash.
     Dokabaki = 0x41,
+    /// A DUAL ultimate ([`crate::dual`]): after the first blow, the one who
+    /// struck it and the target that flies away.
+    DualStarterWait = 0x46,
+    DualStarterDamage = 0x47,
+    /// Once an ally has joined, until the target is where the attack is.
+    DualOwnerWait = 0x48,
+    DualOwner = 0x49,
+    DualPartnerWait = 0x4a,
+    DualPartner = 0x4b,
+    DualTargetFlight = 0x4c,
+    DualTarget = 0x4d,
     /// Gets a fallen ally up at once, for a share of its own health.
     FlashRevive = 0x50,
 }
@@ -151,6 +163,14 @@ impl MobStateId {
             MobStateId::JustGuard => "JustGuard",
             MobStateId::JustGuardDamage => "JustGuardDamage",
             MobStateId::Dokabaki => "Dokabaki",
+            MobStateId::DualStarterWait => "DualStarterWait",
+            MobStateId::DualStarterDamage => "DualStarterDamage",
+            MobStateId::DualOwnerWait => "DualOwnerWait",
+            MobStateId::DualOwner => "DualOwner",
+            MobStateId::DualPartnerWait => "DualPartnerWait",
+            MobStateId::DualPartner => "DualPartner",
+            MobStateId::DualTargetFlight => "DualTargetFlight",
+            MobStateId::DualTarget => "DualTarget",
             MobStateId::FlashRevive => "FlashRevive",
         }
     }
@@ -201,6 +221,9 @@ impl MobStateId {
                 | Self::ShockDamage
                 | Self::SleepDamage
                 | Self::ParalysisDamage
+                | Self::DualStarterDamage
+                | Self::DualTargetFlight
+                | Self::DualTarget
         )
     }
 
@@ -984,6 +1007,9 @@ impl Fighter {
 
     /// `MobRecordSkillUsage` (0x1400d26b0), the part that commands ask about.
     fn note_skill_use(&mut self) {
+        if self.mob_action.is_borrowing_bac() {
+            return;
+        }
         let slot = self.mob_action.active_skill_slot();
         let info = usize::try_from(slot).ok();
         let info = info.and_then(|i| self.mob_action.bac().skill_info.get(i)?.as_ref());
@@ -1210,7 +1236,7 @@ impl Fighter {
         self.airborne = true;
     }
 
-    fn set_grounded(&mut self) {
+    pub(crate) fn set_grounded(&mut self) {
         if self.is_on_pole() {
             return;
         }
@@ -1510,7 +1536,12 @@ impl Fighter {
         let jump = self.state.jump;
         let time = self.state.timer;
         // Deduct BCM resource costs (`ki_cost`, `stamina_cost`, `health_cost`).
-        if let Some(entry) = result.resolved {
+        let blow = (result.resolved).and_then(|e| dual::blow_of(&e, result.skill_slot()));
+        if let (Some(entry), Some(_)) = (result.resolved, blow) {
+            if let Some(price) = dual::price(&entry, self.mob_action.bac()) {
+                self.pay(price);
+            }
+        } else if let Some(entry) = result.resolved {
             let ki_cost = entry.ki_cost();
             if ki_cost != 0 && !self.keeps_ki() {
                 self.use_ki(f32::from(ki_cost));
@@ -1525,7 +1556,7 @@ impl Fighter {
             }
             // An attack that costs nothing gives some ki, hit or miss (`Mob::ChangeState`).
             if action_id < FIRST_SKILL_ACTION
-                && !matches!(entry.receiver_type, 2..=4 | 11)
+                && !matches!(entry.receiver_type, 2..=4)
                 && ki_cost == 0
                 && entry.cost_44() <= 0.0
             {
@@ -1533,6 +1564,7 @@ impl Fighter {
             }
         }
         self.change_state(MobStateId::Skill);
+        self.dual.blow = blow.map(|(blow, _)| blow);
         self.state.skill_grab_actions = result.resolved.and_then(|e| {
             let atk = e.aux_22[2] as i16 as i32;
             let vic = e.aux_22[3] as i16 as i32;
@@ -1605,6 +1637,9 @@ impl Fighter {
             }
             _ => {}
         }
+        if !next.is_dual() {
+            self.leave_dual();
+        }
         self.state.prev_id = self.state.id;
         self.state.id = next;
         // `Mob::SetupState`, ahead of the state's own `OnEnter`.
@@ -1667,6 +1702,12 @@ impl Fighter {
             MobStateId::JustGuardDamage => self.just_guard_damage_enter(),
             // The body keeps the pose of the hit until the freeze is over.
             MobStateId::Dokabaki => {}
+            MobStateId::DualStarterWait => {}
+            MobStateId::DualStarterDamage => self.blow_down_enter(),
+            MobStateId::DualOwnerWait | MobStateId::DualPartnerWait => self.dual_wait_enter(),
+            // They go on charging until they are called.
+            MobStateId::DualOwner | MobStateId::DualPartner => {}
+            MobStateId::DualTargetFlight | MobStateId::DualTarget => self.dual_target_enter(),
             MobStateId::FlashRevive => self.play_or_finish(cmn::FLASH_REVIVE),
         }
     }
@@ -1718,6 +1759,12 @@ impl Fighter {
             MobStateId::JustGuard => self.just_guard_update(dt),
             MobStateId::JustGuardDamage => self.just_guard_damage_update(dt),
             MobStateId::Dokabaki => self.dokabaki_update(),
+            MobStateId::DualStarterWait => self.dual_starter_wait_update(),
+            MobStateId::DualStarterDamage => self.blow_down_update(dt),
+            MobStateId::DualOwnerWait | MobStateId::DualPartnerWait => self.dual_wait_update(),
+            MobStateId::DualOwner | MobStateId::DualPartner => self.dual_attack_update(),
+            MobStateId::DualTargetFlight => self.dual_flight_update(),
+            MobStateId::DualTarget => self.dual_target_update(),
             MobStateId::FlashRevive => self.flash_revive_update(),
         };
         if let Some(next) = next {
@@ -2557,6 +2604,9 @@ impl Fighter {
     /// windows, and neutral once the action ends) and the landing of an
     /// attack out of a jump.
     fn skill_update(&mut self, dt: f32) -> Option<MobStateId> {
+        if self.dual.blow.is_some() {
+            self.command.reset_bcm_state();
+        }
         if self.is_jump_moving() {
             self.state.jump.time += dt;
         }
@@ -2954,7 +3004,9 @@ impl Fighter {
     }
 
     fn blow_down_update(&mut self, dt: f32) -> Option<MobStateId> {
-        if let Some(next) = self.check_cancel_transition() {
+        // Nobody gets away while someone can still join in.
+        let is_free = !self.is_bound_by_dual();
+        if is_free && let Some(next) = self.check_cancel_transition() {
             return Some(next);
         }
         if !self.damage.air_facing_applied && !self.damage.in_hitstop {
@@ -3000,7 +3052,7 @@ impl Fighter {
         // Ground contact -> DownRecovery (ukemi) or Down / Bound.
         if self.on_ground() && self.damage.ground_bounce_lock <= 0.0 {
             self.set_grounded();
-            if self.can_enter_action() {
+            if is_free && self.can_enter_action() {
                 return Some(MobStateId::DownRecovery);
             }
             return Some(if self.damage.last_bdm_flags & hit_flags::NO_BOUNCE != 0 {
@@ -3009,7 +3061,7 @@ impl Fighter {
                 MobStateId::Bound
             });
         }
-        if self.can_enter_action() {
+        if is_free && self.can_enter_action() {
             return Some(MobStateId::DownRecovery);
         }
         // Wall splat -> WallDown.
@@ -3626,6 +3678,102 @@ impl Fighter {
             self.grab.released = true;
         }
         next
+    }
+
+    // DUAL ultimates (MobShareStateCombiStarter.cpp, MobShareStateCombiActivation.cpp)
+
+    fn leave_dual(&mut self) {
+        if self.state.id.is_dual_attack() {
+            self.chara_collision = true;
+            if self.mob_action.is_borrowing_bac() {
+                self.borrow_bac(None);
+            }
+        }
+        // What the computer has in mind outlasts its state.
+        self.dual = self.dual.without_state();
+    }
+
+    /// Charges once the blow has played out, and ends that when nobody came.
+    fn dual_starter_wait_update(&mut self) -> Option<MobStateId> {
+        let waits = self.cur_action() == dual::WAIT_ACTION;
+        let is_done = self.mob_action.is_current_anim_finished();
+        if !waits {
+            if self.dual.is_over || is_done || self.state.prev_id != MobStateId::Skill {
+                self.play_or_finish(dual::WAIT_ACTION);
+                if !self.mob_action.is_active() {
+                    return self.dual.is_over.then(|| self.check_movement_or_idle());
+                }
+            }
+        } else if self.dual.is_over {
+            if self.mob_action.hold_loop_start().is_some() {
+                self.mob_action.end_hold_loop();
+            } else if is_done {
+                return Some(self.check_movement_or_idle());
+            }
+        }
+        None
+    }
+
+    fn dual_wait_enter(&mut self) {
+        self.chara_collision = false;
+        if self.cur_action() != dual::WAIT_ACTION {
+            self.play_or_finish(dual::WAIT_ACTION);
+        }
+    }
+
+    fn dual_wait_update(&mut self) -> Option<MobStateId> {
+        self.dual.is_over.then(|| self.check_movement_or_idle())
+    }
+
+    fn dual_attack_update(&mut self) -> Option<MobStateId> {
+        if self.dual.is_over {
+            return Some(self.check_movement_or_idle());
+        }
+        if self.dual.started {
+            return self.update_dual_steps();
+        }
+        if self.dual.called {
+            self.dual.started = true;
+            self.start_dual_action(self.dual.action.into());
+        }
+        None
+    }
+
+    fn dual_target_enter(&mut self) {
+        self.chara_collision = false;
+        self.set_airborne();
+        self.set_pitch(0.0, true);
+        self.start_dual_action(self.dual.action.into());
+    }
+
+    fn dual_flight_update(&mut self) -> Option<MobStateId> {
+        if self.dual.is_over {
+            return Some(self.check_movement_or_idle());
+        }
+        if let Some(normal) = self.damage.hit_wall_normal.take() {
+            self.face_dir(normal, true);
+            return Some(MobStateId::WallDown);
+        }
+        self.fly_to_place();
+        None
+    }
+
+    fn dual_target_update(&mut self) -> Option<MobStateId> {
+        if self.dual.is_over {
+            return Some(self.check_movement_or_idle());
+        }
+        if let Some(next) = self.update_dual_steps() {
+            return Some(next);
+        }
+        if !self.dual.has_waited {
+            self.damage.recovery_lock = dual::TARGET_WAIT;
+            self.dual.has_waited = true;
+        }
+        if let Some(frames) = self.dual.wait.take() {
+            self.damage.recovery_lock = frames.max(0.0);
+        }
+        self.dual.is_open = self.damage.recovery_lock <= 0.0;
+        self.can_enter_action().then_some(MobStateId::DownRecovery)
     }
 
     // Stun (MobShareStateStun.cpp: 0x140136e20 / 0x140136ed0) -------------
